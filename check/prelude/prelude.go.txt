@@ -1,0 +1,125 @@
+// Package prelude is what pact knows about ownership and the standard library,
+// written in pact. Nothing here is special to the checker, and every line that
+// says assume or rule is trusted. Its token names need no package prefix.
+package prelude
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"sync"
+)
+
+// ---- ownership ----
+
+// Own is the right to read and write what x points to.
+//
+//pact:permit Own(x any)
+
+// Frozen means that what x points to never changes again.
+//
+//pact:fact Frozen(x any)
+
+//pact:rule Frozen(x) gives read Own(x)
+//pact:rule Own(x) becomes Frozen(x)
+
+// ---- locks ----
+
+// Inside is whatever a lock protects. Each lock field says what that is with
+// //pact:where Inside(mu) = ... A lock without a definition is left alone.
+//
+//pact:abstract Inside(m any)
+
+// Locked and RLocked are the duty to unlock.
+//
+//pact:must Locked(m any)
+//pact:must RLocked(m any)
+
+//pact:assume nopanic
+//pact:assume provides Locked(m) && Inside(m)
+var _ = (*sync.Mutex).Lock
+
+//pact:assume nopanic
+//pact:assume provides Locked(m) && Inside(m) if result0
+var _ = (*sync.Mutex).TryLock
+
+// Unlocking an unlocked mutex is a fatal error, not a panic.
+//
+//pact:assume nopanic
+//pact:requires Locked(m) && Inside(m)
+var _ = (*sync.Mutex).Unlock
+
+//pact:assume nopanic
+//pact:assume provides Locked(rw) && Inside(rw)
+var _ = (*sync.RWMutex).Lock
+
+//pact:assume nopanic
+//pact:assume provides Locked(rw) && Inside(rw) if result0
+var _ = (*sync.RWMutex).TryLock
+
+//pact:assume nopanic
+//pact:requires Locked(rw) && Inside(rw)
+var _ = (*sync.RWMutex).Unlock
+
+//pact:assume nopanic
+//pact:assume provides RLocked(rw) && read Inside(rw)
+var _ = (*sync.RWMutex).RLock
+
+//pact:assume nopanic
+//pact:assume provides RLocked(rw) && read Inside(rw) if result0
+var _ = (*sync.RWMutex).TryRLock
+
+//pact:assume nopanic
+//pact:requires RLocked(rw) && read Inside(rw)
+var _ = (*sync.RWMutex).RUnlock
+
+// ---- errors and exits ----
+
+//pact:assume nopanic
+//pact:assume provides result0 != nil
+var _ = errors.New
+
+//pact:assume provides result0 != nil
+var _ = fmt.Errorf
+
+//pact:assume noreturn
+var _ = os.Exit
+
+//pact:assume noreturn
+var _ = log.Fatal
+
+//pact:assume noreturn
+var _ = log.Fatalf
+
+//pact:assume noreturn
+var _ = log.Fatalln
+
+// ---- buffers ----
+
+// The documentation of io.Writer and io.Reader promises these.
+
+//pact:assume noescape p
+//pact:assume never write(p)
+var _ = io.Writer.Write
+
+//pact:assume noescape p
+var _ = io.Reader.Read
+
+//pact:assume noescape b
+//pact:assume never write(b)
+var _ = (*os.File).Write
+
+//pact:assume noescape b
+var _ = (*os.File).Read
+
+//pact:assume noescape p
+//pact:assume never write(p)
+var _ = (*bytes.Buffer).Write
+
+//pact:assume noescape p
+//pact:assume never write(p)
+var _ = (*bufio.Writer).Write

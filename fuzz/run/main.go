@@ -1,0 +1,66 @@
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"strings"
+
+	"pz/gen"
+)
+
+func safely(f func()) (p any) { defer func() { p = recover() }(); f(); return nil }
+
+func main() {
+	data, _ := os.ReadFile(os.Args[1])
+	rej := map[string]bool{}
+	for _, l := range strings.Fields(string(data)) {
+		rej[l] = true
+	}
+	tally := func(kind string, n int, try func(i int) string) {
+		acc, bad, rb := 0, 0, 0
+		for i := range n {
+			why := ""
+			for k := 0; k < 1500 && why == ""; k++ {
+				why = try(i)
+			}
+			name := fmt.Sprint(kind, i)
+			if rej[name] {
+				if why != "" {
+					rb++
+				}
+				continue
+			}
+			acc++
+			if why != "" {
+				if bad++; bad <= 6 {
+					fmt.Println("UNSOUND", name, why)
+				}
+			}
+		}
+		fmt.Printf("%s: accepted %d (violating: %d) rejected %d (violating when run: %d)\n", kind, acc, bad, n-acc, rb)
+	}
+	tally("F", len(gen.F), func(i int) string { gen.Reset(); safely(gen.F[i]); return gen.Check() })
+	tally("G", len(gen.G), func(i int) string {
+		gen.Reset()
+		s := make([]int, rand.IntN(5))
+		if p := safely(func() { gen.G[i](s, rand.IntN(9)-2, rand.IntN(9)-2, rand.IntN(9)-2) }); p != nil {
+			return fmt.Sprint(p)
+		}
+		return ""
+	})
+	tally("H", len(gen.H), func(i int) string {
+		gen.Reset()
+		c := make(gen.Ch, 50)
+		if p := safely(func() { gen.H[i](c) }); p != nil {
+			return fmt.Sprint(p)
+		}
+		return gen.CheckOwn()
+	})
+	tally("N", len(gen.N), func(i int) string {
+		gen.Reset()
+		p := []byte("hello wide world")
+		r := gen.N[i](p)
+		return gen.CheckNever(p, r)
+	})
+}

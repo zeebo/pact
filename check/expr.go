@@ -1,0 +1,897 @@
+package check
+
+import (
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"slices"
+	"strings"
+)
+
+// variable returns the term a variable holds, or "" if it can't be tracked.
+func (f *fn) variable(v *types.Var) term {
+	if !f.clean(v) {
+		return ""
+	}
+	t, ok := f.st.env[v]
+	if !ok {
+		t = f.fresh(v.Pos(), 0, v.Name())
+		f.st.env[v] = t
+	}
+	return t
+}
+
+// named gives an unknown value a name, so that contracts can talk about it.
+func (f *fn) named(t term, e ast.Expr, i int) term {
+	if t == "" {
+		t = f.fresh(e.Pos(), 200+i, src(e))
+	}
+	return t
+}
+
+// coerce converts t implicitly from the type of e to type to.
+func (f *fn) coerce(t term, e ast.Expr, to types.Type) term {
+	from := f.info.TypeOf(e)
+	if to == nil || from == nil {
+		return t
+	}
+	f.channelType(e.Pos(), from, to)
+	f.copied(e, from)
+	if _, tp := types.Unalias(to).(*types.TypeParam); tp || !types.IsInterface(to) || types.IsInterface(from) || f.info.Types[e].IsNil() {
+		return t
+	}
+	id := f.fresh(e.Pos(), 300, src(e))
+	f.learn(ne(id, "nil")) // even a nil pointer makes a non-nil interface
+	return id
+}
+
+func isPtr(t types.Type) bool { _, ok := under(t).(*types.Pointer); return ok }
+
+// copied reports copying an existing value of a type that forbids it.
+func (f *fn) copied(e ast.Expr, t types.Type) {
+	if op := f.op(t, "copy"); op == nil || !op.Never || isPtr(t) {
+		return
+	}
+	switch ast.Unparen(e).(type) {
+	case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.StarExpr:
+		f.report(e.Pos(), "a %s must never be copied", f.checker.str(t))
+	}
+}
+
+// channelType reports a channel losing or gaining its contract.
+func (f *fn) channelType(pos token.Pos, from, to types.Type) {
+	if _, ok := from.Underlying().(*types.Chan); !ok || typeKey(from) == typeKey(to) {
+		return
+	}
+	for _, t := range []types.Type{from, to} {
+		if f.op(t, "send") != nil || f.op(t, "recv") != nil {
+			f.report(pos, "converting %s to %s would lose track of what the channel carries", f.checker.str(from), f.checker.str(to))
+			return
+		}
+	}
+}
+
+func (f *fn) multi(e ast.Expr) []term {
+	if call, ok := ast.Unparen(e).(*ast.CallExpr); ok {
+		return f.call(call)
+	}
+	return []term{f.expr(e)}
+}
+
+// tuple evaluates e in a context that wants n values.
+func (f *fn) tuple(e ast.Expr, n int) []term {
+	e = ast.Unparen(e)
+	var out []term
+	switch x := e.(type) {
+	case *ast.CallExpr:
+		out = f.call(x)
+	case *ast.UnaryExpr: // v, ok := <-ch
+		ch := f.expr(x.X)
+		v, ok := f.fresh(e.Pos(), 0, src(e)), f.fresh(e.Pos(), 1, "ok")
+		f.receive(f.info.TypeOf(x.X), ch, v, ok, e.Pos())
+		out = []term{v, ok}
+	case *ast.TypeAssertExpr:
+		f.expr(x.X)
+	case *ast.IndexExpr:
+		f.expr(x.X)
+		f.expr(x.Index)
+	default:
+		f.expr(e)
+	}
+	for len(out) < n {
+		out = append(out, "")
+	}
+	return out
+}
+
+// receive gives what a receive operation provides. ok is the term that says
+// whether a value arrived.
+func (f *fn) receive(t types.Type, ch, v, ok term, pos token.Pos) {
+	op := f.op(t, "recv")
+	if op == nil {
+		return
+	}
+	if ch == "" {
+		ch = f.fresh(pos, 7, "the channel")
+	}
+	b := binding{{valuePH, v}, {chanPH, ch}, {okPH, ok}}
+	for _, cl := range op.Clauses {
+		for _, a := range cl.A {
+			f.give(b.assert(a), b.atoms(cl.If), pos)
+		}
+	}
+}
+
+// expr evaluates e and returns the term for its value, or "".
+func (f *fn) expr(e ast.Expr) term {
+	tv := f.info.Types[e]
+	if tv.IsType() {
+		return ""
+	}
+	if tv.Value != nil {
+		return constTerm(tv.Value)
+	}
+	if tv.IsNil() {
+		return "nil"
+	}
+	switch e := e.(type) {
+	case *ast.ParenExpr:
+		return f.expr(e.X)
+
+	case *ast.Ident:
+		switch obj := f.info.ObjectOf(e).(type) {
+		case *types.Var:
+			return f.variable(obj)
+		case *types.Func:
+			f.funcValue(obj, e.Pos())
+		}
+		return ""
+
+	case *ast.SelectorExpr:
+		s := f.info.Selections[e]
+		if s == nil {
+			if fn, ok := f.info.Uses[e.Sel].(*types.Func); ok {
+				f.funcValue(fn, e.Pos())
+			}
+			return ""
+		}
+		if s.Kind() == types.MethodExpr {
+			f.funcValue(s.Obj().(*types.Func), e.Pos())
+			return ""
+		}
+		x := f.expr(e.X)
+		if s.Kind() == types.MethodVal {
+			f.method(e, s, x)
+			f.funcValue(s.Obj().(*types.Func), e.Pos())
+			return ""
+		}
+		return f.path(e, s, x, false)
+
+	case *ast.IndexExpr:
+		if fn := f.funcRef(e.X); fn != nil && f.info.Instances[funcIdent(e.X)].TypeArgs != nil {
+			f.funcValue(fn, e.Pos())
+			return ""
+		}
+		x, i := f.expr(e.X), f.expr(e.Index)
+		f.indexPanics(e, x, i, false)
+		return ""
+
+	case *ast.IndexListExpr:
+		if fn := f.funcRef(e.X); fn != nil {
+			f.funcValue(fn, e.Pos())
+		}
+		return ""
+
+	case *ast.SliceExpr:
+		return f.slice(e)
+
+	case *ast.StarExpr:
+		x := f.expr(e.X)
+		f.deref(e.X, x)
+		f.access(e.X, x, f.info.TypeOf(e.X), e.Pos(), false)
+		for _, d := range f.defs {
+			if k := typeKey(tv.Type); k != "" && strings.HasPrefix(d.Field, k+".") {
+				f.report(e.Pos(), "copying a %s would copy its field %s, and what that stands for", f.checker.str(tv.Type), d.Field[len(k)+1:])
+				break
+			}
+		}
+		return ""
+
+	case *ast.UnaryExpr:
+		return f.unary(e)
+
+	case *ast.BinaryExpr:
+		return f.binary(e)
+
+	case *ast.CallExpr:
+		if out := f.call(e); len(out) > 0 {
+			return out[0]
+		}
+		return ""
+
+	case *ast.FuncLit:
+		ct, _ := f.head(e)
+		if ct != nil && len(ct.Clauses) > 0 {
+			f.report(e.Pos(), "a contract on a function literal is only understood in a go statement")
+		}
+		f.closure(e, nil, nil, "this closure")
+		id := f.fresh(e.Pos(), 0, "the closure")
+		f.learn(ne(id, "nil"))
+		return id
+
+	case *ast.CompositeLit:
+		return f.composite(e, false)
+
+	case *ast.TypeAssertExpr:
+		f.expr(e.X)
+		f.mayPanic(e.Pos(), "a type assertion")
+		return ""
+	}
+	f.report(e.Pos(), "unsupported expression %T", e)
+	return ""
+}
+
+func funcIdent(e ast.Expr) *ast.Ident {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		return e
+	case *ast.SelectorExpr:
+		return e.Sel
+	}
+	return nil
+}
+
+func (f *fn) unary(e *ast.UnaryExpr) term {
+	switch e.Op {
+	case token.ARROW:
+		ch := f.expr(e.X)
+		ct := f.info.TypeOf(e.X)
+		op := f.op(ct, "recv")
+		if op == nil {
+			return ""
+		}
+		v := f.fresh(e.Pos(), 0, src(e))
+		if !slices.ContainsFunc(op.Clauses, func(cl Clause) bool { return strings.Contains(fmt.Sprint(cl), okPH) }) {
+			f.receive(ct, ch, v, "true", e.Pos())
+		} else if isPtr(f.info.TypeOf(e)) { // nil if the channel is closed
+			ok := f.fresh(e.Pos(), 1, src(e)+" != nil")
+			st := f.st
+			f.receive(ct, ch, v, ok, e.Pos())
+			f.st = st
+			for t, h := range f.st.toks {
+				if h.guard[0] == eq(ok, "true") {
+					f.st.toks[t] = when(ne(v, "nil"))
+				}
+			}
+		} else {
+			f.report(e.Pos(), "use v, ok := <-%s, so that a closed channel can be told apart", src(e.X))
+		}
+		return v
+	case token.AND:
+		if lit, ok := ast.Unparen(e.X).(*ast.CompositeLit); ok {
+			return f.composite(lit, true)
+		}
+		f.lvalueAddr(e.X)
+		id := f.fresh(e.Pos(), 0, src(e))
+		f.learn(ne(id, "nil"))
+		return id
+	}
+	f.expr(e.X)
+	return ""
+}
+
+// lvalueAddr evaluates &x, and rejects pointers into protected memory.
+func (f *fn) lvalueAddr(x ast.Expr) {
+	x = ast.Unparen(x)
+	if t := f.info.TypeOf(x); t != nil && !isPtr(t) {
+		if op := f.op(t, "addr"); op != nil && op.Never {
+			f.report(x.Pos(), "a %s must never have its address taken", f.checker.str(t))
+		}
+	}
+	switch x := x.(type) {
+	case *ast.Ident:
+		if f.owned[typeKey(f.info.TypeOf(x))] {
+			if _, ptr := f.info.TypeOf(x).Underlying().(*types.Pointer); !ptr {
+				f.report(x.Pos(), "%s is owned, so allocate it with &%s{} to track it", src(x), f.checker.str(f.info.TypeOf(x)))
+			}
+		}
+	case *ast.SelectorExpr:
+		s := f.info.Selections[x]
+		if s == nil {
+			return
+		}
+		f.path(x, s, f.expr(x.X), false)
+		if key, base := f.lastField(s); key != "" {
+			switch {
+			case len(f.defsOf(key)) > 0:
+				f.report(x.Pos(), "a pointer to %s would hide who uses what it stands for", src(x))
+			case f.consts[key]:
+				f.report(x.Pos(), "a pointer to the const field %s could change it", src(x))
+			case f.owned[typeKey(base)]:
+				f.report(x.Pos(), "a pointer into the owned %s would escape its owner", f.checker.str(base))
+			}
+		}
+	default:
+		f.expr(x)
+	}
+}
+
+// defsOf lists the abstract tokens defined for a field.
+func (c *checker) defsOf(field string) (out []*Def) {
+	for _, k := range sortedKeys(c.defs, func(s string) string { return s }) {
+		if c.defs[k].Field == field {
+			out = append(out, c.defs[k])
+		}
+	}
+	return out
+}
+
+func (f *fn) lastField(s *types.Selection) (key string, base types.Type) {
+	t := s.Recv()
+	for i, k := range s.Index() {
+		if p, ok := t.Underlying().(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok {
+			return "", nil
+		}
+		if i == len(s.Index())-1 {
+			return fieldKey(t, st.Field(k)), t
+		}
+		t = st.Field(k).Type()
+	}
+	return "", nil
+}
+
+func (f *fn) binary(e *ast.BinaryExpr) term {
+	switch e.Op {
+	case token.LAND, token.LOR:
+		t, fl := f.cond(e)
+		f.st = f.merge(e, t, fl)
+		return ""
+	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+		f.expr(e.X)
+		f.expr(e.Y)
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			f.comparePanics(e.X, e.Y)
+		}
+		return ""
+	}
+	return f.arith(e.Op, e.X, e.Y, e.OpPos)
+}
+
+func (f *fn) merge(e ast.Expr, states ...*state) *state {
+	at := "c" + strings.TrimSuffix(strings.TrimPrefix(f.siteName(e), idOpen), idClose)
+	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(tok) {}}
+	s := j.join(states)
+	for _, id := range ids(s.key()) {
+		if strings.HasPrefix(id, idOpen+"φ"+at+".") {
+			for _, fr := range f.frames {
+				fr.g.site[id] = fr.block
+			}
+		}
+	}
+	return s
+}
+
+func (f *fn) siteName(e ast.Expr) string {
+	return idOpen + constant.MakeInt64(int64(e.Pos())).ExactString() + "e" + constant.MakeInt64(int64(e.End())).ExactString() + idClose
+}
+
+// arith evaluates x op y, with y nil meaning 1. The result has a name only if
+// it can't have overflowed.
+func (f *fn) arith(op token.Token, x, y ast.Expr, pos token.Pos) term {
+	tx := f.expr(x)
+	ty := "c:1"
+	if y != nil {
+		ty = f.expr(y)
+		f.arithPanics(op, x, y)
+	}
+	k, ok := intConst(ty)
+	b, isBasic := under(f.info.TypeOf(x)).(*types.Basic)
+	if !ok || tx == "" || !isBasic || b.Info()&types.IsInteger == 0 || op != token.ADD && op != token.SUB || k < 0 {
+		return ""
+	}
+	th := f.st.theory()
+	safe := false
+	if op == token.SUB {
+		d, ok := th.dist(zero, th.norm(tx))
+		safe = ok && d <= -k
+	} else {
+		if b.Kind() == types.Int || b.Kind() == types.Int64 {
+			d, ok := th.dist(th.norm(tx), zero)
+			safe = ok && d+k < 1<<31
+		}
+		for _, a := range th.le { // x+k <= some other value of the same type
+			if !isConst(a.B) {
+				if d, ok := th.dist(th.norm(tx), a.B); ok && d <= -k {
+					safe = true
+				}
+			}
+		}
+	}
+	if !safe {
+		return ""
+	}
+	if op == token.SUB {
+		k = -k
+	}
+	id := f.fresh(pos, 0, "")
+	f.learn(le(id, tx, k))
+	f.learn(le(tx, id, -k))
+	return id
+}
+
+// cond evaluates a condition and returns the states where it holds and not.
+func (f *fn) cond(e ast.Expr) (yes, no *state) {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			yes, no = f.cond(e.X)
+			return no, yes
+		}
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.LAND:
+			t1, f1 := f.cond(e.X)
+			f.st = t1
+			t2, f2 := f.cond(e.Y)
+			return t2, f.merge(e, f1, f2)
+		case token.LOR:
+			t1, f1 := f.cond(e.X)
+			f.st = f1
+			t2, f2 := f.cond(e.Y)
+			return f.merge(e, t1, t2), f2
+		case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+			x, y := f.expr(e.X), f.expr(e.Y)
+			if e.Op == token.EQL || e.Op == token.NEQ {
+				f.comparePanics(e.X, e.Y)
+			}
+			if x == "" || y == "" || !f.simple(e.X, e.Y) {
+				break
+			}
+			var a Atom
+			switch e.Op {
+			case token.EQL:
+				a = eq(x, y)
+			case token.NEQ:
+				a = ne(x, y)
+			case token.LSS:
+				a = le(x, y, -1)
+			case token.LEQ:
+				a = le(x, y, 0)
+			case token.GTR:
+				a = le(y, x, -1)
+			case token.GEQ:
+				a = le(y, x, 0)
+			}
+			if a.Op == "le" {
+				if b, ok := under(f.info.TypeOf(e.X)).(*types.Basic); !ok || b.Info()&types.IsInteger == 0 {
+					break
+				}
+			}
+			return f.split(a)
+		}
+		if e.Op != token.LAND && e.Op != token.LOR {
+			if e.Op == token.EQL || e.Op == token.NEQ || e.Op == token.LSS || e.Op == token.LEQ || e.Op == token.GTR || e.Op == token.GEQ {
+				return f.st.clone(), f.st.clone()
+			}
+		}
+	}
+	t := f.expr(e)
+	if t == "" {
+		return f.st.clone(), f.st.clone()
+	}
+	return f.split(eq(t, "true"))
+}
+
+func (f *fn) split(a Atom) (yes, no *state) {
+	st := f.st
+	yes, no = st.clone(), st.clone()
+	f.st = no
+	f.learn(a.not())
+	f.st = yes
+	f.learn(a)
+	f.st = st
+	return yes, no
+}
+
+// simple reports whether == on x and y is ordinary equality of values, which
+// it isn't for floats (NaN) or interfaces.
+func (f *fn) simple(x, y ast.Expr) bool {
+	if f.info.Types[x].IsNil() || f.info.Types[y].IsNil() {
+		return true
+	}
+	ok := func(t types.Type) bool {
+		switch t := under(t).(type) {
+		case *types.Basic:
+			return t.Info()&(types.IsInteger|types.IsString|types.IsBoolean) != 0
+		case *types.Pointer, *types.Chan:
+			return true
+		}
+		return false
+	}
+	return ok(f.info.TypeOf(x)) && ok(f.info.TypeOf(y))
+}
+
+func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
+	typ := f.info.TypeOf(e)
+	t := typ.Underlying()
+	if p, ok := t.(*types.Pointer); ok { // elided & in a nested literal
+		typ, t, addr = p.Elem(), p.Elem().Underlying(), true
+	}
+	st, isStruct := t.(*types.Struct)
+	fields := map[string]term{}
+	keyed := false
+	for i, el := range e.Elts {
+		var to types.Type
+		name := ""
+		if kv, ok := el.(*ast.KeyValueExpr); ok {
+			keyed = true
+			if isStruct {
+				name = kv.Key.(*ast.Ident).Name
+				for fd := range st.Fields() {
+					if fd.Name() == name {
+						to = fd.Type()
+					}
+				}
+			} else {
+				f.expr(kv.Key)
+			}
+			el = kv.Value
+		} else if isStruct {
+			name, to = st.Field(i).Name(), st.Field(i).Type()
+		}
+		switch t := t.(type) {
+		case *types.Slice:
+			to = t.Elem()
+		case *types.Array:
+			to = t.Elem()
+		case *types.Map:
+			to = t.Elem()
+		}
+		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.special[typeKey(f.info.TypeOf(inner))] {
+			// Nothing can refer to this element again, so learn nothing about it.
+			was := f.quiet
+			f.quiet = true
+			f.expr(el)
+			f.quiet = was
+			continue
+		}
+		v := f.coerce(f.expr(el), el, to)
+		if isStruct {
+			fields[name] = f.named(v, el, 0)
+		}
+	}
+	if m, ok := t.(*types.Map); ok && !hashable(m.Key()) {
+		f.mayPanic(e.Pos(), "hashing an interface key")
+	}
+	id := f.fresh(e.Pos(), 0, litName(e))
+	switch t.(type) {
+	case *types.Struct:
+		if addr {
+			f.learn(ne(id, "nil"))
+		}
+		for i := range st.NumFields() {
+			fd := st.Field(i)
+			key := fieldKey(typ, fd)
+			v, set := fields[fd.Name()]
+			if !set {
+				v = f.zeroField(e, i, fd)
+			}
+			if f.consts[key] || !addr {
+				f.learn(eq(id+"."+fd.Name(), v))
+			}
+		}
+		// What a field stands for starts out inside it, so it must be given up.
+		for i := range st.NumFields() {
+			for _, d := range f.defsOf(fieldKey(typ, st.Field(i))) {
+				if !addr {
+					f.report(e.Pos(), "%s has a field that stands for permits, so build it with &", f.checker.str(typ))
+				}
+				for _, a := range d.A {
+					a = a.replace(recvPH, id)
+					if len(a.Args) > 0 && f.st.entails(eq(a.Args[0], "nil")) {
+						continue
+					}
+					f.take(a, e.Pos(), "building this puts something inside "+st.Field(i).Name()+", which needs")
+				}
+			}
+		}
+		if addr {
+			f.made(typ, id, e.Pos())
+		}
+	default:
+		f.learn(ne(id, "nil"))
+		if _, ok := t.(*types.Slice); ok && !keyed {
+			n := constTerm(constant.MakeInt64(int64(len(e.Elts))))
+			f.learn(le("len("+id+")", n, 0))
+			f.learn(le(n, "len("+id+")", 0))
+		}
+	}
+	return id
+}
+
+// made applies the rule for new values of a type.
+func (f *fn) made(t types.Type, id term, pos token.Pos) {
+	op := f.op(t, "new")
+	if op == nil {
+		return
+	}
+	b := binding{{valuePH, id}}
+	for _, cl := range op.Clauses {
+		for _, a := range cl.A {
+			if a = b.assert(a); cl.Verb == "requires" {
+				f.take(a, pos, "making a "+f.checker.str(t)+" requires")
+			}
+		}
+	}
+	for _, cl := range op.Clauses {
+		for _, a := range cl.A {
+			if a = b.assert(a); cl.Verb == "provides" {
+				f.give(a, b.atoms(cl.If), pos)
+			}
+		}
+	}
+}
+
+func (f *fn) zeroField(e ast.Expr, i int, v *types.Var) term {
+	switch t := v.Type().Underlying().(type) {
+	case *types.Basic:
+		if t.Info()&types.IsInteger != 0 {
+			return zero
+		}
+		if t.Info()&types.IsBoolean != 0 {
+			return "false"
+		}
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature, *types.Interface:
+		return "nil"
+	}
+	return f.fresh(e.Pos(), 400+i, v.Name())
+}
+
+// ---- memory ----
+
+// path follows a field selection from x, checking every pointer on the way.
+func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, x term, write bool) term {
+	typ := s.Recv()
+	t := x
+	idx := s.Index()
+	private := f.isPrivate(e.X)
+	for i, k := range idx {
+		base := typ
+		p, ptr := typ.Underlying().(*types.Pointer)
+		if ptr {
+			base = p.Elem()
+			if i == 0 {
+				f.deref(e.X, t)
+			} else if t == "" || !f.st.entails(ne(t, "nil")) {
+				f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
+			}
+		}
+		st, ok := base.Underlying().(*types.Struct)
+		if !ok {
+			f.mayPanic(e.Pos(), src(e))
+			return ""
+		}
+		fd := st.Field(k)
+		key := fieldKey(base, fd)
+		isConst := f.consts[key]
+		last := i == len(idx)-1
+		if isConst && last && write && (ptr || !private) {
+			f.report(e.Pos(), "%s is const, so it can only be set when the struct is built", src(e))
+		}
+		if !isConst && f.owned[typeKey(base)] {
+			if ptr {
+				f.access(e, t, typ, e.Pos(), write)
+			} else if !private {
+				f.report(e.Pos(), "%s is part of an owned %s held by value; use a pointer so its owner can be tracked", src(e), f.checker.str(base))
+			}
+		}
+		if ptr {
+			private = false
+		}
+		if t != "" && (isConst || !ptr) {
+			t += "." + fd.Name()
+		} else {
+			t = ""
+		}
+		typ = fd.Type()
+	}
+	return t
+}
+
+// isPrivate reports whether e is a value no one else can reach: part of a
+// clean local variable, or a temporary.
+func (f *fn) isPrivate(e ast.Expr) bool {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CallExpr, *ast.CompositeLit, *ast.UnaryExpr, *ast.StarExpr, *ast.TypeAssertExpr:
+		return true // reading through * was checked on the way
+	default:
+		return f.clean(f.root(x))
+	}
+}
+
+// access checks that the function may touch *p, if its type has rules.
+func (f *fn) access(e ast.Expr, p term, typ types.Type, pos token.Pos, write bool) {
+	name, what := "read", "reading"
+	if write {
+		name, what = "write", "writing"
+	}
+	op := f.op(typ, name)
+	if op == nil {
+		return
+	}
+	owner := f.describe(p)
+	if p == "" {
+		if sel, ok := ast.Unparen(e).(*ast.SelectorExpr); ok {
+			owner = src(sel.X)
+		} else {
+			owner = src(e)
+		}
+		f.names["‹?›"] = owner
+	}
+	b := binding{{valuePH, p}}
+	if p == "" {
+		b[0][1] = "‹?›"
+	}
+	for _, cl := range op.Clauses {
+		for _, a := range cl.A {
+			a = b.assert(a)
+			if p != "" {
+				if _, why := f.lendable(a); why == "" {
+					continue
+				}
+			}
+			f.report(pos, "%s %s needs %s", what, src(e), f.str(a))
+			if p != "" && a.Token != "" { // say it once
+				t := mkTok(strings.TrimPrefix(a.Token, readPrefix), a.Args)
+				f.st.toks[t] = hold{}
+			}
+		}
+	}
+}
+
+func (f *fn) deref(e ast.Expr, x term) {
+	if x == "" || !f.st.entails(ne(x, "nil")) {
+		f.mayPanic(e.Pos(), src(e)+" being nil")
+	}
+	if x != "" {
+		f.learn(ne(x, "nil")) // execution continues only if it wasn't nil
+	}
+}
+
+func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
+	recv := s.Obj().(*types.Func).Signature().Recv()
+	if types.IsInterface(recv.Type()) {
+		return
+	}
+	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
+	_, ptr := s.Recv().Underlying().(*types.Pointer)
+	if ptr && !ptrRecv && len(s.Index()) == 1 {
+		if p := s.Recv().Underlying().(*types.Pointer); true {
+			if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
+				f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), e.Sel.Name)
+			}
+		}
+	}
+	if len(s.Index()) > 1 && ptr || ptr && !ptrRecv {
+		f.deref(e.X, x)
+		if ptr && !ptrRecv && len(s.Index()) == 1 {
+			f.access(e.X, x, s.Recv(), e.Pos(), false)
+		}
+	}
+}
+
+func (f *fn) inBounds(x, i term, max int64) bool {
+	return x != "" && i != "" && f.st.entails(le(zero, i, 0)) && f.st.entails(le(i, "len("+x+")", max))
+}
+
+func (f *fn) indexPanics(e *ast.IndexExpr, x, i term, store bool) {
+	switch t := under(f.info.TypeOf(e.X)).(type) {
+	case *types.Map:
+		if store && (x == "" || !f.st.entails(ne(x, "nil"))) {
+			f.mayPanic(e.Pos(), "writing to "+src(e.X)+" as a nil map")
+		}
+		if !hashable(t.Key()) {
+			f.mayPanic(e.Pos(), "hashing an interface key")
+		}
+		return
+	case *types.Array:
+		n := constTerm(constant.MakeInt64(t.Len()))
+		if i != "" && f.st.entails(le(zero, i, 0)) && f.st.entails(le(i, n, -1)) {
+			return
+		}
+	case *types.Slice, *types.Basic:
+		if f.inBounds(x, i, -1) {
+			return
+		}
+	}
+	f.mayPanic(e.Pos(), "indexing "+src(e))
+}
+
+func (f *fn) slice(e *ast.SliceExpr) term {
+	x := f.expr(e.X)
+	lo, hi := zero, ""
+	if e.Low != nil {
+		lo = f.expr(e.Low)
+	}
+	if e.High != nil {
+		hi = f.expr(e.High)
+	} else if x != "" {
+		hi = "len(" + x + ")"
+	}
+	if e.Max != nil {
+		f.expr(e.Max)
+	}
+	_, ptr := under(f.info.TypeOf(e.X)).(*types.Pointer)
+	all := e.Low == nil && e.High == nil && !ptr
+	ok := !ptr && e.Max == nil && lo != "" && hi != "" && x != "" && f.st.entails(le(zero, lo, 0)) &&
+		f.st.entails(le(lo, hi, 0)) && f.st.entails(le(hi, "len("+x+")", 0))
+	if !ok && !all {
+		f.mayPanic(e.Pos(), "slicing "+src(e.X))
+	}
+	return ""
+}
+
+func (f *fn) arithPanics(op token.Token, x, y ast.Expr) {
+	ty := f.info.Types[y]
+	switch op {
+	case token.QUO, token.REM:
+		if b, ok := under(f.info.TypeOf(x)).(*types.Basic); ok && b.Info()&types.IsInteger == 0 {
+			return
+		}
+		if ty.Value != nil && constant.Sign(ty.Value) != 0 {
+			return
+		}
+		if v, ok := ast.Unparen(y).(*ast.Ident); ok {
+			if o, ok := f.info.ObjectOf(v).(*types.Var); ok {
+				if t := f.variable(o); t != "" && f.st.entails(ne(t, zero)) {
+					return
+				}
+			}
+		}
+		f.mayPanic(y.Pos(), "dividing by "+src(y))
+	case token.SHL, token.SHR:
+		if b, ok := under(ty.Type).(*types.Basic); ty.Value == nil && !(ok && b.Info()&types.IsUnsigned != 0) {
+			f.mayPanic(y.Pos(), "shifting by "+src(y))
+		}
+	}
+}
+
+func (f *fn) comparePanics(x, y ast.Expr) {
+	if f.info.Types[x].IsNil() || y != nil && f.info.Types[y].IsNil() {
+		return
+	}
+	tx := f.info.TypeOf(x)
+	if tx == nil || f.info.Types[x].IsType() || hashable(tx) || y != nil && hashable(f.info.TypeOf(y)) {
+		return
+	}
+	f.mayPanic(x.Pos(), "comparing interface values")
+}
+
+func hashable(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		return false
+	case *types.Array:
+		return hashable(u.Elem())
+	case *types.Struct:
+		for v := range u.Fields() {
+			if !hashable(v.Type()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func litName(e *ast.CompositeLit) string {
+	if e.Type == nil {
+		return "a composite literal"
+	}
+	return "the new " + src(e.Type)
+}
