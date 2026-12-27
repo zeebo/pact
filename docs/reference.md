@@ -1,0 +1,738 @@
+# Reference
+
+Every directive is a comment that starts with `//pact:`, with no space after the
+slashes. New to pact? Read the [guide](guide.md) first.
+
+- [Summary](#summary)
+- [How to write things](#how-to-write-things): tokens, comparisons, names, `read`, `if`, `or`
+- [Declarations](#declarations), at package level
+- [Contracts](#contracts), on functions and methods
+- [Fields](#fields)
+- [Types](#types)
+- [Inside a body](#inside-a-body)
+- [Workspace contracts](#workspace-contracts)
+- [Prelude](#prelude)
+
+## Summary
+
+**Built in** means pact itself knows it. **Shorthand** means it stands for other
+directives, which you could write yourself. **Prelude** tokens aren't directives.
+They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt).
+
+| Directive | Goes on | Kind | In short |
+|---|---|---|---|
+| [`fact`](#fact) | package | built in | declares something that never becomes false |
+| [`permit`](#permit) | package | built in | declares something used up by whoever requires it |
+| [`must`](#must) | package | built in | a permit that can't be forgotten |
+| [`abstract`](#abstract) | package | built in | a token that each field defines |
+| [`rule`](#rule) | package | built in | how tokens follow from each other |
+| [`requires`](#requires) | function | built in | the caller needs this |
+| [`provides`](#provides) | function | built in | the caller gets this |
+| [`always`](#always) | function | built in | the caller gets this even after a panic |
+| [`borrows`](#borrows) | function | built in | the caller needs this, and keeps it |
+| [`nopanic`](#nopanic) | function | built in | can't panic |
+| [`noreturn`](#noreturn) | function | built in | ends the process |
+| [`never`](#never) | function | built in | what won't be done to a parameter |
+| [`fn`](#fn) | function | built in | a contract for a function parameter |
+| [`free`](#free) | function | built in | has nothing to say |
+| [`reads`](#reads-writes), [`writes`](#reads-writes) | function | shorthand | needs access to owned data |
+| [`noescape`](#noescape) | function | shorthand | doesn't keep a parameter |
+| [`const`](#const) | field | built in | never changes |
+| [`where`](#where) | field | built in | what an abstract token means here |
+| [`guards`](#guards) | field | shorthand | what a lock protects |
+| [`on`](#on) | type | built in | what an operation needs or gives |
+| [`strict`](#strict) | type | built in | every method needs a contract |
+| [`owned`](#owned) | struct type | shorthand | fields need `Own` |
+| [`carries`](#carries) | channel type | shorthand | sending hands permits over |
+| [`assume`](#assume) | body, or before a contract | built in | believe this |
+| [`assert`](#assert) | body | built in | check this |
+| [`use`](#use) | body | built in | use up a permit |
+| [`turn`](#turn) | body | built in | apply a `becomes` rule |
+| [`fold`](#fold-unfold), [`unfold`](#fold-unfold) | body | built in | swap a token with its definition |
+| [`freeze`](#freeze) | body | shorthand | nobody will change this again |
+| [`distrust`](#distrust) | workspace contract | built in | reject a dependency's assumptions |
+
+## How to write things
+
+**A token** is written like a call: `Durable(l, n)`. From another package it is
+`wal.Durable(l, n)`. That package must be imported there, and `import _` is
+enough.
+
+**A comparison** uses `==`, `!=`, `<`, `<=`, `>` or `>=`. Integers may have a
+constant added: `m <= n+1`. A boolean can stand alone: `ok`, `!ok`.
+
+**Values** in tokens and comparisons must be things that can't change:
+
+| You can write | Notes |
+|---|---|
+| a parameter or result | by name |
+| `arg0`, `arg1`, ... and `result0`, ... | if it has no name |
+| the receiver | by name, or `recv` |
+| a local variable | only inside a body |
+| `x.f` | if `x` is a pointer, `f` must be marked [`const`](#const) |
+| `len(x)` | for slices, strings and arrays |
+| constants, `nil`, `true`, `false` | |
+
+A parameter means its value when the function was called, even if the body
+reassigns it.
+
+**`&&`** joins several. **`or`** offers two choices, only in `requires` and `use`.
+
+**`if`** adds a condition, only in `provides`. The condition is a comparison, or
+several joined by `&&`. What it provides can be a comparison too, as in
+`provides x != nil if err == nil`.
+
+**`read P(x)`** is the read-only version of a permit. Whoever holds `P(x)`, or
+only `read P(x)`, can lend out `read P(x)`. Nobody can hold both `P(x)` and
+`read P(x)`.
+
+**Comments** can follow after `//`:
+
+```go
+//pact:permit Ticket(n int) // one per seat
+```
+
+**Placement.** Contracts belong in the comment directly above the function. Put
+a blank line between a declaration and a function that follows it, so it doesn't
+look like part of the function's documentation.
+
+## Declarations
+
+These stand on their own, anywhere at package level. Parameters are written like
+Go parameters. A parameter of interface type, such as `x any`, accepts anything.
+
+### `fact`
+
+`//pact:fact Name(x T, ...)`
+
+Once true, always true. Requiring it doesn't use it up. Goroutines and closures
+created after it became true know it too.
+
+```go
+//pact:fact Seen(id int)
+
+//pact:assume provides Seen(id)
+func record(id int) {}
+
+//pact:requires Seen(id)
+func reply(id int) {}
+
+func handle(id int) {
+	record(id)
+	reply(id)
+	go func() { reply(id) }()
+}
+```
+
+### `permit`
+
+`//pact:permit Name(x T, ...)`
+
+There is only one, and requiring it uses it up. It can also go unused.
+
+```go
+//pact:permit Turn(player int)
+
+//pact:requires Turn(player)
+func move(player int) {}
+
+//pact:requires Turn(player)
+func cheat(player int) {
+	move(player)
+	move(player) // error: requires Turn(player)
+}
+
+//pact:requires Turn(player)
+func pass(player int) {}
+```
+
+### `must`
+
+`//pact:must Name(x T, ...)`
+
+A permit that has to be used up on every path out of a function, including
+panics, or handed to the caller with `provides`.
+
+```go
+//pact:must Rented(car string)
+
+//pact:assume provides Rented(car)
+func rent(car string) {}
+
+//pact:requires Rented(car)
+func giveBack(car string) {
+	//pact:use Rented(car)
+}
+
+func joyride(car string) {
+	rent(car)
+} // error: Rented(car) is still held at this return
+```
+
+**A definition** can follow a `fact`, `permit` or `must`, after `=`. See
+[`fold`](#fold-unfold). A fact can only stand for facts and comparisons, and a
+permit can't stand for a must.
+
+### `abstract`
+
+`//pact:abstract Name(x T, ...)`
+
+Has no meaning until a field gives it one with [`where`](#where). It lets one
+contract, such as that of `Lock`, mean something different for every lock.
+
+A contract line that mentions an abstract token is skipped for fields that don't
+define it. So pact ignores locks that nobody described.
+
+```go
+//pact:abstract Slot(s any)
+
+type Sem struct{}
+
+//pact:assume provides Slot(s)
+func (s *Sem) Take() {}
+
+//pact:requires Slot(s)
+func (s *Sem) Put() {}
+
+//pact:permit Tape(d *Drive)
+
+type Drive struct{}
+
+//pact:borrows Tape(d)
+func (d *Drive) Rewind() {}
+
+type Library struct {
+	//pact:where Slot(sem) = Tape(drive)
+	sem Sem
+	//pact:const
+	drive *Drive
+}
+
+func (l *Library) Use() {
+	l.drive.Rewind() // error: borrows Tape(l.drive)
+	l.sem.Take()
+	l.drive.Rewind()
+	l.sem.Put()
+}
+```
+
+### `rule`
+
+`//pact:rule A && B gives C`
+
+C follows from A and B. A and B are facts or comparisons. C is a fact, or a
+`read` permit. Pact uses the rule on its own whenever it needs C.
+
+```go
+//pact:fact Applied(n int)
+//pact:rule Applied(n) && m <= n gives Applied(m)
+
+//pact:assume provides Applied(n)
+func apply(n int) {}
+
+//pact:requires Applied(n)
+func read(n int) {}
+
+func example(n int) {
+	apply(n)
+	if 5 <= n {
+		read(5)
+	}
+	read(6) // error: requires Applied(6)
+}
+```
+
+`//pact:rule A becomes B`
+
+One token can be exchanged for another, with [`turn`](#turn).
+
+Names in a rule stand for any value. Rules are trusted, and appear in the audit.
+
+## Contracts
+
+These go above a function, a method, a method in an interface, or `var _ = f`
+for [code you don't own](other-code.md).
+
+Pact checks both sides. Callers must meet the contract, and the body must keep
+it. With [`assume`](#assume) in front, the body's part is believed.
+
+On an **interface method**, every type converted to the interface must have a
+method with a matching contract. With `assume`, pact believes that they all do.
+
+| Directive | The caller | The body |
+|---|---|---|
+| `requires A` | must have A, and gives up permits | has A at the start |
+| `provides A` | gets A | must have A when it returns |
+| `always A` | gets A, even if the call panics | must have A on every way out |
+| `borrows A` | must have A, and keeps it | has A at the start, and must still have it on every way out |
+
+### `requires`
+
+`//pact:requires A`, `//pact:requires A or B`
+
+See the table above, and the examples under [Declarations](#declarations).
+
+With `or`, either one will do. The body starts with one of them, without knowing
+which:
+
+```go
+//pact:must Raised(flag int)
+//pact:fact Lowered(flag int)
+
+//pact:requires Raised(flag) or Lowered(flag)
+//pact:always Lowered(flag)
+func lower(flag int) {
+	//pact:use Raised(flag) or Lowered(flag)
+	//pact:assume Lowered(flag)
+}
+
+//pact:requires Raised(flag)
+func twice(flag int) {
+	lower(flag)
+	lower(flag)
+}
+```
+
+### `provides`
+
+`//pact:provides A`, `//pact:provides A if err == nil`
+
+If the call panics, it provides nothing. See [`always`](#always).
+
+With a condition, the caller must establish the condition before using A:
+
+```go
+//pact:fact Valid(s string)
+
+//pact:assume provides Valid(s) if ok
+func check(s string) (ok bool) { return s != "" }
+
+//pact:requires Valid(s)
+func store(s string) {}
+
+func example(s string) {
+	ok := check(s)
+	store(s) // error: which holds only if ok == true
+	if ok {
+		store(s)
+	}
+}
+```
+
+### `always`
+
+`//pact:always A`
+
+Like `provides`, but also true if the call panics. It can't have a condition or
+mention a result, because a panic returns nothing. The [guide](guide.md#panics)
+shows why a commit needs it.
+
+### `borrows`
+
+`//pact:borrows A`
+
+The caller has A again afterwards, even if the call panics. The body may lend A
+on, but not use it up.
+
+Two borrowed permits in one call must be different ones:
+
+```go
+//pact:permit Account(id int)
+
+//pact:borrows Account(from)
+//pact:borrows Account(to)
+func transfer(from, to int) {}
+
+//pact:borrows Account(a)
+func toSelf(a int) {
+	transfer(a, a) // error: borrows Account(a)
+}
+```
+
+### `nopanic`
+
+`//pact:nopanic`
+
+The function doesn't panic or call `runtime.Goexit`. Pact proves it, using nil
+checks, bounds checks and the function's own `requires` lines.
+
+```go
+//pact:requires p != nil
+//pact:nopanic
+func bump(p *int) { *p++ }
+
+//pact:nopanic
+func bad(p *int) {
+	*p++ // error: bad is nopanic, but p being nil may panic
+}
+```
+
+These count as possible panics unless pact can rule them out: nil pointers and
+maps, slice and array bounds, division, negative shifts, type assertions,
+comparing interfaces, sending on or closing channels, `make` with a variable
+size, and calls to anything that isn't `nopanic`.
+
+`pact.AbortOnPanic(f)` calls `f` and is always `nopanic`, because it ends the
+process if `f` panics.
+
+### `noreturn`
+
+`//pact:assume noreturn`
+
+The function ends the process, like `os.Exit`. Nothing after a call to it has to
+be checked. It can't be proven, so it needs `assume`.
+
+### `never`
+
+`//pact:never op(p), op(q), ...`
+
+The body won't do these things to a parameter, or to anything that may share
+memory with it.
+
+| Operation | Means |
+|---|---|
+| `store` | put it anywhere that outlives the call: a field, a global, a slice element, a map, a channel |
+| `return` | return it |
+| `go` | use it in a goroutine |
+| `write` | change the memory it refers to |
+| `addr` | take an address in it |
+| `copy` | copy the parameter itself to another variable or argument |
+
+Passing it to a function needs the same promise from that function.
+
+```go
+//pact:never write(b)
+func first(b []byte) byte { return b[0] }
+
+//pact:never write(b)
+func clearFirst(b []byte) {
+	first(b)
+	scramble(b) // error: passes it to scramble, which doesn't promise the same
+	b[0] = 0    // error: b is never to be written to
+}
+
+func scramble(b []byte) {}
+```
+
+`never` doesn't follow the order of statements. A variable that ever holds the
+parameter counts as the parameter throughout.
+
+### `noescape`
+
+`//pact:noescape p, q`
+
+Shorthand for `never store(p), return(p), go(p)`. The function doesn't keep `p`
+after it returns.
+
+### `reads`, `writes`
+
+`//pact:reads x, y` is shorthand for `borrows read Own(x)`, and so on.
+
+`//pact:writes x` is shorthand for `borrows Own(x)`.
+
+For parameters whose type is [`owned`](#owned).
+
+### `fn`
+
+`//pact:fn f <contract line>`
+
+Whatever is passed as the parameter `f` must satisfy the line. In return, the
+body may rely on it when it calls `f`.
+
+The line can be `requires`, `provides`, `borrows`, `nopanic`, `reads`, `writes`,
+`never` or `noescape`. It can use the names of `f`'s own parameters, and those of
+the outer function. Write several `fn` lines for several requirements.
+
+```go
+//pact:fn each requires i >= 0 && i < n
+//pact:fn each nopanic
+func repeat(n int, each func(i int)) {
+	for i := range n {
+		each(i)
+	}
+}
+
+func example(s []int) {
+	total := 0
+	repeat(3, func(i int) { total += i })
+	repeat(3, func(i int) { total += s[i] }) // error: indexing s[i] may panic
+}
+```
+
+The argument can be a function literal, a plain function, or a parameter that has
+the same `fn` lines. Method values aren't supported. Wrap them in a literal.
+
+### `free`
+
+`//pact:free`
+
+The function has nothing to say. It only matters for types marked
+[`strict`](#strict).
+
+## Fields
+
+These go above a struct field, or after it on the same line.
+
+### `const`
+
+`//pact:const`
+
+The field is set when the struct is built, and never changes. This lets contracts
+mention it, as in `Durable(r.log, n)`. It can be read without `Own`.
+
+```go
+type Log struct{}
+
+type Replica struct {
+	//pact:const
+	log  *Log
+	name string
+}
+
+//pact:fact Ready(l *Log)
+
+//pact:requires Ready(r.log)
+func (r *Replica) Start() {}
+
+func example(r *Replica, l *Log) {
+	r.log = l        // error: r.log is const
+	*r = Replica{}   // error: would change its const fields
+	r.name = "node1"
+}
+```
+
+Set it in the literal: `&Replica{log: l}`.
+
+### `where`
+
+`//pact:where Token(field) = A`
+
+Says what an [`abstract`](#abstract) token means for this field. `A` can mention
+the struct's other `const` fields. It can only be permits.
+
+Whatever A stands for starts out inside the field, so building the struct uses it
+up. The field also counts as `const`.
+
+It works on embedded fields too. Use the type's name: `where Inside(Mutex) = ...`.
+
+### `guards`
+
+`//pact:guards A`
+
+Shorthand, on a field `mu`, for `where Inside(mu) = A`. See
+[Locks](guide.md#locks).
+
+## Types
+
+These go above a type declaration.
+
+### `on`
+
+`//pact:on op <line>`
+
+What an operation on the type needs or gives.
+
+| Operation | Happens at | Line |
+|---|---|---|
+| `new` | `&T{...}` and `new(T)` | `provides A` or `requires A` |
+| `read` | reading a field through a pointer | `borrows A` |
+| `write` | writing a field through a pointer | `borrows A` |
+| `send` | `c <- v` | `requires A` |
+| `recv` | `<-c`, and `range c` | `provides A`, usually `if ok` |
+| `copy` | copying an existing value | `never` |
+| `addr` | `&x` | `never` |
+
+The value is called `v`. For `new`, `read` and `write`, it is a pointer to the
+struct. For channels, `c` is the channel and `ok` says whether a value arrived.
+Fields marked `const` don't count for `read`.
+
+```go
+//pact:permit Writer(j *Journal)
+
+// Journal can be read by anyone, but has one writer.
+//
+//pact:on new provides Writer(v)
+//pact:on write borrows Writer(v)
+type Journal struct{ n int }
+
+func example(other *Journal) int {
+	j := &Journal{}
+	j.n = 1
+	other.n = 1 // error: writing other.n needs Writer(other)
+	return other.n
+}
+
+//pact:on copy never
+type Once struct{ done bool }
+
+func copies(o *Once) bool {
+	p := *o // error: a Once must never be copied
+	return p.done
+}
+```
+
+A channel type with rules must be used by name. Converting it to a plain
+`chan T` is reported, because the rules would be lost.
+
+### `strict`
+
+`//pact:strict`
+
+Every method of the type, in the package that declares it, needs a contract. Use
+[`free`](#free) for those with nothing to say. This catches a new method that
+forgot to say what it needs.
+
+```go
+//pact:strict
+type Handle struct{}
+
+//pact:free
+func (h *Handle) Name() string { return "" }
+
+func (h *Handle) Read() {} // error: Read has no contract, but its type is strict
+```
+
+### `owned`
+
+`//pact:owned`
+
+Shorthand for:
+
+<!-- not checked -->
+```go
+//pact:on new provides Own(v)
+//pact:on read borrows read Own(v)
+//pact:on write borrows Own(v)
+```
+
+Only whoever holds `Own(x)` may touch the fields of `x`. See
+[Data with an owner](guide.md#data-with-an-owner).
+
+### `carries`
+
+`//pact:carries A`
+
+Shorthand, on a channel type, for `on send requires A` and
+`on recv provides A if ok`. A can't be a `must`, because a value that is never
+received would lose it.
+
+## Inside a body
+
+These are statements. They take effect where they stand, and can name any local
+variable in scope. A variable can't be named if its address is taken, or if a
+closure captures it and something reassigns it.
+
+### `assume`
+
+`//pact:assume A`
+
+A holds from here on. Pact believes it. This is where tokens come from.
+
+In front of `provides`, `always`, `borrows`, `nopanic`, `noreturn`, `never` or
+`noescape`, it means that the body isn't checked against that line. Everything
+else in the body still is.
+
+Every `assume` appears in the audit:
+`go vet -vettool=$(which pactvet) -pact.audit ./...`
+
+### `assert`
+
+`//pact:assert A`
+
+Check that A holds here. It uses nothing up. Good for finding out what pact knows
+at some point.
+
+```go
+//pact:fact Checked(n int)
+
+//pact:assume provides Checked(n) if ok
+func check(n int) (ok bool) { return n > 0 }
+
+func example(n int) {
+	if check(n) {
+		//pact:assert Checked(n)
+		n++
+		//pact:assert Checked(n) // error: assert Checked(n), which isn't established here
+	}
+}
+```
+
+### `use`
+
+`//pact:use A`
+
+Use up a permit. For the function that really does the work, such as the body of
+`Close`. It appears in the audit too, because it is a claim that the work is done.
+
+### `turn`
+
+`//pact:turn A into B`
+
+Give up A for B, if a [`rule`](#rule) says that A becomes B.
+
+```go
+//pact:permit Draft(id int)
+//pact:fact Published(id int)
+//pact:rule Draft(id) becomes Published(id)
+
+//pact:requires Draft(id)
+//pact:provides Published(id)
+func publish(id int) {
+	//pact:turn Draft(id) into Published(id)
+}
+```
+
+### `freeze`
+
+`//pact:freeze x`
+
+Shorthand for `turn Own(x) into Frozen(x)`. From here on, anyone may read `x` and
+nobody may write it.
+
+### `fold`, `unfold`
+
+`//pact:fold Name(x)` gives up what `Name(x)` stands for, and gives you `Name(x)`.
+`//pact:unfold Name(x)` does the reverse. `Name` must have been declared with a
+definition after `=`. See [Structs that hold
+something](guide.md#structs-that-hold-something).
+
+### In a `go` statement
+
+`requires` and `nopanic` can also stand at the top of a function literal in a
+`go` statement. `requires` moves those permits into the goroutine. See [Handing
+data to another goroutine](guide.md#handing-data-to-another-goroutine).
+
+## Workspace contracts
+
+### `distrust`
+
+`//pact:distrust`
+
+Above `var _ = pkg.Func`, in [workspace
+contracts](other-code.md#contracts-for-a-whole-workspace) only. Ignores every
+`assume` that other packages wrote on that function.
+
+## Prelude
+
+These tokens can be used without declaring or importing anything.
+
+| Token | Kind | Means |
+|---|---|---|
+| `Own(x)` | permit | the right to read and write what `x` points to |
+| `Frozen(x)` | fact | what `x` points to never changes again. It gives `read Own(x)` |
+| `Inside(m)` | abstract | what the lock `m` protects |
+| `Locked(m)` | must | `m` has to be unlocked |
+| `RLocked(m)` | must | `m` has to be read-unlocked |
+
+`Shared(x)` is another way to write `read Own(x)`.
+
+The prelude has contracts for:
+
+- `sync.Mutex` and `sync.RWMutex`, including `TryLock`
+- `errors.New` and `fmt.Errorf`, whose results aren't nil
+- `os.Exit`, `log.Fatal`, `log.Fatalf` and `log.Fatalln`, which don't return
+- `io.Reader`, `io.Writer`, and the `Read` and `Write` methods of a few common
+  types, which don't keep the buffer
+
+Everything there is written with the directives on this page. The only names pact
+itself knows are the ones the shorthands expand to: `Own`, `Frozen` and `Inside`.
