@@ -284,3 +284,14 @@ func (k *keeper) Write(p []byte) (int, error) { k.last = p; return len(p), nil }
 
 // An assumption about an interface asks nothing of its implementations.
 var _ io.Writer = (*keeper)(nil)
+
+// A promise about a function argument can be relied on.
+//
+//pact:noescape b
+//pact:fn f noescape p
+func lend(b []byte, f func(p []byte)) { f(b) }
+
+func lends(b []byte) (n int) {
+	lend(b, func(p []byte) { n = len(p) })
+	return n
+}

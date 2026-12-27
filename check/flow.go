@@ -266,6 +266,9 @@ func (f *fn) describe(t term) string {
 	if t == "" {
 		return "?"
 	}
+	if isConst(t) { // not the variable that happens to hold it
+		return plainTerm(t)
+	}
 	for _, v := range slices.SortedFunc(maps.Keys(f.st.env), byPos) {
 		if f.st.env[v] == t && v.Name() != "" && v.Name() != "_" && !strings.HasPrefix(v.Name(), "‹") {
 			return v.Name()
@@ -280,15 +283,31 @@ func (f *fn) describe(t term) string {
 	if s := f.names[t]; s != "" {
 		return s
 	}
-	if isConst(t) {
-		return plainTerm(t)
-	}
 	for _, b := range f.bind {
 		if b[1] == t {
 			return plainTerm(b[0])
 		}
 	}
 	return "…"
+}
+
+// declared renders a term of the function's own contract with the names in its
+// signature.
+func (f *fn) declared(t term) string {
+	for i, v := range slices.Collect(f.sig.Params().Variables()) {
+		if v.Name() != "" {
+			t = strings.ReplaceAll(t, ph("p", i), v.Name())
+		}
+	}
+	for i, v := range slices.Collect(f.sig.Results().Variables()) {
+		if v.Name() != "" {
+			t = strings.ReplaceAll(t, ph("r", i), v.Name())
+		}
+	}
+	if r := f.sig.Recv(); r != nil && r.Name() != "" {
+		t = strings.ReplaceAll(t, recvPH, r.Name())
+	}
+	return plainTerm(t)
 }
 
 func (f *fn) tokStr(t tok) string {
@@ -1383,7 +1402,7 @@ func (f *fn) settle(todo []Clause, b binding, pos token.Pos) {
 		}
 		who := f.name + " provides"
 		if len(cl.If) > 0 {
-			who = "when " + showAtom(b.atoms(cl.If)[0], f.describe) + ", " + who
+			who = "when " + showAtom(cl.If[0], f.declared) + ", " + who
 		}
 		f.take(a, pos, who)
 	}
@@ -1593,6 +1612,7 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, name string
 	if !f.reporting {
 		return
 	}
+	f.checker.nevers(lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct)
 	in := newFn(f.checker, lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct, name)
 	in.st = newState()
 	for v, t := range f.st.env {

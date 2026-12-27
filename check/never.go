@@ -21,6 +21,8 @@ type neverCheck struct {
 	deny  map[string]bool
 	taint map[*types.Var]bool
 	node  ast.Node
+	sig   *types.Signature
+	ct    *Contract // of the function being checked
 }
 
 func (c *checker) nevers(node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract) {
@@ -44,7 +46,7 @@ func (c *checker) nevers(node ast.Node, body *ast.BlockStmt, sig *types.Signatur
 		if i >= 0 {
 			v = sig.Params().At(i)
 		}
-		n := &neverCheck{c, v.Name(), v, byParam[i], map[*types.Var]bool{v: true}, node}
+		n := &neverCheck{c, v.Name(), v, byParam[i], map[*types.Var]bool{v: true}, node, sig, ct}
 		for { // find every variable that may share memory with v
 			before := len(n.taint)
 			n.spread(body)
@@ -224,6 +226,13 @@ func (n *neverCheck) mentions(b ast.Node) bool {
 func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, ct *Contract)) {
 	fn, _ := typeutil.Callee(n.info, e).(*types.Func)
 	ct := n.contract(fn)
+	if v := n.varOf(e.Fun); v != nil { // one of our own parameters, with fn lines
+		for i := range n.sig.Params().Len() {
+			if n.sig.Params().At(i) == v && !n.reassigned(v) {
+				ct = n.ct.fn(i)
+			}
+		}
+	}
 	shift := 0
 	if sel, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
 		if s := n.info.Selections[sel]; s != nil {
@@ -263,6 +272,9 @@ func (n *neverCheck) spread(body ast.Node) {
 			}
 			switch x := l.(type) { // storing in part of a local variable
 			case *ast.SelectorExpr:
+				if s := n.info.Selections[x]; n.deny["store"] && (s == nil || s.Indirect()) {
+					return // reported as a store, so the pointer's owner stays clean
+				}
 				l = x.X
 			case *ast.IndexExpr:
 				l = x.X
@@ -506,4 +518,22 @@ func (n *neverCheck) passed(e *ast.CallExpr) {
 			}
 		}
 	})
+}
+
+func (n *neverCheck) reassigned(v *types.Var) bool {
+	found := false
+	ast.Inspect(n.node, func(m ast.Node) bool {
+		switch m := m.(type) {
+		case *ast.AssignStmt:
+			for _, l := range m.Lhs {
+				found = found || n.varOf(l) == v
+			}
+		case *ast.RangeStmt:
+			found = found || m.Key != nil && n.varOf(m.Key) == v || m.Value != nil && n.varOf(m.Value) == v
+		case *ast.UnaryExpr:
+			found = found || m.Op == token.AND && n.varOf(m.X) == v
+		}
+		return !found
+	})
+	return found
 }

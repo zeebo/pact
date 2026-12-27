@@ -234,6 +234,21 @@ func passes(p []byte) {
 
 func unknown(p []byte) {}
 
+//pact:fn f noescape p
+func lend(b []byte, f func(p []byte)) { f(b) }
+
+func lends(b []byte) {
+	lend(b, func(p []byte) { global = p }) // want "p is never to be stored"
+	lend(b, unknown)                       // want "doesn't promise never"
+}
+
+//pact:noescape b
+//pact:fn f noescape p
+func reassigns(b []byte, f func(p []byte)) {
+	f = unknown
+	f(b) // want "passes it to f"
+}
+
 //pact:never copy(o)
 func copyParam(o state2) {
 	x := o // want "copies it"
