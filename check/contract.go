@@ -183,6 +183,7 @@ type compiler struct {
 	c      *checker
 	pos    token.Pos // for resolving package names
 	lookup func(name string) (symbol, error)
+	addr   func(name string) (symbol, error)
 	home   string // if set, only tokens of this package may be mentioned
 	free   bool   // unknown names are pattern variables
 }
@@ -235,6 +236,10 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 	switch e := e.(type) {
 	case *ast.ParenExpr:
 		return k.term(e.X)
+	case *ast.UnaryExpr:
+		if id, ok := ast.Unparen(e.X).(*ast.Ident); ok && e.Op == token.AND && k.addr != nil {
+			return k.addr(id.Name)
+		}
 	case *ast.BasicLit:
 		return symbol{t: constTerm(constant.MakeFromLiteral(e.Value, e.Kind, 0))}, nil
 	case *ast.Ident:

@@ -295,3 +295,115 @@ func lends(b []byte) (n int) {
 	lend(b, func(p []byte) { n = len(p) })
 	return n
 }
+
+//pact:permit Blank(e *envelope)
+//pact:must Unsealed(e *envelope)
+
+//pact:on new provides Blank(v)
+type envelope struct{ n int }
+
+//pact:assume nopanic
+//pact:assume provides Unsealed(e)
+func (e *envelope) open() {}
+
+//pact:assume nopanic
+//pact:requires Unsealed(e)
+func (e *envelope) seal() {
+	//pact:use Unsealed(e)
+}
+
+//pact:requires Blank(e)
+func (e *envelope) address() {}
+
+func inVariable() {
+	var e envelope
+	e.open()
+	p := &e
+	p.seal()
+	e.open()
+	(&e).seal()
+	e.address()
+}
+
+func eachTime(n int) {
+	for range n {
+		var e envelope
+		e.address()
+		e.open()
+		if n > 3 {
+			e.seal()
+			continue
+		}
+		e.seal()
+	}
+}
+
+func named() {
+	e := envelope{n: 1}
+	e.open()
+	//pact:assert Unsealed(&e)
+	func() { e.seal() }()
+}
+
+type parcel struct{ e envelope }
+
+func inField(p *parcel) {
+	p.e.open()
+	(&p.e).seal()
+}
+
+type quiet[T any] interface {
+	*T
+	//pact:requires recv != nil
+	//pact:nopanic
+	hush()
+}
+
+//pact:requires e != nil
+//pact:nopanic
+func (e *envelope) hush() { e.n = 0 }
+
+//pact:nopanic
+func hushed[T any, P quiet[T]](x T) { P(&x).hush() }
+
+func viaTypeParam() { hushed(envelope{}) }
+
+//pact:nopanic
+func boxed[T any](x T, into []any) []any { return append(into, any(x)) }
+
+//pact:assume nopanic
+//pact:borrows Unsealed(e)
+func (e *envelope) stamp[T any](x T) {}
+
+func stamped() {
+	var e envelope
+	e.open()
+	e.stamp[int](1)
+	e.stamp("x")
+	e.seal()
+}
+
+//pact:permit Counted(mu sync.Mutex)
+
+//pact:on new provides Counted(v.mu)
+//pact:on read borrows read Counted(v.mu)
+//pact:on write borrows Counted(v.mu)
+type tally struct {
+	//pact:guards Counted(mu)
+	mu sync.Mutex
+	n  int
+}
+
+func (t *tally) add() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.n++
+}
+
+func tallies() (*tally, *tally) {
+	var t tally
+	t.add()
+	u := new(tally)
+	u.add()
+	return u, &tally{}
+}

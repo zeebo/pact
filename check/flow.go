@@ -28,6 +28,7 @@ type fn struct {
 	assigned map[*types.Var]bool
 	dirty    map[*types.Var]string
 	inlined  map[*ast.FuncLit]bool
+	noAddr   map[*types.Var]bool
 
 	st        *state
 	frames    []*frame
@@ -65,7 +66,7 @@ func newFn(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.Signature,
 	}
 	f := &fn{
 		checker: c, node: node, name: name, sig: sig, contract: ct,
-		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{},
+		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{}, noAddr: map[*types.Var]bool{},
 		inlined: map[*ast.FuncLit]bool{}, graphs: map[*ast.BlockStmt]*graph{}, resVars: map[*ast.FuncLit][]*types.Var{},
 		rangeVars: map[*ast.RangeStmt]*types.Var{}, names: map[string]string{},
 	}
@@ -105,8 +106,29 @@ func (f *fn) scan(root ast.Node) {
 			switch n := n.(type) {
 			case *ast.FuncLit:
 				if n != root {
+					for _, list := range []*ast.FieldList{n.Type.Params, n.Type.Results} {
+						if list != nil {
+							for _, field := range list.List {
+								for _, id := range field.Names {
+									f.loopVar(id)
+								}
+							}
+						}
+					}
 					walk(n, append(slices.Clone(lits), n))
 					return false
+				}
+			case *ast.ForStmt:
+				if init, ok := n.Init.(*ast.AssignStmt); ok && init.Tok == token.DEFINE {
+					for _, l := range init.Lhs {
+						f.loopVar(l)
+					}
+				}
+			case *ast.TypeSwitchStmt:
+				for _, cc := range n.Body.List {
+					if v, ok := f.info.Implicits[cc].(*types.Var); ok {
+						f.noAddr[v] = true
+					}
 				}
 			case *ast.Ident:
 				if v, ok := f.info.Uses[n].(*types.Var); ok && !v.IsField() {
@@ -130,7 +152,7 @@ func (f *fn) scan(root ast.Node) {
 				}
 			case *ast.CallExpr:
 				// Calling a pointer method on a variable takes its address.
-				if sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr); ok {
+				if sel, ok := called(f.info, n).(*ast.SelectorExpr); ok {
 					f.implicitAddr(sel)
 				}
 			case *ast.AssignStmt:
@@ -143,6 +165,9 @@ func (f *fn) scan(root ast.Node) {
 				for _, e := range []ast.Expr{n.Key, n.Value} {
 					if e != nil {
 						f.markAssigned(e, n.Tok == token.DEFINE && !oldLoops)
+						if n.Tok == token.DEFINE {
+							f.loopVar(e)
+						}
 					}
 				}
 			}
@@ -220,6 +245,76 @@ func (f *fn) clean(v *types.Var) bool {
 		return false
 	}
 	return f.captured[v] || v.Pos() >= f.node.Pos() && v.Pos() < f.node.End()
+}
+
+func (f *fn) loopVar(e ast.Expr) {
+	if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+		if v, ok := f.info.Defs[id].(*types.Var); ok {
+			f.noAddr[v] = true
+		}
+	}
+}
+
+const addrIndex = 600
+
+func (f *fn) addrOf(v *types.Var) term {
+	if v == nil || v.IsField() || f.noAddr[v] || v.Pkg() != f.pass.Pkg || !v.Pos().IsValid() {
+		return ""
+	}
+	pv := f.addrs[v]
+	if pv == nil {
+		pv = types.NewVar(v.Pos(), v.Pkg(), "&"+v.Name(), types.NewPointer(v.Type()))
+		f.addrs[v] = pv
+	}
+	if t, ok := f.st.env[pv]; ok {
+		return t
+	}
+	id := fmt.Sprintf("%s%d.%d%s", idOpen, v.Pos(), addrIndex, idClose)
+	f.names[id] = pv.Name()
+	return id
+}
+
+func (f *fn) addr(e ast.Expr) term {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		v, _ := f.info.ObjectOf(x).(*types.Var)
+		return f.addrOf(v)
+	case *ast.SelectorExpr:
+		s := f.info.Selections[x]
+		if s == nil || s.Kind() != types.FieldVal || len(s.Index()) != 1 {
+			return ""
+		}
+		var base term
+		if !isPtr(s.Recv()) {
+			base = f.addr(x.X)
+		} else if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
+			if v, ok := f.info.ObjectOf(id).(*types.Var); ok {
+				base = f.variable(v)
+			}
+		}
+		if base != "" {
+			return base + "." + x.Sel.Name
+		}
+	}
+	return ""
+}
+
+func (f *fn) declare(e ast.Expr) {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok {
+		return
+	}
+	v, ok := f.info.Defs[id].(*types.Var)
+	if !ok || f.dirty[v] == "" || f.addrOf(v) == "" {
+		return
+	}
+	t := f.fresh(v.Pos(), addrIndex, "&"+v.Name())
+	f.st.env[f.addrs[v]] = t
+	f.learn(ne(t, "nil"))
+	if st, ok := v.Type().Underlying().(*types.Struct); ok {
+		f.made(v.Type(), t, id.Pos())
+		f.fill(v.Type(), st, t, id.Pos(), false)
+	}
 }
 
 func (f *fn) report(pos token.Pos, format string, args ...any) {
@@ -928,9 +1023,9 @@ func (f *fn) run(g *graph, entry *state) {
 			s, ok := g.site[id]
 			return ok && g.reach[b][s]
 		}
-		j.lost = func(t tok) {
+		j.lost = func(s *state, t tok) {
 			if report {
-				f.st = ss[len(ss)-1]
+				f.st = s
 				pos := f.node.Pos()
 				if s := g.Blocks[b].Stmt; s != nil {
 					pos = s.Pos()
@@ -1131,6 +1226,11 @@ func (f *fn) stmt(n ast.Node) {
 			return
 		}
 		f.assignAll(n.Lhs, n.Rhs, n.Pos())
+		if n.Tok == token.DEFINE {
+			for _, l := range n.Lhs {
+				f.declare(l)
+			}
+		}
 
 	case *ast.ValueSpec:
 		lhs := make([]ast.Expr, len(n.Names))
@@ -1144,9 +1244,12 @@ func (f *fn) stmt(n ast.Node) {
 					f.st.env[v] = f.zeroValue(v)
 				}
 			}
-			return
+		} else {
+			f.assignAll(lhs, n.Values, n.Pos())
 		}
-		f.assignAll(lhs, n.Values, n.Pos())
+		for _, id := range n.Names {
+			f.declare(id)
+		}
 
 	case *ast.IncDecStmt:
 		op := token.ADD
@@ -1473,7 +1576,7 @@ func (f *fn) runDefers(lvl int) {
 			before, f.st = f.st, after
 		}
 		if d.may || d.when != (Atom{}) {
-			j := joiner{c: f.checker, at: fmt.Sprintf("d%d", d.call.Pos()), kill: func(string) bool { return false }, lost: func(tok) {}}
+			j := joiner{c: f.checker, at: fmt.Sprintf("d%d", d.call.Pos()), kill: func(string) bool { return false }, lost: func(*state, tok) {}}
 			f.st = j.join([]*state{before, f.st})
 		}
 	}
@@ -1573,7 +1676,7 @@ func (f *fn) inline(lit *ast.FuncLit, args []term) []term {
 		return make([]term, sig.Results().Len())
 	}
 	at := fmt.Sprintf("x%d", lit.Pos())
-	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(tok) {}}
+	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(*state, tok) {}}
 	if len(exits) == 1 {
 		f.st = exits[0]
 	} else {

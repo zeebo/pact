@@ -70,11 +70,19 @@ constant added: `m <= n+1`. A boolean can stand alone: `ok`, `!ok`.
 | the receiver | by name, or `recv` |
 | a local variable | only inside a body |
 | `x.f` | if `x` is a pointer, `f` must be marked [`const`](#const) |
+| `&x` | the address of a variable, only inside a body |
 | `len(x)` | for slices, strings and arrays |
 | constants, `nil`, `true`, `false` | |
 
 A parameter means its value when the function was called, even if the body
 reassigns it.
+
+A variable has one address for as long as it lives. With `var w Writer`, the
+calls `w.Close()` and `(&w).Close()` are both on `&w`, and so is `p.Close()`
+after `p := &w`. A field held by value has an address too: `&h.w` and
+`h.w.Close()` name the same writer. The variables of a `for` or `range` clause
+and the parameters of a function literal are new each time around, so their
+addresses have no name.
 
 **`&&`** joins several. **`or`** offers two choices, only in `requires` and `use`.
 
@@ -508,10 +516,12 @@ Set it in the literal: `&Replica{log: l}`.
 `//pact:where Token(field) = A`
 
 Says what an [`abstract`](#abstract) token means for this field. `A` can mention
-the struct's other `const` fields. It can only be permits.
+the field and the struct's other `const` fields. It can only be permits.
 
 Whatever A stands for starts out inside the field, so building the struct uses it
-up. The field also counts as `const`.
+up. It can be something that [`on new`](#on) provides for the struct itself, which
+is how a lock guards the other fields of its own struct. The field also counts as
+`const`.
 
 It works on embedded fields too. Use the type's name: `where Inside(Mutex) = ...`.
 
@@ -534,7 +544,7 @@ What an operation on the type needs or gives.
 
 | Operation | Happens at | Line |
 |---|---|---|
-| `new` | `&T{...}` and `new(T)` | `provides A` or `requires A` |
+| `new` | `&T{...}`, `new(T)`, and declaring a variable of type `T` whose address is taken | `provides A` or `requires A` |
 | `read` | reading a field through a pointer | `borrows A` |
 | `write` | writing a field through a pointer | `borrows A` |
 | `send` | `c <- v` | `requires A` |

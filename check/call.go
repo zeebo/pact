@@ -15,6 +15,19 @@ func (f *fn) call(e *ast.CallExpr) []term {
 	return f.perform(e, f.prepare(e), "")
 }
 
+func called(info *types.Info, e *ast.CallExpr) ast.Expr {
+	fun := ast.Unparen(e.Fun)
+	switch x := fun.(type) {
+	case *ast.IndexExpr:
+		if info.Types[x.Index].IsType() {
+			return ast.Unparen(x.X)
+		}
+	case *ast.IndexListExpr:
+		return ast.Unparen(x.X)
+	}
+	return fun
+}
+
 func isTuple(info *types.Info, e ast.Expr) bool {
 	_, ok := info.TypeOf(e).(*types.Tuple)
 	return ok
@@ -42,7 +55,7 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 	fun, _ := callee.(*types.Func)
 	ct := f.checker.contract(fun)
 	need := ct != nil
-	switch x := ast.Unparen(e.Fun).(type) {
+	switch x := called(f.info, e).(type) {
 	case *ast.SelectorExpr:
 		s := f.info.Selections[x]
 		switch {
@@ -55,6 +68,10 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 					recv = t
 				} else {
 					recv = ""
+				}
+			} else if recv == "" && isPtr(s.Obj().(*types.Func).Signature().Recv().Type()) && !isPtr(s.Recv()) {
+				if recv = f.addr(x.X); recv != "" {
+					f.learn(ne(recv, "nil"))
 				}
 			}
 			if need {
@@ -85,7 +102,7 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 		return out
 	}
 	shift := 0
-	if s, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
+	if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
 		if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
 			shift = 1
 		}
@@ -245,7 +262,7 @@ func (f *fn) places(e *ast.CallExpr, pre string) map[string]string {
 		}
 		return ""
 	}
-	if sel, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
+	if sel, ok := called(f.info, e).(*ast.SelectorExpr); ok {
 		if s := f.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
 			out[recvPH] = field(sel.X)
 			if idx := s.Index(); len(idx) > 1 { // promoted from an embedded field
@@ -409,6 +426,12 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	_, tp1 := types.Unalias(to).(*types.TypeParam)
 	_, tp2 := types.Unalias(from).(*types.TypeParam)
 	if tp1 || tp2 {
+		switch {
+		case !tp2 && isPtr(from):
+			return t
+		case !tp1 && types.IsInterface(to):
+			return ""
+		}
 		f.mayPanic(e.Pos(), "converting to a type parameter")
 		return ""
 	}
@@ -434,13 +457,16 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		if ops[0] != "" && fixedLen(f.info.TypeOf(e.Args[0])) {
 			return "len(" + ops[0] + ")"
 		}
-	case "cap", "print", "println", "recover", "min", "max", "real", "imag", "complex", "copy", "clear",
+	case "append", "cap", "print", "println", "recover", "min", "max", "real", "imag", "complex", "copy", "clear",
 		"Sizeof", "Offsetof", "Alignof", "Add", "StringData", "SliceData":
 	case "new":
 		id := f.fresh(e.Pos(), 0, src(e))
 		f.learn(ne(id, "nil"))
 		if t := f.info.TypeOf(e.Args[0]); f.info.Types[e.Args[0]].IsType() {
 			f.made(t, id, e.Pos())
+			if st, ok := t.Underlying().(*types.Struct); ok {
+				f.fill(t, st, id, e.Pos(), false)
+			}
 		}
 		return id
 	case "make":
@@ -523,6 +549,21 @@ func (f *fn) compiler(pos token.Pos) *compiler {
 			return symbol{t: t, typ: v.Type()}, nil
 		}
 		return symbol{}, errUnknown(name)
+	}, addr: func(name string) (symbol, error) {
+		scope := f.pass.Pkg.Scope().Innermost(pos)
+		if scope == nil {
+			return symbol{}, errUnknown(name)
+		}
+		_, obj := scope.LookupParent(name, pos)
+		v, ok := obj.(*types.Var)
+		if !ok {
+			return symbol{}, errUnknown(name)
+		}
+		t := f.addrOf(v)
+		if t == "" {
+			return symbol{}, errText(name + " is a new variable each time around, so its address can't be named here")
+		}
+		return symbol{t: t, typ: types.NewPointer(v.Type())}, nil
 	}}
 }
 

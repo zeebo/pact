@@ -274,3 +274,67 @@ func conv() io.Writer { // want "doesn't promise never"
 func forever() {}
 
 //pact:permit Own(x int) // want "already in the prelude"
+
+//pact:permit Blank(e *envelope)
+//pact:must Unsealed(e *envelope)
+
+//pact:on new provides Blank(v)
+type envelope struct{ n int }
+
+//pact:assume nopanic
+//pact:assume provides Unsealed(e)
+func (e *envelope) open() {}
+
+//pact:assume nopanic
+//pact:requires Unsealed(e)
+func (e *envelope) seal() {
+	//pact:use Unsealed(e)
+}
+
+//pact:requires Blank(e)
+func (e *envelope) address() {}
+
+func twoVariables() {
+	var a, b envelope
+	a.open()
+	b.seal() // want "requires Unsealed.&b., which isn't established"
+} // want "Unsealed.&a. is still held at this return"
+
+func addressedTwice() {
+	var e envelope
+	e.address()
+	(&e).address() // want "requires Blank.&e."
+}
+
+func leftOpenEachTime(n int) {
+	for range n { // want "Unsealed.&e. is still held when its value goes out of reach"
+		var e envelope
+		e.open()
+	}
+}
+
+func loopVariable(es []envelope) {
+	for _, e := range es {
+		//pact:assert Blank(&e) // want "e is a new variable each time around"
+		_ = e.n
+	}
+}
+
+type parcel struct{ e envelope }
+
+func twoParcels(p, q *parcel) {
+	p.e.open()
+	q.e.seal() // want "requires Unsealed.q.e." "Unsealed.p.e. is still held if q being nil panics"
+} // want "Unsealed.p.e. is still held at this return"
+
+type tally struct {
+	//pact:guards Counted(mu)
+	mu sync.Mutex
+	n  int
+}
+
+//pact:permit Counted(mu sync.Mutex)
+
+func unmade() *tally {
+	return &tally{} // want "puts something inside mu, which needs Counted"
+}

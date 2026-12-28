@@ -127,6 +127,7 @@ type checker struct {
 	body    map[token.Pos]directive // directives inside function bodies
 	used    map[token.Pos]bool
 	seen    map[string]bool
+	addrs   map[*types.Var]*types.Var
 }
 
 type directive struct {
@@ -173,6 +174,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS) (any, error) {
 		consts: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
 		side: map[string]*types.Package{}, sidePaths: map[string]bool{}, distrust: map[string]bool{},
 		externs: map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[string]bool{},
+		addrs: map[*types.Var]*types.Var{},
 	}
 	at := pass.Files[0].Name.Pos()
 
@@ -849,8 +851,12 @@ func (c *checker) where(n *types.Named, v *types.Var, d directive) {
 		c.errorf(d.pos, "%s isn't an abstract token", name)
 		return
 	}
+	field := fieldKey(n, v)
+	was := c.consts[field]
+	c.consts[field] = true // contracts name the field itself
 	as, err := k.asserts(def)
 	if err != nil {
+		c.consts[field] = was
 		c.errorf(d.pos, "%s: %v", d.verb, err)
 		return
 	}
@@ -859,8 +865,6 @@ func (c *checker) where(n *types.Named, v *types.Var, d directive) {
 			c.errorf(d.pos, "a field can only stand for permits, not %s", c.show(a))
 		}
 	}
-	field := fieldKey(n, v)
-	c.consts[field] = true // contracts name the field itself
 	c.defs[td.Key+"@"+field] = &Def{td.Key, field, as}
 }
 

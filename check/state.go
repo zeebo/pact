@@ -199,7 +199,7 @@ type joiner struct {
 	c    *checker
 	at   string               // names the point, for the ids of merged variables
 	kill func(id string) bool // the id may mean different things in different states
-	lost func(t tok)          // a must token became unreachable
+	lost func(*state, tok)    // a must token became unreachable
 }
 
 // join returns a state that is true of every input. A must token held in only
@@ -359,7 +359,7 @@ func (j *joiner) join(in []*state) *state {
 			variants := alias(s, t.args)
 			if len(variants) == 0 {
 				if j.c.kind(t.name) == Must {
-					j.lost(t)
+					j.lost(s, t)
 				}
 				continue
 			}

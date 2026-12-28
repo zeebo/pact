@@ -234,7 +234,7 @@ func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, ct *Con
 		}
 	}
 	shift := 0
-	if sel, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
+	if sel, ok := called(n.info, e).(*ast.SelectorExpr); ok {
 		if s := n.info.Selections[sel]; s != nil {
 			switch s.Kind() {
 			case types.MethodVal:

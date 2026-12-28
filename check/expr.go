@@ -274,7 +274,10 @@ func (f *fn) unary(e *ast.UnaryExpr) term {
 			return f.composite(lit, true)
 		}
 		f.lvalueAddr(e.X)
-		id := f.fresh(e.Pos(), 0, src(e))
+		id := f.addr(e.X)
+		if id == "" {
+			id = f.fresh(e.Pos(), 0, src(e))
+		}
 		f.learn(ne(id, "nil"))
 		return id
 	}
@@ -365,7 +368,7 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 
 func (f *fn) merge(e ast.Expr, states ...*state) *state {
 	at := "c" + strings.TrimSuffix(strings.TrimPrefix(f.siteName(e), idOpen), idClose)
-	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(tok) {}}
+	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(*state, tok) {}}
 	s := j.join(states)
 	for _, id := range ids(s.key()) {
 		if strings.HasPrefix(id, idOpen+"φ"+at+".") {
@@ -586,24 +589,15 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 				f.learn(eq(id+"."+fd.Name(), v))
 			}
 		}
-		// What a field stands for starts out inside it, so it must be given up.
-		for i := range st.NumFields() {
-			for _, d := range f.defsOf(fieldKey(typ, st.Field(i))) {
-				if !addr {
-					f.report(e.Pos(), "%s has a field that stands for permits, so build it with &", f.checker.str(typ))
-				}
-				for _, a := range d.A {
-					a = a.replace(recvPH, id)
-					if len(a.Args) > 0 && f.st.entails(eq(a.Args[0], "nil")) {
-						continue
-					}
-					f.take(a, e.Pos(), "building this puts something inside "+st.Field(i).Name()+", which needs")
-				}
-			}
-		}
 		if addr {
 			f.made(typ, id, e.Pos())
 		}
+		for i := range st.NumFields() {
+			if !addr && len(f.defsOf(fieldKey(typ, st.Field(i)))) > 0 {
+				f.report(e.Pos(), "%s has a field that stands for permits, so build it with &", f.checker.str(typ))
+			}
+		}
+		f.fill(typ, st, id, e.Pos(), true)
 	default:
 		f.learn(ne(id, "nil"))
 		if _, ok := t.(*types.Slice); ok && !keyed {
@@ -613,6 +607,24 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		}
 	}
 	return id
+}
+
+func (f *fn) fill(typ types.Type, st *types.Struct, id term, pos token.Pos, need bool) {
+	// What a field stands for starts out inside it, so it must be given up.
+	for i := range st.NumFields() {
+		for _, d := range f.defsOf(fieldKey(typ, st.Field(i))) {
+			for _, a := range d.A {
+				a = a.replace(recvPH, id)
+				if len(a.Args) > 0 && f.st.entails(eq(a.Args[0], "nil")) {
+					continue
+				}
+				if _, why := f.check(a); why != "" && !need {
+					continue
+				}
+				f.take(a, pos, "building this puts something inside "+st.Field(i).Name()+", which needs")
+			}
+		}
+	}
 }
 
 // made applies the rule for new values of a type.
