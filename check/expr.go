@@ -106,6 +106,16 @@ func (f *fn) channelType(pos token.Pos, from, to types.Type) {
 			return
 		}
 	}
+	if f.op(to, "close") != nil {
+		f.report(pos, "converting %s to %s would lose its close restriction", f.checker.str(from), f.checker.str(to))
+		return
+	}
+	if f.op(from, "close") != nil {
+		if ch, ok := to.Underlying().(*types.Chan); ok && ch.Dir() == types.RecvOnly {
+			return // receive-only channels cannot be closed
+		}
+		f.report(pos, "converting %s to %s would lose its close restriction", f.checker.str(from), f.checker.str(to))
+	}
 }
 
 func (f *fn) multi(e ast.Expr) []term {
@@ -174,11 +184,15 @@ func (f *fn) expr(e ast.Expr) term {
 	t := f.exprVal(e)
 	if t != "" {
 		f.recordKind(t, f.info.TypeOf(e))
+		f.learnTypeBounds(t, f.info.TypeOf(e))
 	}
 	return t
 }
 
 func (f *fn) exprVal(e ast.Expr) term {
+	if f.panicked {
+		return ""
+	}
 	tv := f.info.Types[e]
 	if tv.IsType() {
 		return ""
@@ -199,6 +213,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 			return f.variable(obj)
 		case *types.Func:
 			f.funcValue(obj, e.Pos())
+			id := f.fresh(e.Pos(), 0, src(e))
+			f.learn(ne(id, "nil"))
+			return id
 		}
 		return ""
 
@@ -207,18 +224,25 @@ func (f *fn) exprVal(e ast.Expr) term {
 		if s == nil {
 			if fn, ok := f.info.Uses[e.Sel].(*types.Func); ok {
 				f.funcValue(fn, e.Pos())
+				id := f.fresh(e.Pos(), 0, src(e))
+				f.learn(ne(id, "nil"))
+				return id
 			}
 			return ""
 		}
 		if s.Kind() == types.MethodExpr {
 			f.funcValue(s.Obj().(*types.Func), e.Pos())
-			return ""
+			id := f.fresh(e.Pos(), 0, src(e))
+			f.learn(ne(id, "nil"))
+			return id
 		}
 		x := f.expr(e.X)
 		if s.Kind() == types.MethodVal {
 			f.method(e, s, x)
 			f.funcValue(s.Obj().(*types.Func), e.Pos())
-			return ""
+			id := f.fresh(e.Pos(), 0, src(e))
+			f.learn(ne(id, "nil"))
+			return id
 		}
 		return f.path(e, s, x, false)
 
@@ -229,6 +253,24 @@ func (f *fn) exprVal(e ast.Expr) term {
 		}
 		x, i := f.expr(e.X), f.expr(e.Index)
 		f.indexPanics(e, x, i, false)
+		if tv := f.info.Types[e.X]; tv.Value != nil && tv.Value.Kind() == constant.String {
+			if s := constant.StringVal(tv.Value); len(s) > 0 && len(s) <= 4096 {
+				lo, hi := s[0], s[0]
+				for k := 1; k < len(s); k++ {
+					if s[k] < lo {
+						lo = s[k]
+					}
+					if s[k] > hi {
+						hi = s[k]
+					}
+				}
+				id := f.fresh(e.Pos(), 0, src(e))
+				f.recordKind(id, types.Typ[types.Byte])
+				f.learn(le(constTerm(constant.MakeInt64(int64(lo))), id, 0))
+				f.learn(le(id, constTerm(constant.MakeInt64(int64(hi))), 0))
+				return id
+			}
+		}
 		return ""
 
 	case *ast.IndexListExpr:
@@ -264,7 +306,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 		if ct != nil && len(ct.Clauses) > 0 {
 			f.report(e.Pos(), "a contract on a function literal is only understood in a go statement")
 		}
-		f.closure(e, nil, nil, nil, "this closure")
+		if !f.probe {
+			f.closure(e, nil, nil, nil, "this closure")
+		}
 		id := f.fresh(e.Pos(), 0, "the closure")
 		f.learn(ne(id, "nil"))
 		return id
@@ -447,6 +491,7 @@ func (f *fn) merge(e ast.Expr, states ...*state) *state {
 	s := j.join(states)
 	for v, t := range s.env {
 		f.recordKind(t, v.Type())
+		addTypeBounds(s, t, v.Type())
 	}
 	for _, id := range s.allIDs() {
 		if strings.HasPrefix(id, idOpen+"φ"+at+".") {
@@ -460,6 +505,22 @@ func (f *fn) merge(e ast.Expr, states ...*state) *state {
 
 func (f *fn) siteName(e ast.Expr) string {
 	return idOpen + constant.MakeInt64(int64(e.Pos())).ExactString() + "e" + constant.MakeInt64(int64(e.End())).ExactString() + idClose
+}
+
+func intMin(k types.BasicKind) (int64, bool) {
+	switch k {
+	case types.Int8:
+		return -1 << 7, true
+	case types.Int16:
+		return -1 << 15, true
+	case types.Int32, types.Int:
+		return -1 << 31, true
+	case types.Int64:
+		return -(1<<62 - 1), true
+	case types.Uint8, types.Uint16, types.Uint32, types.Uint, types.Uintptr, types.Uint64:
+		return 0, true
+	}
+	return 0, false
 }
 
 func intMax(k types.BasicKind) (int64, bool) {
@@ -491,45 +552,191 @@ func (f *fn) arith(op token.Token, x, y ast.Expr, pos token.Pos) term {
 	ty := "c:1"
 	if y != nil {
 		ty = f.expr(y)
-		f.arithPanics(op, x, y)
+		f.arithPanics(op, x, y, ty)
 	}
 	return f.arithTerms(op, x, tx, ty, pos)
 }
 
 func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) term {
-	k, ok := intConst(ty)
 	b, isBasic := under(f.info.TypeOf(x)).(*types.Basic)
-	if !ok || tx == "" || !isBasic || b.Info()&types.IsInteger == 0 || op != token.ADD && op != token.SUB || k < 0 {
+	if !isBasic || b.Info()&types.IsInteger == 0 {
 		return ""
 	}
-	th := f.st.theory()
-	safe := false
-	if op == token.SUB {
-		d, ok := th.dist(zero, th.norm(tx))
-		safe = ok && d <= -k
-	} else {
-		if maxV, okMax := intMax(b.Kind()); okMax {
-			d, ok := th.dist(th.norm(tx), zero)
-			safe = ok && d <= maxV-k
+	if op == token.AND {
+		k, ok := intConst(ty)
+		if !ok {
+			k, ok = intConst(tx)
 		}
-		for _, a := range th.le { // x+k <= some other value of the same type
-			if !isConst(a.B) && f.termKind(a.B) == b.Kind() {
-				if d, ok := th.dist(th.norm(tx), a.B); ok && d <= -k {
-					safe = true
+		if ok && k >= 0 {
+			id := f.fresh(pos, 0, "")
+			f.intKinds[id] = b.Kind()
+			f.learn(le(zero, id, 0))
+			if maxV, okMax := intMax(b.Kind()); okMax && k <= maxV {
+				f.learn(le(id, constTerm(constant.MakeInt64(k)), 0))
+			}
+			return id
+		}
+		return ""
+	}
+	if op == token.SHR && b.Info()&types.IsUnsigned != 0 {
+		if k, ok := intConst(ty); ok && k > 0 {
+			if _, maxBits, _, okBits := intRange(b.Kind()); okBits {
+				var hi uint64
+				if uint(k) < uint(maxBits) {
+					if maxBits == 64 {
+						hi = ^uint64(0) >> uint(k)
+					} else {
+						hi = ((uint64(1) << maxBits) - 1) >> uint(k)
+					}
+				}
+				if hi < 1<<40 {
+					id := f.fresh(pos, 0, "")
+					f.intKinds[id] = b.Kind()
+					f.learn(le(zero, id, 0))
+					f.learn(le(id, constTerm(constant.MakeInt64(int64(hi))), 0))
+					return id
 				}
 			}
 		}
-	}
-	if !safe {
 		return ""
 	}
-	if op == token.SUB {
-		k = -k
+	if op == token.MUL {
+		v, k, ok := term(""), int64(0), false
+		if c, cok := intConst(ty); cok && tx != "" {
+			v, k, ok = tx, c, true
+		} else if c, cok := intConst(tx); cok && ty != "" {
+			v, k, ok = ty, c, true
+		}
+		if !ok || k < 0 {
+			return ""
+		}
+		if k == 0 {
+			return zero
+		}
+		if k == 1 {
+			return v
+		}
+		if !f.st.entails(le(zero, v, 0)) {
+			return ""
+		}
+		maxV, okMax := intMax(b.Kind())
+		if !okMax {
+			return ""
+		}
+		th := f.st.theory()
+		d, okDist := th.dist(th.norm(v), zero)
+		if !okDist || d < 0 || d > maxV/k {
+			return ""
+		}
+		id := f.fresh(pos, 0, "")
+		f.intKinds[id] = b.Kind()
+		f.learn(le(zero, id, 0))
+		f.learn(le(id, constTerm(constant.MakeInt64(d*k)), 0))
+		return id
+	}
+	if op == token.QUO {
+		k, ok := intConst(ty)
+		if !ok || k <= 0 || tx == "" {
+			return ""
+		}
+		th := f.st.theory()
+		ntx := th.norm(tx)
+		dLo, okLo := th.dist(zero, ntx)
+		okLo = okLo && -dLo > -1<<40 && -dLo < 1<<40
+		dHi, okHi := th.dist(ntx, zero)
+		okHi = okHi && dHi > -1<<40 && dHi < 1<<40
+		if !okLo && !okHi {
+			return ""
+		}
+		id := f.fresh(pos, 0, "")
+		f.intKinds[id] = b.Kind()
+		if okLo {
+			f.learn(le(intTerm((-dLo)/k), id, 0))
+		}
+		if okHi {
+			f.learn(le(id, intTerm(dHi/k), 0))
+		}
+		return id
+	}
+	if op != token.ADD && op != token.SUB {
+		return ""
+	}
+	if op == token.ADD {
+		if _, okY := intConst(ty); !okY {
+			if _, okX := intConst(tx); okX {
+				tx, ty = ty, tx
+			}
+		}
+	}
+	if k, ok := intConst(ty); ok && tx != "" && k >= 0 {
+		th := f.st.theory()
+		safe := false
+		if op == token.SUB {
+			d, ok := th.dist(zero, th.norm(tx))
+			if b.Info()&types.IsUnsigned != 0 {
+				safe = ok && k <= 1<<62 && d <= -k
+			} else if maxV, okMax := intMax(b.Kind()); okMax {
+				safe = ok && k <= maxV && d <= maxV-k
+			}
+		} else {
+			if maxV, okMax := intMax(b.Kind()); okMax {
+				d, ok := th.dist(th.norm(tx), zero)
+				safe = ok && k <= maxV && d <= maxV-k
+			}
+			for _, a := range th.le { // x+k <= some other value of the same type
+				if !isConst(a.B) && f.termKind(a.B) == b.Kind() {
+					if d, ok := th.dist(th.norm(tx), a.B); ok && d <= -k {
+						safe = true
+					}
+				}
+			}
+		}
+		if safe {
+			if op == token.SUB {
+				k = -k
+			}
+			id := f.fresh(pos, 0, "")
+			f.intKinds[id] = b.Kind()
+			f.learn(le(id, tx, k))
+			f.learn(le(tx, id, -k))
+			return id
+		}
+	}
+	if tx == "" || ty == "" {
+		return ""
+	}
+	minV, okMin := intMin(b.Kind())
+	maxV, okMax := intMax(b.Kind())
+	if !okMin || !okMax {
+		return ""
+	}
+	th := f.st.theory()
+	ntx, nty := th.norm(tx), th.norm(ty)
+	dLo1, okLo1 := th.dist(zero, ntx)
+	dHi1, okHi1 := th.dist(ntx, zero)
+	dLo2, okLo2 := th.dist(zero, nty)
+	dHi2, okHi2 := th.dist(nty, zero)
+	const lim = int64(1) << 38
+	if !okLo1 || !okHi1 || !okLo2 || !okHi2 {
+		return ""
+	}
+	lo1, hi1, lo2, hi2 := -dLo1, dHi1, -dLo2, dHi2
+	if lo1 <= -lim || hi1 >= lim || lo2 <= -lim || hi2 >= lim {
+		return ""
+	}
+	var resLo, resHi int64
+	if op == token.ADD {
+		resLo, resHi = lo1+lo2, hi1+hi2
+	} else {
+		resLo, resHi = lo1-hi2, hi1-lo2
+	}
+	if resLo < minV || resHi > maxV {
+		return ""
 	}
 	id := f.fresh(pos, 0, "")
 	f.intKinds[id] = b.Kind()
-	f.learn(le(id, tx, k))
-	f.learn(le(tx, id, -k))
+	f.learn(le(intTerm(resLo), id, 0))
+	f.learn(le(id, intTerm(resHi), 0))
 	return id
 }
 
@@ -995,9 +1202,28 @@ func (f *fn) indexPanics(e *ast.IndexExpr, x, i term, store bool) {
 		if i != "" && f.st.entails(le(zero, i, 0)) && f.st.entails(le(i, n, -1)) {
 			return
 		}
+	case *types.Pointer:
+		if arr, ok := under(t.Elem()).(*types.Array); ok {
+			n := constTerm(constant.MakeInt64(arr.Len()))
+			if x != "" && f.st.entails(ne(x, "nil")) && i != "" && f.st.entails(le(zero, i, 0)) && f.st.entails(le(i, n, -1)) {
+				return
+			}
+		}
 	case *types.Slice, *types.Basic:
-		if f.inBounds(x, i, -1) {
+		if tv := f.info.Types[e.X]; tv.Value != nil && tv.Value.Kind() == constant.String {
+			n := constTerm(constant.MakeInt64(int64(len(constant.StringVal(tv.Value)))))
+			if i != "" && f.st.entails(le(zero, i, 0)) && f.st.entails(le(i, n, -1)) {
+				return
+			}
+		} else if f.inBounds(x, i, -1) {
 			return
+		} else if f.discoverMinLen && x != "" && i != "" && f.st.entails(le(zero, i, 0)) {
+			if d, okD := f.st.theory().dist(f.st.theory().norm(i), zero); okD && d >= 0 && d < maxInferredMinLen {
+				if slot, minVal, ok := f.resolveNeedLen(x, d+1); ok {
+					f.recordNeedMinLen(slot, minVal)
+					return
+				}
+			}
 		}
 	}
 	f.mayPanic(e.Pos(), "indexing "+src(e))
@@ -1008,7 +1234,9 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 	xt := f.info.TypeOf(e.X)
 	var arrLen term
 	ptr := false
-	if xt != nil {
+	if tv := f.info.Types[e.X]; tv.Value != nil && tv.Value.Kind() == constant.String {
+		arrLen = constTerm(constant.MakeInt64(int64(len(constant.StringVal(tv.Value)))))
+	} else if xt != nil {
 		switch u := under(xt).(type) {
 		case *types.Array:
 			arrLen = constTerm(constant.MakeInt64(u.Len()))
@@ -1050,37 +1278,93 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 		if !ok {
 			f.mayPanic(e.Pos(), "slicing "+src(e.X))
 		}
+	} else {
+		all := e.Low == nil && e.High == nil && e.Max == nil && !ptr
+		ok := !ptr && lo != "" && hi != "" && x != "" && f.st.entails(le(zero, lo, 0)) && f.st.entails(le(lo, hi, 0))
+		if e.Max != nil {
+			ok = ok && mx != "" && f.st.entails(le(hi, mx, 0)) && f.st.entails(le(mx, "len("+x+")", 0))
+		} else {
+			ok = ok && f.st.entails(le(hi, "len("+x+")", 0))
+		}
+		if !ok && !all {
+			explained := false
+			if f.discoverMinLen && !ptr && lo != "" && hi != "" && x != "" && f.st.entails(le(zero, lo, 0)) {
+				if f.st.entails(le(lo, hi, 0)) {
+					top := hi
+					topOK := true
+					if e.Max != nil {
+						top = mx
+						topOK = mx != "" && f.st.entails(le(hi, mx, 0))
+					}
+					if topOK {
+						if d, okD := f.st.theory().dist(f.st.theory().norm(top), zero); okD && d >= 1 && d <= maxInferredMinLen {
+							if slot, minVal, okNeed := f.resolveNeedLen(x, d); okNeed {
+								f.recordNeedMinLen(slot, minVal)
+								explained = true
+							}
+						}
+					}
+				} else if e.High == nil && e.Max == nil {
+					if d, okD := f.st.theory().dist(f.st.theory().norm(lo), zero); okD && d >= 1 && d <= maxInferredMinLen {
+						if slot, minVal, okNeed := f.resolveNeedLen(x, d); okNeed {
+							f.recordNeedMinLen(slot, minVal)
+							explained = true
+						}
+					}
+				}
+			}
+			if !explained {
+				f.mayPanic(e.Pos(), "slicing "+src(e.X))
+			}
+		}
+	}
+	if lo == "" || hi == "" {
 		return ""
 	}
-	all := e.Low == nil && e.High == nil && !ptr
-	ok := !ptr && e.Max == nil && lo != "" && hi != "" && x != "" && f.st.entails(le(zero, lo, 0)) &&
-		f.st.entails(le(lo, hi, 0)) && f.st.entails(le(hi, "len("+x+")", 0))
-	if !ok && !all {
-		f.mayPanic(e.Pos(), "slicing "+src(e.X))
+	id := f.fresh(e.Pos(), 0, src(e))
+	ln := "len(" + id + ")"
+	if loVal, okLo := intConst(lo); okLo && loVal >= 0 {
+		if hiVal, okHi := intConst(hi); okHi {
+			if hiVal >= loVal {
+				n := constTerm(constant.MakeInt64(hiVal - loVal))
+				f.learn(le(ln, n, 0))
+				f.learn(le(n, ln, 0))
+			}
+		} else {
+			f.learn(le(ln, hi, -loVal))
+			f.learn(le(hi, ln, loVal))
+		}
+	} else {
+		th := f.st.theory()
+		nlo, nhi := th.norm(lo), th.norm(hi)
+		if d, ok := th.dist(nhi, nlo); ok && d >= 0 {
+			f.learn(le(ln, constTerm(constant.MakeInt64(d)), 0))
+		}
+		if d, ok := th.dist(nlo, nhi); ok && -d >= 0 {
+			f.learn(le(constTerm(constant.MakeInt64(-d)), ln, 0))
+		}
+		f.learn(le(ln, hi, 0))
 	}
-	return ""
+	return id
 }
 
-func (f *fn) arithPanics(op token.Token, x, y ast.Expr) {
-	ty := f.info.Types[y]
+func (f *fn) arithPanics(op token.Token, x, y ast.Expr, ty term) {
+	tv := f.info.Types[y]
 	switch op {
 	case token.QUO, token.REM:
 		if b, ok := under(f.info.TypeOf(x)).(*types.Basic); ok && b.Info()&types.IsInteger == 0 {
 			return
 		}
-		if ty.Value != nil && constant.Sign(ty.Value) != 0 {
+		if tv.Value != nil && constant.Sign(tv.Value) != 0 {
 			return
 		}
-		if v, ok := ast.Unparen(y).(*ast.Ident); ok {
-			if o, ok := f.info.ObjectOf(v).(*types.Var); ok {
-				if t := f.variable(o); t != "" && f.st.entails(ne(t, zero)) {
-					return
-				}
-			}
+		if ty != "" && f.st.entails(ne(ty, zero)) {
+			return
 		}
 		f.mayPanic(y.Pos(), "dividing by "+src(y))
 	case token.SHL, token.SHR:
-		if b, ok := under(ty.Type).(*types.Basic); ty.Value == nil && !(ok && b.Info()&types.IsUnsigned != 0) {
+		if b, ok := under(tv.Type).(*types.Basic); tv.Value == nil && !(ok && b.Info()&types.IsUnsigned != 0) &&
+			!(ty != "" && f.st.entails(le(zero, ty, 0))) {
 			f.mayPanic(y.Pos(), "shifting by "+src(y))
 		}
 	}

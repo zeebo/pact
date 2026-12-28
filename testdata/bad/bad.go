@@ -311,7 +311,7 @@ func (b *bank) leakMutex() *sync.RWMutex {
 //pact:fn f nopanic
 func quiet(f func()) {}
 
-func risky() {}
+func risky() { panic("boom") }
 
 type hs struct{ cb func() }
 

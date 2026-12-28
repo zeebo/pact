@@ -35,6 +35,10 @@ func intConst(t term) (int64, bool) {
 	return n, err == nil && n > -1<<40 && n < 1<<40
 }
 
+func intTerm(n int64) term {
+	return "c:" + strconv.FormatInt(n, 10)
+}
+
 // An Atom is a comparison: A == B, A != B, or (as "le") A <= B + K.
 type Atom struct {
 	Op   string // "==", "!=" or "le"
@@ -161,12 +165,44 @@ func newTheory(atoms map[Atom]bool) *theory {
 				th.dead = true
 			}
 			th.ne = append(th.ne, a)
+			if a.A == zero && strings.HasPrefix(a.B, "len(") {
+				th.le = append(th.le, le(zero, a.B, -1))
+			} else if a.B == zero && strings.HasPrefix(a.A, "len(") {
+				th.le = append(th.le, le(zero, a.A, -1))
+			}
 		} else {
 			th.le = append(th.le, a)
 		}
 	}
 	if !th.dead && len(th.le) > 0 {
 		th.buildGraph()
+		for !th.dead && len(th.ne) > 0 {
+			added := false
+			for _, a := range th.ne {
+				_, inA := th.idx[a.A]
+				_, inB := th.idx[a.B]
+				if !inA && !inB {
+					continue
+				}
+				_, cA := intConst(a.A)
+				_, cB := intConst(a.B)
+				if !(inA || cA) || !(inB || cB) {
+					continue
+				}
+				if d, ok := th.dist(a.A, a.B); ok && d == 0 {
+					th.le = append(th.le, le(a.A, a.B, -1))
+					added = true
+				}
+				if d, ok := th.dist(a.B, a.A); ok && d == 0 {
+					th.le = append(th.le, le(a.B, a.A, -1))
+					added = true
+				}
+			}
+			if !added {
+				break
+			}
+			th.buildGraph()
+		}
 	}
 	return th
 }

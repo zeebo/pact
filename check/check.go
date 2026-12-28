@@ -43,7 +43,7 @@ func New(path string, files fs.FS) *analysis.Analyzer {
 	a := &analysis.Analyzer{
 		Name:      "pact",
 		Doc:       "check //pact: contracts",
-		FactTypes: []analysis.Fact{new(exports)},
+		FactTypes: []analysis.Fact{new(exports), new(noPanicFact)},
 	}
 	a.Run = func(pass *analysis.Pass) (any, error) {
 		wsPath, wsFiles := path, files
@@ -149,6 +149,35 @@ type named[T any] struct {
 }
 
 func (*exports) AFact()           {}
+
+type minLenReq struct {
+	Slot int   // 0 = receiver, i+1 = param i
+	Min  int64 // required len(slot) >= Min (always >= 1)
+}
+
+type retBound struct {
+	Result int // 0-based result index
+	HasLo  bool
+	Lo     int64
+	HasHi  bool
+	Hi     int64
+}
+
+// noPanicFact is an object fact attached to functions and methods whose Go
+// bodies were proven not to panic whenever the receiver/parameters indicated
+// by NonNil are non-nil (bit 0 = receiver, bit i+1 = parameter i), those in
+// FnNoPanic are non-nil nopanic functions/literals, and those in MinLen have
+// at least the required length. Bounds and RetNonNil record constant integer
+// return bounds and non-nil results that hold under those same conditions.
+type noPanicFact struct {
+	NonNil    uint64
+	FnNoPanic uint64
+	MinLen    []minLenReq
+	Bounds    []retBound
+	RetNonNil uint64
+}
+
+func (*noPanicFact) AFact() {}
 func (e *exports) String() string { return fmt.Sprintf("%d contracts", len(e.Contracts)) }
 
 // A Def says what an abstract token means for one field, over ‹recv›, a
@@ -205,12 +234,14 @@ type checker struct {
 	workspace  string
 	reading    string // the side package being read, or ""
 
-	externs   map[ast.Expr]bool
-	body      map[token.Pos]directive // directives inside function bodies
-	used      map[token.Pos]bool
-	seen      map[errKey]bool
-	addrs     map[*types.Var]*types.Var
-	auditMode bool
+	externs         map[ast.Expr]bool
+	body            map[token.Pos]directive // directives inside function bodies
+	used            map[token.Pos]bool
+	seen            map[errKey]bool
+	addrs           map[*types.Var]*types.Var
+	inferredNoPanic map[*types.Func]noPanicFact
+	neverClosed     map[*types.Var]bool
+	auditMode       bool
 }
 
 type errKey struct {
@@ -264,7 +295,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideOwned: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
-		addrs: map[*types.Var]*types.Var{},
+		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, neverClosed: map[*types.Var]bool{},
 	}
 	at := pass.Files[0].Name.Pos()
 
@@ -344,7 +375,9 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		c.audit()
 		return nil, nil
 	}
-	if len(c.contracts) > 0 || len(c.defs) > 0 {
+	c.inferNeverClosed()
+	c.inferNoPanic(decls)
+	if len(c.contracts) > 0 || len(c.defs) > 0 || len(c.ops) > 0 {
 		c.conversions()
 	}
 	if len(c.special) == 0 && !c.anyDirective() && !c.anyContract() {
@@ -580,6 +613,545 @@ func (c *checker) contract(fn *types.Func) *Contract {
 	return nil
 }
 
+func (c *checker) inferredNoPanicInfo(fn *types.Func) (noPanicFact, bool) {
+	if fn == nil {
+		return noPanicFact{}, false
+	}
+	orig := fn.Origin()
+	if orig.Pkg() == c.pkg {
+		info, ok := c.inferredNoPanic[orig]
+		return info, ok
+	}
+	var fact noPanicFact
+	if c.pass.ImportObjectFact(orig, &fact) {
+		return fact, true
+	}
+	return noPanicFact{}, false
+}
+
+func (c *checker) effectiveContract(fn *types.Func) *Contract {
+	ct := c.contract(fn)
+	info, ok := c.inferredNoPanicInfo(fn)
+	if !ok || info.NonNil != 0 || info.FnNoPanic != 0 || len(info.MinLen) != 0 || ct.has("nopanic") {
+		return ct
+	}
+	var out Contract
+	if ct != nil {
+		out = *ct
+		out.Clauses = slices.Clone(ct.Clauses)
+	}
+	from := ""
+	if p := fn.Origin().Pkg(); p != nil {
+		from = p.Path()
+	}
+	out.Clauses = append(out.Clauses, Clause{Verb: "nopanic", From: from})
+	return &out
+}
+
+func nilableForNoPanic(t types.Type) bool {
+	switch under(t).(type) {
+	case *types.Pointer, *types.Map, *types.Interface, *types.Signature:
+		return true
+	}
+	return false
+}
+
+func hasLenForNoPanic(t types.Type) bool {
+	switch u := under(t).(type) {
+	case *types.Slice:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.String
+	}
+	return false
+}
+
+func canBeNil(t types.Type) bool {
+	switch under(t).(type) {
+	case *types.Pointer, *types.Interface, *types.Slice, *types.Map, *types.Chan, *types.Signature:
+		return true
+	}
+	return false
+}
+
+func hasTrackedResult(sig *types.Signature) bool {
+	for i := range sig.Results().Len() {
+		t := sig.Results().At(i).Type()
+		if b, ok := under(t).(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+			return true
+		}
+		if i < 64 && canBeNil(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func nilableMask(sig *types.Signature) uint64 {
+	var mask uint64
+	if r := sig.Recv(); r != nil && nilableForNoPanic(r.Type()) {
+		mask |= 1
+	}
+	for i := range min(sig.Params().Len(), 63) {
+		if nilableForNoPanic(sig.Params().At(i).Type()) {
+			mask |= 1 << (i + 1)
+		}
+	}
+	return mask
+}
+
+func fnParamMask(sig *types.Signature) uint64 {
+	var mask uint64
+	if r := sig.Recv(); r != nil {
+		if _, ok := under(r.Type()).(*types.Signature); ok {
+			mask |= 1
+		}
+	}
+	for i := range min(sig.Params().Len(), 63) {
+		if _, ok := under(sig.Params().At(i).Type()).(*types.Signature); ok {
+			mask |= 1 << (i + 1)
+		}
+	}
+	return mask
+}
+
+func mergeMinLen(cur []minLenReq, extra map[int]int64) []minLenReq {
+	if len(extra) == 0 {
+		return cur
+	}
+	m := make(map[int]int64, len(cur)+len(extra))
+	for _, r := range cur {
+		m[r.Slot] = r.Min
+	}
+	for slot, v := range extra {
+		if v > m[slot] {
+			m[slot] = v
+		}
+	}
+	out := make([]minLenReq, 0, len(m))
+	for _, slot := range slices.Sorted(maps.Keys(m)) {
+		if m[slot] > 0 {
+			out = append(out, minLenReq{Slot: slot, Min: m[slot]})
+		}
+	}
+	return out
+}
+
+func minLenEqual(a, b []minLenReq) bool {
+	return slices.Equal(a, b)
+}
+
+// inferNeverClosed finds unexported channel struct fields and package-level
+// variables declared in this package that can never hold a closed channel:
+// every write is make(...) or nil, their address is never taken, they do not
+// escape via aliases/calls/returns/struct conversions, and close is never
+// called on them.
+func (c *checker) inferNeverClosed() {
+	cand := map[*types.Var]bool{}
+	fieldOwner := map[*types.Var]*types.Struct{}
+	for _, obj := range c.info.Defs {
+		switch o := obj.(type) {
+		case *types.TypeName:
+			if st, ok := o.Type().Underlying().(*types.Struct); ok && o.Pkg() == c.pkg {
+				for i := range st.NumFields() {
+					fv := st.Field(i)
+					if !fv.Exported() {
+						if _, ok := fv.Type().Underlying().(*types.Chan); ok {
+							cand[fv] = true
+							fieldOwner[fv] = st
+						}
+					}
+				}
+			}
+		case *types.Var:
+			if !o.Exported() && o.Pkg() == c.pkg && !o.IsField() && o.Parent() == c.pkg.Scope() {
+				if _, ok := o.Type().Underlying().(*types.Chan); ok {
+					cand[o] = true
+				}
+			}
+		}
+	}
+	if len(cand) == 0 {
+		return
+	}
+
+	isMakeOrNil := func(e ast.Expr) bool {
+		e = ast.Unparen(e)
+		if c.info.Types[e].IsNil() {
+			return true
+		}
+		call, ok := e.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		b, ok := typeutil.Callee(c.info, call).(*types.Builtin)
+		return ok && b.Name() == "make"
+	}
+
+	var dropStructFields func(t types.Type, seen map[types.Type]bool)
+	dropStructFields = func(t types.Type, seen map[types.Type]bool) {
+		if t == nil || seen[t] {
+			return
+		}
+		seen[t] = true
+		if p, ok := under(t).(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		st, ok := under(t).(*types.Struct)
+		if !ok {
+			return
+		}
+		for i := range st.NumFields() {
+			fv := st.Field(i)
+			delete(cand, fv)
+			dropStructFields(fv.Type(), seen)
+		}
+	}
+
+	allowedUse := func(expr ast.Expr, stack []ast.Node) bool {
+		// Climb past any enclosing ParenExprs.
+		cur := expr
+		pIdx := len(stack) - 1
+		for pIdx >= 0 {
+			if par, ok := stack[pIdx].(*ast.ParenExpr); ok {
+				cur = par
+				pIdx--
+				continue
+			}
+			break
+		}
+		if pIdx < 0 {
+			return false
+		}
+		switch p := stack[pIdx].(type) {
+		case *ast.SendStmt:
+			return p.Chan == cur
+		case *ast.UnaryExpr:
+			return p.Op == token.ARROW && p.X == cur
+		case *ast.RangeStmt:
+			return p.X == cur
+		case *ast.BinaryExpr:
+			if p.Op != token.EQL && p.Op != token.NEQ {
+				return false
+			}
+			if p.X == cur {
+				return c.info.Types[p.Y].IsNil()
+			}
+			if p.Y == cur {
+				return c.info.Types[p.X].IsNil()
+			}
+			return false
+		case *ast.CallExpr:
+			if len(p.Args) == 1 && p.Args[0] == cur {
+				if b, ok := typeutil.Callee(c.info, p).(*types.Builtin); ok && (b.Name() == "len" || b.Name() == "cap") {
+					return true
+				}
+			}
+			return false
+		case *ast.AssignStmt:
+			if p.Tok != token.ASSIGN || len(p.Lhs) != len(p.Rhs) {
+				return false
+			}
+			for i, l := range p.Lhs {
+				if l == cur {
+					return isMakeOrNil(p.Rhs[i])
+				}
+			}
+			return false
+		}
+		return false
+	}
+
+	var stack []ast.Node
+	for _, file := range c.files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return false
+			}
+			var parent ast.Node
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			switch x := n.(type) {
+			case *ast.ValueSpec:
+				for i, name := range x.Names {
+					v, ok := c.info.Defs[name].(*types.Var)
+					if !ok || !cand[v] {
+						continue
+					}
+					if len(x.Values) == 0 {
+						continue
+					}
+					if len(x.Values) != len(x.Names) || !isMakeOrNil(x.Values[i]) {
+						delete(cand, v)
+					}
+				}
+			case *ast.CompositeLit:
+				if st, ok := under(c.info.TypeOf(x)).(*types.Struct); ok {
+					for i, elt := range x.Elts {
+						if kv, ok := elt.(*ast.KeyValueExpr); ok {
+							if id, ok := kv.Key.(*ast.Ident); ok {
+								if v, ok := c.info.Uses[id].(*types.Var); ok && cand[v] && !isMakeOrNil(kv.Value) {
+									delete(cand, v)
+								}
+							}
+						} else if i < st.NumFields() {
+							if v := st.Field(i); cand[v] && !isMakeOrNil(elt) {
+								delete(cand, v)
+							}
+						}
+					}
+				}
+			case *ast.StructType:
+				if _, ok := parent.(*ast.TypeSpec); !ok {
+					if st, ok := c.info.TypeOf(x).(*types.Struct); ok {
+						for fv, owner := range fieldOwner {
+							if cand[fv] && types.Identical(st, owner) {
+								delete(cand, fv)
+							}
+						}
+					}
+				}
+			case *ast.CallExpr:
+				if tv := c.info.Types[x.Fun]; tv.IsType() && len(x.Args) == 1 {
+					to, from := tv.Type, c.info.TypeOf(x.Args[0])
+					if from != nil && !types.Identical(from, to) {
+						dropStructFields(to, map[types.Type]bool{})
+					}
+				}
+			case *ast.SelectorExpr:
+				if sel := c.info.Selections[x]; sel != nil && sel.Kind() == types.FieldVal {
+					if v, ok := sel.Obj().(*types.Var); ok && cand[v] && !allowedUse(x, stack) {
+						delete(cand, v)
+					}
+				}
+			case *ast.Ident:
+				if sel, ok := parent.(*ast.SelectorExpr); ok && sel.Sel == x {
+					break
+				}
+				if kv, ok := parent.(*ast.KeyValueExpr); ok && kv.Key == x {
+					break
+				}
+				if vs, ok := parent.(*ast.ValueSpec); ok && slices.Contains(vs.Names, x) {
+					break
+				}
+				if fl, ok := parent.(*ast.Field); ok && slices.Contains(fl.Names, x) {
+					break
+				}
+				if v, ok := c.info.Uses[x].(*types.Var); ok && cand[v] && !allowedUse(x, stack) {
+					delete(cand, v)
+				}
+			}
+			stack = append(stack, n)
+			return true
+		})
+	}
+	c.neverClosed = cand
+}
+
+// inferNoPanic proves which Go-bodied functions in this package cannot panic
+// (unconditionally or when selected nilable receiver/parameters are non-nil
+// and selected slice/string slots have minimum lengths), using a greatest
+// fixpoint over intra-package calls, and exports a noPanicFact for each
+// proven function or method.
+func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract) {
+	cand := map[*types.Func]*ast.FuncDecl{}
+	explicitNoPanic := map[*types.Func]bool{}
+	var order []*types.Func
+	for _, file := range c.files {
+		for _, d := range file.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fn, _ := c.info.Defs[fd.Name].(*types.Func)
+			if fn == nil || fn.Name() == "_" || fn.Name() == "init" {
+				continue
+			}
+			orig := fn.Origin()
+			if ct := c.contract(fn); ct != nil && ct.has("nopanic") {
+				if slices.ContainsFunc(ct.Clauses, func(cl Clause) bool { return cl.Verb == "nopanic" && cl.Assumed }) ||
+					!hasTrackedResult(fn.Signature()) {
+					continue
+				}
+				explicitNoPanic[orig] = true
+			}
+			cand[orig] = fd
+			order = append(order, orig)
+			c.inferredNoPanic[orig] = noPanicFact{}
+		}
+	}
+	if len(order) == 0 {
+		return
+	}
+
+	callers := map[*types.Func][]*types.Func{}
+	callees := map[*types.Func][]*types.Func{}
+	for _, fn := range order {
+		seen := map[*types.Func]bool{}
+		ast.Inspect(cand[fn].Body, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			u, ok := c.info.Uses[id].(*types.Func)
+			if !ok {
+				return true
+			}
+			orig := u.Origin()
+			if cand[orig] != nil && !seen[orig] {
+				seen[orig] = true
+				callers[orig] = append(callers[orig], fn)
+				if orig != fn {
+					callees[fn] = append(callees[fn], orig)
+				}
+			}
+			return true
+		})
+	}
+
+	postOrder := make([]*types.Func, 0, len(order))
+	visited := make(map[*types.Func]bool, len(order))
+	var dfs func(*types.Func)
+	dfs = func(fn *types.Func) {
+		if visited[fn] {
+			return
+		}
+		visited[fn] = true
+		for _, callee := range callees[fn] {
+			dfs(callee)
+		}
+		postOrder = append(postOrder, fn)
+	}
+	for _, fn := range order {
+		dfs(fn)
+	}
+
+	queue := slices.Clone(postOrder)
+	queued := make(map[*types.Func]bool, len(postOrder))
+	for _, fn := range postOrder {
+		queued[fn] = true
+	}
+	minLenBumps := map[*types.Func]int{}
+	boundsBumps := map[*types.Func]int{}
+	requeue := func(fn *types.Func) {
+		for _, caller := range callers[fn] {
+			if _, ok := c.inferredNoPanic[caller]; ok && !queued[caller] {
+				queued[caller] = true
+				queue = append(queue, caller)
+			}
+		}
+	}
+	for len(queue) > 0 {
+		fn := queue[0]
+		queue = queue[1:]
+		queued[fn] = false
+		cur, alive := c.inferredNoPanic[fn]
+		if !alive {
+			continue
+		}
+		fd := cand[fn]
+		track := hasTrackedResult(fn.Signature()) && boundsBumps[fn] < 4
+		res := c.probeNoPanic(fd, fd.Body, fn.Signature(), decls[fd], fn.Name(), cur.NonNil, cur.FnNoPanic, cur.MinLen, false, track)
+		if !res.panicked {
+			newBounds := res.bounds
+			newRetNonNil := res.retNonNil
+			if !track {
+				newBounds = nil
+				newRetNonNil = 0
+			}
+			if !slices.Equal(newBounds, cur.Bounds) || newRetNonNil != cur.RetNonNil {
+				boundsBumps[fn]++
+				cur.Bounds = newBounds
+				cur.RetNonNil = newRetNonNil
+				c.inferredNoPanic[fn] = cur
+				requeue(fn)
+			}
+			continue
+		}
+		if explicitNoPanic[fn] {
+			delete(c.inferredNoPanic, fn)
+			requeue(fn)
+			continue
+		}
+		all := nilableMask(fn.Signature())
+		allFn := fnParamMask(fn.Signature())
+		disc := c.probeNoPanic(fd, fd.Body, fn.Signature(), decls[fd], fn.Name(), all, allFn, cur.MinLen, true, false)
+		changed := false
+		if disc.panicked {
+			delete(c.inferredNoPanic, fn)
+			changed = true
+		} else {
+			candMinLen := mergeMinLen(cur.MinLen, disc.needMinLen)
+			minLenGrew := !minLenEqual(candMinLen, cur.MinLen)
+			if minLenGrew && minLenBumps[fn] >= 4 {
+				delete(c.inferredNoPanic, fn)
+				changed = true
+			} else if cur.NonNil == all && cur.FnNoPanic == allFn && !minLenGrew {
+				delete(c.inferredNoPanic, fn)
+				changed = true
+			} else if ver := c.probeNoPanic(fd, fd.Body, fn.Signature(), decls[fd], fn.Name(), all, allFn, candMinLen, false, track); ver.panicked {
+				delete(c.inferredNoPanic, fn)
+				changed = true
+			} else {
+				next := all
+				nextFn := allFn
+				bestBounds := ver.bounds
+				bestRetNonNil := ver.retNonNil
+				for b := allFn &^ cur.FnNoPanic; b != 0; b &= b - 1 {
+					bit := b & -b
+					if next != cur.NonNil || nextFn&^bit != cur.FnNoPanic || minLenGrew {
+						if r := c.probeNoPanic(fd, fd.Body, fn.Signature(), decls[fd], fn.Name(), next, nextFn&^bit, candMinLen, false, track); !r.panicked {
+							nextFn &^= bit
+							bestBounds = r.bounds
+							bestRetNonNil = r.retNonNil
+						}
+					}
+				}
+				for b := all &^ cur.NonNil &^ nextFn; b != 0; b &= b - 1 {
+					bit := b & -b
+					if next&^bit != cur.NonNil || nextFn != cur.FnNoPanic || minLenGrew {
+						if r := c.probeNoPanic(fd, fd.Body, fn.Signature(), decls[fd], fn.Name(), next&^bit, nextFn, candMinLen, false, track); !r.panicked {
+							next &^= bit
+							bestBounds = r.bounds
+							bestRetNonNil = r.retNonNil
+						}
+					}
+				}
+				if !track {
+					bestBounds = nil
+					bestRetNonNil = 0
+				}
+				boundsChanged := !slices.Equal(bestBounds, cur.Bounds) || bestRetNonNil != cur.RetNonNil
+				if next != cur.NonNil || nextFn != cur.FnNoPanic || minLenGrew || boundsChanged {
+					if minLenGrew {
+						minLenBumps[fn]++
+					}
+					if boundsChanged {
+						boundsBumps[fn]++
+					}
+					c.inferredNoPanic[fn] = noPanicFact{NonNil: next, FnNoPanic: nextFn, MinLen: candMinLen, Bounds: bestBounds, RetNonNil: bestRetNonNil}
+					changed = true
+				}
+			}
+		}
+		if changed {
+			requeue(fn)
+		}
+	}
+
+	for _, fn := range order {
+		if info, ok := c.inferredNoPanic[fn]; ok && (fn.Exported() || fn.Signature().Recv() != nil) {
+			if explicitNoPanic[fn] && len(info.Bounds) == 0 && info.RetNonNil == 0 {
+				continue
+			}
+			fact := info
+			c.pass.ExportObjectFact(fn, &fact)
+		}
+	}
+}
+
 func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	path := c.pkg.Path()
 	last := c.reading != "" || path == c.workspace // may speak about anything
@@ -742,11 +1314,13 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 		}
 		c.tokens[td.Key] = td
 		if hasDef {
-			in := sigLookup(sig, "p", "r")
+			in := sigLookup(sig, "p", "")
 			defs[td] = func() {
 				k := &compiler{c: c, pos: d.pos, lookup: func(n string) (symbol, error) {
-					if s, ok := in(n); ok {
-						return s, nil
+					if m, ok, err := in(n); err != nil {
+						return symbol{}, err
+					} else if ok {
+						return m.sym, nil
 					}
 					return noNames(n)
 				}}
@@ -823,8 +1397,10 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 				continue
 			}
 			k := &compiler{c: c, pos: d.pos, home: home, lookup: func(n string) (symbol, error) {
-				if s, ok := in(n); ok {
-					return s, nil
+				if m, ok, err := in(n); err != nil {
+					return symbol{}, err
+				} else if ok {
+					return m.sym, nil
 				}
 				return noNames(n)
 			}}
@@ -1068,15 +1644,22 @@ func (c *checker) typeOp(n *types.Named, d directive) error {
 		if !isChan {
 			return fmt.Errorf("on %s is for channel types", op)
 		}
+	case "close":
+		if !isChan {
+			return fmt.Errorf("on close is for channel types")
+		}
+		if rest != "never" {
+			return fmt.Errorf("on close can only say never")
+		}
 	case "copy", "addr":
 		if rest != "never" {
 			return fmt.Errorf("on %s can only say never", op)
 		}
 	default:
-		return fmt.Errorf("unknown operation %q: want new, read, write, copy, addr, send or recv", op)
+		return fmt.Errorf("unknown operation %q: want new, read, write, copy, addr, send, recv or close", op)
 	}
 	if rest == "never" {
-		if op != "copy" && op != "addr" {
+		if op != "copy" && op != "addr" && op != "close" {
 			return fmt.Errorf("on %s can't say never", op)
 		}
 		spec.Never = true
@@ -1340,7 +1923,7 @@ func (c *checker) assertInterface(pos token.Pos, from, to types.Type) {
 		}
 		obj, _, _ := types.LookupFieldOrMethod(from, true, im.Pkg(), im.Name())
 		if cm, ok := obj.(*types.Func); ok {
-			if cm == im || c.refines(c.contract(cm), spec) == "" {
+			if cm == im || c.refines(c.effectiveContract(cm), spec) == "" {
 				continue
 			}
 		}
@@ -1350,10 +1933,44 @@ func (c *checker) assertInterface(pos token.Pos, from, to types.Type) {
 	}
 }
 
+func constraintHasChan(it *types.Interface, from types.Type) bool {
+	if it.IsMethodSet() {
+		return false
+	}
+	var walk func(t types.Type) bool
+	walk = func(t types.Type) bool {
+		switch u := types.Unalias(t).(type) {
+		case *types.Union:
+			for term := range u.Terms() {
+				if walk(term.Type()) {
+					return true
+				}
+			}
+		case *types.Interface:
+			for e := range u.EmbeddedTypes() {
+				if walk(e) {
+					return true
+				}
+			}
+		default:
+			if _, ok := u.Underlying().(*types.Chan); ok && typeKey(u) != typeKey(from) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(it)
+}
+
 func (c *checker) convert(pos token.Pos, from, to types.Type) {
 	it, ok := to.Underlying().(*types.Interface)
 	if !ok {
 		return
+	}
+	if _, isChan := from.Underlying().(*types.Chan); isChan && constraintHasChan(it, from) {
+		if c.op(from, "send") != nil || c.op(from, "recv") != nil || c.op(from, "close") != nil {
+			c.errorf(pos, "using %s as %s would lose its channel contract", c.str(from), c.str(to))
+		}
 	}
 	for im := range it.Methods() {
 		obj, idx, _ := types.LookupFieldOrMethod(from, true, im.Pkg(), im.Name())
@@ -1372,7 +1989,7 @@ func (c *checker) convert(pos token.Pos, from, to types.Type) {
 		if hidden {
 			continue
 		}
-		if why := c.refines(c.contract(cm), c.contract(im)); why != "" {
+		if why := c.refines(c.effectiveContract(cm), c.contract(im)); why != "" {
 			c.errorf(pos, "%s can't be used as %s: method %s %s", c.str(from), c.str(to), im.Name(), why)
 		}
 	}

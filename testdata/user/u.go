@@ -40,3 +40,37 @@ func both(n int) {
 	dep.Lies(n)
 	dep.Use(n)
 }
+
+//pact:nopanic
+func callDepPure(a, b int) int {
+	c := dep.NewCounter()
+	return dep.PureAdd(a, b) + c.Value()
+}
+
+//pact:nopanic
+func callDepCounterChecked(c *dep.Counter) int {
+	if c == nil {
+		return 0
+	}
+	return c.Value()
+}
+
+//pact:nopanic
+func badCallDepCounterNil(c *dep.Counter) int {
+	return c.Value() // want "nopanic, but c.Value may panic"
+}
+
+//pact:nopanic
+func callDepWriter(s string, val uint64) []byte {
+	var w dep.Writer
+	w.WriteDelim(s)
+	var buf [9]byte
+	_ = buf[:dep.UncondBounded(val)]
+	_ = buf[:dep.ExplicitBounded(val)]
+	return w.Buf
+}
+
+//pact:nopanic
+func badCallDepWriterNil(w *dep.Writer, s string) {
+	w.WriteDelim(s) // want "nopanic, but w.WriteDelim may panic"
+}

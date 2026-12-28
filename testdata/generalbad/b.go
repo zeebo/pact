@@ -2,9 +2,13 @@
 package generalbad
 
 import (
+	"context"
+	"encoding/binary"
 	"io"
+	"math/bits"
 	"os"
 	"sync"
+	"unsafe"
 )
 
 type Spin struct{}
@@ -479,4 +483,454 @@ type selfNode struct{ next *selfNode }
 //pact:never write(n)
 func badSelfWrite(n *selfNode) {
 	n.next = n // want "writes to n.next"
+}
+
+// ---- default names, named-must-use, and ambiguity ----
+
+//pact:provides Ready(n) if err == nil // want "unknown name err"
+func badErrNamed(n int) (e error) { return nil }
+
+//pact:provides Ready(n) if result0 == nil // want "unknown name result0"
+func badResult0WhenNamed(n int) (e error) { return nil }
+
+//pact:requires Ready(arg0) // want "unknown name arg0"
+func badArg0WhenNamed(n int) {}
+
+//pact:provides Ready(n) if err == nil // want "unknown name err"
+func badErrNotLast(n int) (error, int) { return nil, 0 }
+
+//pact:provides Ready(n) if err == nil // want "unknown name err"
+func badErrNotUnique(n int) (error, error) { return nil, nil }
+
+//pact:provides Ready(n) if ok // want "unknown name ok"
+func badOkNotLast(n int) (bool, error) { return false, nil }
+
+//pact:provides Ready(n) if ok // want "unknown name ok"
+func badOkNotUnique(n int) (bool, bool) { return false, false }
+
+//pact:provides Ready(n) if ok // want "unknown name ok"
+func badOkNamed(n int) (found bool) { return false }
+
+//pact:requires ctx != nil // want "unknown name ctx"
+func badCtxNotFirst(n int, _ context.Context) {}
+
+//pact:requires ctx != nil // want "unknown name ctx"
+func badCtxNotUnique(context.Context, context.Context) {}
+
+//pact:requires ctx != nil // want "unknown name ctx"
+func badCtxNamed(c context.Context) {}
+
+//pact:provides Ready(n) if err == nil // want "err is ambiguous"
+func badAmbigErrParam(n int, err error) error { return nil }
+
+//pact:provides Ready(n) if ok // want "ok is ambiguous"
+func badAmbigOkParam(n int, ok bool) (int, bool) { return 0, false }
+
+//pact:provides Ready(result0) if result0 == nil // want "result0 is ambiguous"
+func badAmbigResult0Param(result0 int) error { return nil }
+
+//pact:requires ctx != nil // want "ctx is ambiguous"
+func badAmbigCtxResult(context.Context) (ctx int) { return 0 }
+
+type recvAmbig struct{}
+
+//pact:requires recv != nil // want "unknown name recv"
+func (r *recvAmbig) badRecvWhenNamed() {}
+
+//pact:requires recv != nil // want "recv is ambiguous"
+func (*recvAmbig) badRecvAmbig(recv *int) {}
+
+//pact:noescape arg0 // want "no parameter named"
+func badNeverArg0WhenNamed(p []byte) {}
+
+//pact:fn f provides Ready(n) if err == nil // want "err is ambiguous"
+func badFnAmbigErr(n int, err error, f func() error) {}
+
+// ---- transitive nopanic inference negatives ----
+
+func panickyRecA(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return panickyRecB(n - 1)
+}
+
+func panickyRecB(n int) int {
+	if n == 1 {
+		panic("boom")
+	}
+	return panickyRecA(n - 1)
+}
+
+//pact:nopanic
+func badCallPanickyRec(n int) int {
+	return panickyRecA(n) // want "nopanic, but panickyRecA may panic"
+}
+
+//pact:requires p != nil
+func derefPrecond(p *int) int { return *p }
+
+func callsDerefNil() int {
+	return derefPrecond(nil) // want "requires nil != nil"
+}
+
+//pact:nopanic
+func badCallBrokenPrecond() int {
+	return callsDerefNil() // want "nopanic, but callsDerefNil may panic"
+}
+
+//pact:nopanic
+func badCallNilReceiverDeref(p *int) int {
+	return derefUnchecked(p) // want "nopanic, but derefUnchecked may panic"
+}
+
+func derefUnchecked(p *int) int { return *p }
+
+type box struct{ v int }
+
+func (b *box) Get() int { return b.v }
+
+func (b *box) Add(o *box) int { return b.v + o.v }
+
+func setMapKey(m map[string]int) { m["a"] = 1 }
+
+//pact:nopanic
+func badCallMaybeNilMethod(b *box) int {
+	return b.Get() // want "nopanic, but b.Get may panic"
+}
+
+//pact:nopanic
+func badCallNilArgMethod(b *box) int {
+	if b == nil {
+		return 0
+	}
+	return b.Add(nil) // want "nopanic, but b.Add may panic"
+}
+
+//pact:nopanic
+func badCallNilMap() {
+	setMapKey(nil) // want "nopanic, but setMapKey may panic"
+}
+
+type noPanicGetter interface {
+	//pact:nopanic
+	Get() int
+}
+
+var _ noPanicGetter = (*box)(nil) // want "method Get isn't known to be nopanic"
+
+//pact:fn f nopanic
+func takeNoPanicIntFn(f func(*int) int) int { return 0 }
+
+func badPassCondNoPanicToFn() int {
+	return takeNoPanicIntFn(derefUnchecked) // want "isn't known to be nopanic"
+}
+
+// ---- negative tests for ptr-array indexing, shifts, divisors, slice->array, bounded make ----
+
+//pact:nopanic
+func badIndexNilPtrArray(p *[2]byte) byte {
+	return p[0] // want "nopanic, but indexing p.0. may panic"
+}
+
+//pact:nopanic
+func badIndexOOBPtrArray(p *[2]byte, i int) byte {
+	if p == nil || i < 0 {
+		return 0
+	}
+	return p[i] // want "nopanic, but indexing p.i. may panic"
+}
+
+//pact:nopanic
+func badSignedShift(x uint64, s int) uint64 {
+	return x << s // want "nopanic, but shifting by s may panic"
+}
+
+//pact:nopanic
+func badDivByMaxZero(rem uint64, size int) uint64 {
+	return rem / uint64(max(size, 0)) // want "nopanic, but dividing by"
+}
+
+//pact:nopanic
+func badSliceToArrayPtrShort(buf []byte) byte {
+	if len(buf) < 8 {
+		return 0
+	}
+	arr := (*[9]byte)(buf) // want "nopanic, but converting a slice to an array may panic"
+	return arr[0]          // want "nopanic, but indexing arr.0. may panic"
+}
+
+//pact:nopanic
+func badSliceToZeroArrayPtrDeref(buf []byte) *[0]byte {
+	arr := (*[0]byte)(buf)
+	_ = *arr // want "nopanic, but arr being nil may panic"
+	return arr
+}
+
+//pact:nopanic
+func badUnboundedMake(n int) []byte {
+	if n < 0 {
+		return nil
+	}
+	return make([]byte, n) // want "nopanic, but make with a variable size may panic"
+}
+
+//pact:nopanic
+func badMakeLenGtCap(n, capN int) []byte {
+	if n < 0 || n > 10 || capN < 0 || capN > 10 {
+		return nil
+	}
+	return make([]byte, n, capN) // want "nopanic, but make with a variable size may panic"
+}
+
+//pact:nopanic
+func badUnsignedSubUnderflow(buf []byte, u uint) byte {
+	if u <= uint(len(buf))-1 { // uint(len(buf))-1 can underflow when len(buf)==0
+		return buf[u] // want "nopanic, but indexing buf.u. may panic"
+	}
+	return 0
+}
+
+// ---- negative tests for 3-index slice, bitwise &, binary.LE, bits.TrailingZeros8, minLen, retBounds ----
+
+//pact:nopanic
+func badThreeIndexSlice(buf []byte, p, e, m int) []byte {
+	if p < 0 || e < p || m < e {
+		return nil
+	}
+	return buf[p:e:m] // want "nopanic, but slicing buf may panic"
+}
+
+//pact:nopanic
+func badNegMaskShift(x uint64, n int) uint64 {
+	return x << (n & -1) // want "nopanic, but shifting by"
+}
+
+//pact:nopanic
+func badBinaryLEShort(buf []byte) uint64 {
+	if len(buf) < 7 {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(buf) // want "nopanic, but binary.LittleEndian.Uint64 may panic"
+}
+
+//pact:nopanic
+func badTrailingZeros8Index(a [8]byte, y uint8) byte {
+	n := bits.TrailingZeros8(y)
+	return a[n] // want "nopanic, but indexing a.n. may panic"
+}
+
+func needMinLen4(b []byte) byte { return b[3] }
+
+//pact:fn f nopanic
+func takeNoPanicSliceFn(f func([]byte) byte) byte { return 0 }
+
+func badPassMinLenToFn() byte {
+	return takeNoPanicSliceFn(needMinLen4) // want "isn't known to be nopanic"
+}
+
+func badRecSlice(b []byte) byte {
+	return badRecSlice(b[1:])
+}
+
+//pact:nopanic
+func badCallRecSlice(b []byte) byte {
+	if len(b) < 100 {
+		return 0
+	}
+	return badRecSlice(b) // want "nopanic, but badRecSlice may panic"
+}
+
+func condRetBound(q, p *int) int {
+	if p == nil {
+		_ = *q
+		return -1
+	}
+	return 0
+}
+
+//pact:nopanic
+func badUseCondRetBoundOnNil(x uint64) uint64 {
+	v := 1
+	n := condRetBound(&v, nil) // want "nopanic, but condRetBound may panic"
+	return x << n              // want "nopanic, but shifting by n may panic"
+}
+
+//pact:nopanic
+func badVarintLenTooTight(val uint64) int {
+	n := 575*bits.Len64(val)/4096 + 1
+	//pact:assert n <= 8 // want "isn't proven"
+	return n
+}
+
+func cycBoundA() int {
+	if v := cycBoundB(); v > 0 {
+		return v - 1
+	}
+	return 0
+}
+
+func cycBoundB() int {
+	return min(cycBoundA(), 100)
+}
+
+//pact:nopanic
+func badUseCycBound() int {
+	v := cycBoundA()
+	//pact:assert v >= 0 // want "isn't proven"
+	return v
+}
+
+//pact:nopanic
+func badUnsafeStringTooLong(x []byte) string {
+	return unsafe.String(unsafe.SliceData(x), len(x)+1) // want "nopanic, but String may panic"
+}
+
+//pact:nopanic
+func badUnsafeStringNegLen(x []byte, n int) string {
+	if n > len(x) {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(x), n) // want "nopanic, but String may panic"
+}
+
+//pact:nopanic
+func badUnsafeStringArbitraryPtr(p *byte) string {
+	return unsafe.String(p, 1) // want "nopanic, but String may panic"
+}
+
+//pact:nopanic
+func badUnsafeSliceWrongBacking(x, y []byte) []byte {
+	return unsafe.Slice(unsafe.SliceData(x), len(y)) // want "nopanic, but Slice may panic"
+}
+
+// ---- negative tests for on close never, FnNoPanic, context.Context ----
+
+//pact:on close never
+type neverCloseChan chan struct{}
+
+func badCloseNeverCloseChan(c neverCloseChan) {
+	close(c) // want "a neverCloseChan must never be closed"
+}
+
+func badConvertToRawChan(c neverCloseChan) chan struct{} {
+	return c // want "would lose its close restriction"
+}
+
+func badConvertToSendChan(c neverCloseChan) chan<- struct{} {
+	return c // want "would lose its close restriction"
+}
+
+func badConvertFromRawChan(c chan struct{}) neverCloseChan {
+	return c // want "would lose its close restriction"
+}
+
+func sneakyClose[C ~chan struct{}](c C) {
+	close(c)
+}
+
+func badGenericClose(c neverCloseChan) {
+	sneakyClose(c) // want "would lose its channel contract"
+}
+
+//pact:nopanic
+func badOnceDoPanickingLit() {
+	var o sync.Once
+	o.Do(func() { panic("boom") }) // want "nopanic, but o.Do may panic"
+}
+
+//pact:nopanic
+func badOnceDoNil() {
+	var o sync.Once
+	o.Do(nil) // want "nopanic, but o.Do may panic"
+}
+
+//pact:nopanic
+func badCtxErrNil(ctx context.Context) error {
+	return ctx.Err() // want "nopanic, but ctx.Err may panic"
+}
+
+type closedFieldStruct struct {
+	ch chan struct{}
+}
+
+func (s *closedFieldStruct) closeIt() { close(s.ch) }
+
+//pact:nopanic
+func badSendOnClosedField(s *closedFieldStruct) {
+	if s == nil {
+		return
+	}
+	s.ch <- struct{}{} // want "nopanic, but sending on a channel that may be closed may panic"
+}
+
+type aliasedFieldStruct struct {
+	ch chan struct{}
+}
+
+func (s *aliasedFieldStruct) leak() chan struct{} { return s.ch }
+
+//pact:nopanic
+func badSendOnAliasedField(s *aliasedFieldStruct) {
+	if s == nil {
+		return
+	}
+	s.ch <- struct{}{} // want "nopanic, but sending on a channel that may be closed may panic"
+}
+
+type extInitFieldStruct struct {
+	ch chan struct{}
+}
+
+func makeExtInit(c chan struct{}) *extInitFieldStruct {
+	return &extInitFieldStruct{ch: c}
+}
+
+//pact:nopanic
+func badSendOnExtInitField(s *extInitFieldStruct) {
+	if s == nil {
+		return
+	}
+	s.ch <- struct{}{} // want "nopanic, but sending on a channel that may be closed may panic"
+}
+
+type exportedFieldStruct struct {
+	Ch chan struct{}
+}
+
+//pact:nopanic
+func badSendOnExportedField(s *exportedFieldStruct) {
+	if s == nil {
+		return
+	}
+	s.Ch <- struct{}{} // want "nopanic, but sending on a channel that may be closed may panic"
+}
+
+func maybeNilPtr(b bool) *int {
+	if b {
+		v := 1
+		return &v
+	}
+	return nil
+}
+
+//pact:nopanic
+func badDerefMaybeNilRet(b bool) int {
+	p := maybeNilPtr(b)
+	return *p // want "nopanic, but p being nil may panic"
+}
+
+func condRetNonNil(q, p *int) *int {
+	if p == nil {
+		_ = *q
+		return nil
+	}
+	return p
+}
+
+//pact:nopanic
+func badUseCondRetNonNilOnNil() int {
+	v := 1
+	p := condRetNonNil(&v, nil) // want "nopanic, but condRetNonNil may panic"
+	return *p                   // want "nopanic, but p being nil may panic"
 }

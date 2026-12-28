@@ -6,12 +6,15 @@ package prelude
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // ---- ownership ----
@@ -44,7 +47,7 @@ import (
 var _ = (*sync.Mutex).Lock
 
 //pact:assume nopanic
-//pact:assume provides Locked(m) && Inside(m) if result0
+//pact:assume provides Locked(m) && Inside(m) if ok
 var _ = (*sync.Mutex).TryLock
 
 // Unlocking an unlocked mutex is a fatal error, not a panic.
@@ -58,7 +61,7 @@ var _ = (*sync.Mutex).Unlock
 var _ = (*sync.RWMutex).Lock
 
 //pact:assume nopanic
-//pact:assume provides Locked(rw) && Inside(rw) if result0
+//pact:assume provides Locked(rw) && Inside(rw) if ok
 var _ = (*sync.RWMutex).TryLock
 
 //pact:assume nopanic
@@ -70,7 +73,7 @@ var _ = (*sync.RWMutex).Unlock
 var _ = (*sync.RWMutex).RLock
 
 //pact:assume nopanic
-//pact:assume provides RLocked(rw) && read Inside(rw) if result0
+//pact:assume provides RLocked(rw) && read Inside(rw) if ok
 var _ = (*sync.RWMutex).TryRLock
 
 //pact:assume nopanic
@@ -80,10 +83,10 @@ var _ = (*sync.RWMutex).RUnlock
 // ---- errors and exits ----
 
 //pact:assume nopanic
-//pact:assume provides result0 != nil
+//pact:assume provides err != nil
 var _ = errors.New
 
-//pact:assume provides result0 != nil
+//pact:assume provides err != nil
 var _ = fmt.Errorf
 
 //pact:assume noreturn
@@ -97,6 +100,119 @@ var _ = log.Fatalf
 
 //pact:assume noreturn
 var _ = log.Fatalln
+
+//pact:assume nopanic
+var _ = bytes.Compare
+
+//pact:assume nopanic
+var _ = strings.Compare
+
+//pact:assume nopanic
+var _ = context.Context.Err
+
+//pact:assume nopanic
+var _ = context.Context.Done
+
+// ---- atomics ----
+
+//pact:assume nopanic
+var _ = (*atomic.Bool).Load
+
+//pact:assume nopanic
+var _ = (*atomic.Bool).Store
+
+//pact:assume nopanic
+var _ = (*atomic.Bool).Swap
+
+//pact:assume nopanic
+var _ = (*atomic.Bool).CompareAndSwap
+
+//pact:assume nopanic
+var _ = (*atomic.Int32).Load
+
+//pact:assume nopanic
+var _ = (*atomic.Int32).Store
+
+//pact:assume nopanic
+var _ = (*atomic.Int32).Add
+
+//pact:assume nopanic
+var _ = (*atomic.Int32).Swap
+
+//pact:assume nopanic
+var _ = (*atomic.Int32).CompareAndSwap
+
+//pact:assume nopanic
+var _ = (*atomic.Int64).Load
+
+//pact:assume nopanic
+var _ = (*atomic.Int64).Store
+
+//pact:assume nopanic
+var _ = (*atomic.Int64).Add
+
+//pact:assume nopanic
+var _ = (*atomic.Int64).Swap
+
+//pact:assume nopanic
+var _ = (*atomic.Int64).CompareAndSwap
+
+//pact:assume nopanic
+var _ = (*atomic.Uint32).Load
+
+//pact:assume nopanic
+var _ = (*atomic.Uint32).Store
+
+//pact:assume nopanic
+var _ = (*atomic.Uint32).Add
+
+//pact:assume nopanic
+var _ = (*atomic.Uint32).Swap
+
+//pact:assume nopanic
+var _ = (*atomic.Uint32).CompareAndSwap
+
+//pact:assume nopanic
+var _ = (*atomic.Uint64).Load
+
+//pact:assume nopanic
+var _ = (*atomic.Uint64).Store
+
+//pact:assume nopanic
+var _ = (*atomic.Uint64).Add
+
+//pact:assume nopanic
+var _ = (*atomic.Uint64).Swap
+
+//pact:assume nopanic
+var _ = (*atomic.Uint64).CompareAndSwap
+
+//pact:assume nopanic
+var _ = (*atomic.Uintptr).Load
+
+//pact:assume nopanic
+var _ = (*atomic.Uintptr).Store
+
+//pact:assume nopanic
+var _ = (*atomic.Uintptr).Add
+
+//pact:assume nopanic
+var _ = (*atomic.Uintptr).Swap
+
+//pact:assume nopanic
+var _ = (*atomic.Uintptr).CompareAndSwap
+
+//pact:assume nopanic
+var _ = (*atomic.Pointer[int]).Load
+
+//pact:assume nopanic
+var _ = (*atomic.Pointer[int]).Store
+
+//pact:assume nopanic
+var _ = (*atomic.Pointer[int]).Swap
+
+//pact:assume nopanic
+var _ = (*atomic.Pointer[int]).CompareAndSwap
 
 // ---- buffers ----
 

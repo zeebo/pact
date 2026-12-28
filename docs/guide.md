@@ -223,7 +223,7 @@ func release(name string) {
 	//pact:use Held(name)
 }
 
-func work() {}
+func work() { fmt.Println("working") }
 
 func risky(name string) {
 	acquire(name)
@@ -238,8 +238,9 @@ func safe(name string) {
 }
 ```
 
-The usual fix is `defer`. If the code between really can't panic, say
-`//pact:nopanic` on it.
+The usual fix is `defer`. Pact also infers `nopanic` automatically for any
+function whose Go body it can prove won't panic, across packages; write
+`//pact:nopanic` to make that an explicit, checked requirement on the function.
 
 When a call panics, its `provides` lines don't happen. Use `always` for
 something that is true either way. Here, a failed commit still closes the

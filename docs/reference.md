@@ -65,14 +65,18 @@ constant added: `m <= n+1`. A boolean can stand alone: `ok`, `!ok`.
 
 | You can write | Notes |
 |---|---|
-| a parameter or result | by name |
-| `arg0`, `arg1`, ... and `result0`, ... | if it has no name |
-| the receiver | by name, or `recv` |
+| a parameter, result or receiver | by its declared name (required if it has one) |
+| `arg0`, `arg1`, ..., `result0`, ..., `recv` | if it has no name (or is `_`) |
+| `err`, `ok` | an unnamed `error` or `bool` result, if it is the only one of that type and in the last position |
+| `ctx` | an unnamed `context.Context` parameter, if it is the only one of that type and in the first position |
 | a local variable | only inside a body |
 | `x.f` | if `x` is a pointer, `f` must be marked [`const`](#const) |
 | `&x` | the address of a variable, only inside a body |
 | `len(x)` | for slices, strings and arrays |
 | constants, `nil`, `true`, `false` | including signed numeric literals such as `-1` |
+
+If a name matches more than one slot in a signature (for example, a parameter
+named `err` alongside an unnamed `error` result), pact reports it as ambiguous.
 
 A parameter means its value when the function was called, even if the body
 reassigns it.
@@ -369,7 +373,15 @@ func toSelf(a int) {
 `//pact:nopanic`
 
 The function doesn't panic or call `runtime.Goexit`. Pact proves it, using nil
-checks, bounds checks and the function's own `requires` lines.
+checks, bounds checks and the function's own `requires` lines. Pact also infers
+`nopanic` automatically (including across package boundaries) for any function
+with a Go body it can prove won't panic—either unconditionally or whenever
+specific pointer/map/interface/function slots are proven non-nil, specific
+function-typed slots are passed non-nil `nopanic` functions or literals, and
+specific slice/string slots are proven to meet a constant minimum length at the
+call site—along with constant integer return bounds and non-nil results when
+proven. Writing `//pact:nopanic` turns that into an explicit checked promise
+(and is needed on interface methods or `fn` parameters).
 
 ```go
 //pact:requires p != nil
@@ -384,10 +396,14 @@ func bad(p *int) {
 
 These count as possible panics unless pact can rule them out: nil pointers and
 maps, slice and array bounds, division, negative shifts, type assertions,
-comparing interfaces or using unhashable map keys, sending on or closing
-channels, `make` with a variable size, `go f()` on a nilable function or
-interface, calling prelude pointer methods such as `(*sync.Mutex).Lock` on a
-possibly-nil pointer, and calls to anything that isn't `nopanic`.
+comparing interfaces or using unhashable map keys, sending on channels (unless
+marked `//pact:on close never` or inferred never-closed as an unexported
+channel field/variable) or closing channels, `make` with a variable size not
+bounded in `[0, 1<<20]` (or with `len > cap`), `unsafe.String`/`unsafe.Slice`
+(unless `len == 0` or backed by `unsafe.SliceData`/`unsafe.StringData` with
+`0 <= n <= len`), `go f()` on a nilable function or interface, calling prelude
+pointer methods such as `(*sync.Mutex).Lock` on a possibly-nil pointer, and
+calls to anything that isn't `nopanic`.
 
 `pact.AbortOnPanic(f)` calls `f` and is always `nopanic`, because it ends the
 process if `f` panics.
@@ -558,6 +574,7 @@ What an operation on the type needs or gives.
 | `write` | writing a field through a pointer | `borrows A` |
 | `send` | `c <- v` | `requires A` |
 | `recv` | `<-c`, and `range c` | `provides A`, usually `if ok` |
+| `close` | `close(c)` | `never` (also proves `c <- v` cannot panic) |
 | `copy` | copying an existing value (assignments, returns, sends, `append`, `copy`, `new(x)`, value-receiver methods, type assertions) | `never` |
 | `addr` | taking an address (`&x`, pointer-receiver methods on a value, slicing an array) | `never` |
 
@@ -750,6 +767,11 @@ These tokens can be used without declaring or importing anything.
 The prelude has contracts for:
 
 - `sync.Mutex` and `sync.RWMutex`, including `TryLock`
+- `sync/atomic` typed pointer methods (`Bool`, `Int32`, `Int64`, `Uint32`,
+  `Uint64`, `Uintptr`, `Pointer`), which don't panic on non-nil receivers
+- `context.Context.Err` and `context.Context.Done`, which don't panic on
+  non-nil contexts
+- `bytes.Compare` and `strings.Compare`, which don't panic
 - `errors.New` and `fmt.Errorf`, whose results aren't nil
 - `os.Exit`, `log.Fatal`, `log.Fatalf` and `log.Fatalln`, which don't return
 - `io.Reader`, `io.Writer`, and the `Read` and `Write` methods of a few common

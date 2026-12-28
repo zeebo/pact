@@ -434,25 +434,131 @@ type compiler struct {
 	free   bool   // unknown names are pattern variables
 }
 
+type ambiguousError string
+
+func (e ambiguousError) Error() string { return string(e) }
+
+type sigMatch struct {
+	sym      symbol
+	param    int    // -1 for receiver, >= 0 for parameter index, noParam for result
+	explicit bool   // matched by declared Go name rather than a default/positional name
+	desc     string // human description for ambiguity errors
+}
+
+var errorType = types.Universe.Lookup("error").Type()
+
+func hasName(v *types.Var) bool {
+	return v.Name() != "" && v.Name() != "_"
+}
+
+func isErrorType(t types.Type) bool {
+	return types.Identical(t, errorType)
+}
+
+func isBoolType(t types.Type) bool {
+	return types.Identical(t, types.Typ[types.Bool])
+}
+
+func isContextType(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "context" && n.Obj().Name() == "Context"
+}
+
 // sigLookup resolves the names a function's contract can use. pre is "p" for a
-// declared function and "a" for the contract of a function parameter.
-func sigLookup(sig *types.Signature, pre, res string) func(string) (symbol, bool) {
-	return func(name string) (symbol, bool) {
-		if r := sig.Recv(); r != nil && (name == "recv" || name != "" && name != "_" && name == r.Name()) {
-			return symbol{t: recvPH, typ: r.Type()}, true
+// declared function and "a" for the contract of a function parameter. If res is
+// empty, results are not included.
+//
+// Named slots must be referenced by their declared name. Unnamed slots get
+// positional names (recv, argN, resultN) plus type-based defaults: ctx for a
+// unique unnamed context.Context first parameter, and err/ok for a unique
+// unnamed error/bool last result. Any collision between distinct slots is
+// reported as an ambiguity error.
+func sigLookup(sig *types.Signature, pre, res string) func(string) (sigMatch, bool, error) {
+	params := sig.Params()
+	ctxParam := params.Len() > 0 && !hasName(params.At(0)) && isContextType(params.At(0).Type())
+	if ctxParam {
+		for i := 1; i < params.Len(); i++ {
+			if isContextType(params.At(i).Type()) {
+				ctxParam = false
+				break
+			}
 		}
-		for _, g := range []struct {
-			t         *types.Tuple
-			pre, auto string
-		}{{sig.Params(), pre, "arg"}, {sig.Results(), res, "result"}} {
-			for i := range g.t.Len() {
-				v := g.t.At(i)
-				if name != "" && name != "_" && v.Name() == name || name == g.auto+strconv.Itoa(i) {
-					return symbol{t: ph(g.pre, i), typ: v.Type()}, true
+	}
+
+	results := sig.Results()
+	var errResult, okResult bool
+	if res != "" && results.Len() > 0 {
+		last := results.At(results.Len() - 1)
+		if !hasName(last) {
+			if isErrorType(last.Type()) {
+				errResult = true
+				for i := range results.Len() - 1 {
+					if isErrorType(results.At(i).Type()) {
+						errResult = false
+						break
+					}
+				}
+			} else if isBoolType(last.Type()) {
+				okResult = true
+				for i := range results.Len() - 1 {
+					if isBoolType(results.At(i).Type()) {
+						okResult = false
+						break
+					}
 				}
 			}
 		}
-		return symbol{}, false
+	}
+
+	return func(name string) (sigMatch, bool, error) {
+		if name == "" || name == "_" {
+			return sigMatch{}, false, nil
+		}
+		var matches []sigMatch
+		if r := sig.Recv(); r != nil {
+			if hasName(r) {
+				if name == r.Name() {
+					matches = append(matches, sigMatch{sym: symbol{t: recvPH, typ: r.Type()}, param: -1, explicit: true, desc: "receiver " + r.Name()})
+				}
+			} else if name == "recv" {
+				matches = append(matches, sigMatch{sym: symbol{t: recvPH, typ: r.Type()}, param: -1, desc: "receiver"})
+			}
+		}
+		for i := range params.Len() {
+			v := params.At(i)
+			if hasName(v) {
+				if name == v.Name() {
+					matches = append(matches, sigMatch{sym: symbol{t: ph(pre, i), typ: v.Type()}, param: i, explicit: true, desc: "parameter " + v.Name()})
+				}
+			} else if name == "arg"+strconv.Itoa(i) || i == 0 && ctxParam && name == "ctx" {
+				matches = append(matches, sigMatch{sym: symbol{t: ph(pre, i), typ: v.Type()}, param: i, desc: fmt.Sprintf("parameter %d", i)})
+			}
+		}
+		if res != "" {
+			last := results.Len() - 1
+			for i := range results.Len() {
+				v := results.At(i)
+				if hasName(v) {
+					if name == v.Name() {
+						matches = append(matches, sigMatch{sym: symbol{t: ph(res, i), typ: v.Type()}, param: noParam, explicit: true, desc: "result " + v.Name()})
+					}
+				} else if name == "result"+strconv.Itoa(i) || i == last && (errResult && name == "err" || okResult && name == "ok") {
+					matches = append(matches, sigMatch{sym: symbol{t: ph(res, i), typ: v.Type()}, param: noParam, desc: fmt.Sprintf("result %d", i)})
+				}
+			}
+		}
+		switch len(matches) {
+		case 0:
+			return sigMatch{}, false, nil
+		case 1:
+			return matches[0], true, nil
+		default:
+			var descs []string
+			for _, m := range matches {
+				descs = append(descs, m.desc)
+			}
+			return sigMatch{}, false, ambiguousError(fmt.Sprintf("%s is ambiguous: matches %s", name, strings.Join(descs, " and ")))
+		}
 	}
 }
 
@@ -531,6 +637,8 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 	case *ast.Ident:
 		if s, err := k.lookup(e.Name); err == nil {
 			return s, nil
+		} else if _, ambig := err.(ambiguousError); ambig {
+			return symbol{}, err
 		} else if s, ok := k.constant(e.Name); ok {
 			return s, nil
 		} else {
@@ -547,6 +655,9 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 	case *ast.SelectorExpr:
 		if id, ok := e.X.(*ast.Ident); ok {
 			if _, err := k.lookup(id.Name); err != nil {
+				if _, ambig := err.(ambiguousError); ambig {
+					return symbol{}, err
+				}
 				if p := k.pkg(id.Name); p != nil {
 					if c, ok := p.Scope().Lookup(e.Sel.Name).(*types.Const); ok {
 						return symbol{t: constTerm(c.Val()), typ: c.Type()}, nil
@@ -1192,6 +1303,7 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 			}
 			return nil
 		}
+		in := sigLookup(sig, "p", "r")
 		for _, item := range splitTopCommas(text) {
 			if !strings.HasSuffix(item, ")") {
 				return fmt.Errorf("want never op(param), where op is one of %s", strings.Join(neverOps, ", "))
@@ -1201,58 +1313,60 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 			if !ok || !slices.Contains(neverOps, op) {
 				return fmt.Errorf("want never op(param), where op is one of %s", strings.Join(neverOps, ", "))
 			}
-			if name == "" || name == "_" {
+			m, found, err := in(name)
+			if err != nil {
+				return err
+			}
+			if !found || m.param == noParam {
 				return fmt.Errorf("no parameter named %q", name)
 			}
-			i := noParam
-			if r := sig.Recv(); r != nil && (name == "recv" || r.Name() != "" && r.Name() != "_" && name == r.Name()) {
-				i = -1
-			}
-			for n := range sig.Params().Len() {
-				pn := sig.Params().At(n).Name()
-				if pn != "" && pn != "_" && pn == name || "arg"+strconv.Itoa(n) == name {
-					i = n
-				}
-			}
-			if i == noParam {
-				return fmt.Errorf("no parameter named %q", name)
-			}
-			ct.Clauses = append(ct.Clauses, Clause{Verb: "never", Op: op, Param: i, Assumed: assume, From: from})
+			ct.Clauses = append(ct.Clauses, Clause{Verb: "never", Op: op, Param: m.param, Assumed: assume, From: from})
 		}
 		return nil
 	case "fn":
 		name, rest := cutWord(text)
 		inner, rest := cutWord(rest)
-		if name == "" || name == "_" {
+		in := sigLookup(sig, "p", "r")
+		m, found, err := in(name)
+		if err != nil {
+			return err
+		}
+		if !found || m.param < 0 {
 			return fmt.Errorf("no parameter named %q", name)
 		}
-		for i := range sig.Params().Len() {
-			p := sig.Params().At(i)
-			if p.Name() != name && "arg"+strconv.Itoa(i) != name {
-				continue
-			}
-			fs, ok := p.Type().Underlying().(*types.Signature)
-			if !ok {
-				return fmt.Errorf("%s isn't a function", name)
-			}
-			spec := ct.fn(i)
-			if spec == nil {
-				ct.Fns = append(ct.Fns, FnSpec{i, []Contract{{}}})
-				spec = ct.fn(i)
-			}
-			in := sigLookup(fs, "a", "b")
-			k2 := &compiler{c: k.c, pos: k.pos, home: k.home, lookup: func(n string) (symbol, error) {
-				if s, ok := in(n); ok {
-					return s, nil
-				}
-				return k.lookup(n)
-			}}
-			if inner == "fn" {
-				return fmt.Errorf("function parameters can't nest")
-			}
-			return k2.clause(spec, inner, rest, false, fs)
+		i := m.param
+		p := sig.Params().At(i)
+		fs, ok := p.Type().Underlying().(*types.Signature)
+		if !ok {
+			return fmt.Errorf("%s isn't a function", name)
 		}
-		return fmt.Errorf("no parameter named %q", name)
+		spec := ct.fn(i)
+		if spec == nil {
+			ct.Fns = append(ct.Fns, FnSpec{i, []Contract{{}}})
+			spec = ct.fn(i)
+		}
+		in2 := sigLookup(fs, "a", "b")
+		k2 := &compiler{c: k.c, pos: k.pos, home: k.home, lookup: func(n string) (symbol, error) {
+			m2, ok, err := in2(n)
+			if err != nil {
+				return symbol{}, err
+			}
+			outerSym, outerErr := k.lookup(n)
+			if ok {
+				if outerErr == nil {
+					return symbol{}, ambiguousError(fmt.Sprintf("%s is ambiguous: matches both %s and %s's %s", n, n, name, m2.desc))
+				}
+				if _, ambig := outerErr.(ambiguousError); ambig {
+					return symbol{}, outerErr
+				}
+				return m2.sym, nil
+			}
+			return outerSym, outerErr
+		}}
+		if inner == "fn" {
+			return fmt.Errorf("function parameters can't nest")
+		}
+		return k2.clause(spec, inner, rest, false, fs)
 	case "requires", "provides", "always", "borrows", "reads", "writes":
 	default:
 		return fmt.Errorf("unknown directive %q", verb)

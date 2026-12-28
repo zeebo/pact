@@ -26,7 +26,7 @@ func TestEverythingDocumented(t *testing.T) {
 			t.Errorf("no heading for %q", v)
 		}
 	}
-	for _, op := range slices.Concat(neverOps, []string{"new", "read", "write", "send", "recv", "copy", "addr"}) {
+	for _, op := range slices.Concat(neverOps, []string{"new", "read", "write", "send", "recv", "close", "copy", "addr"}) {
 		if !strings.Contains(ref, "| `"+op+"`") {
 			t.Errorf("operation %q isn't in a table", op)
 		}

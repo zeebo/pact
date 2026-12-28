@@ -3,10 +3,16 @@
 package general
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
+	"slices"
 	"sync"
+	"unsafe"
 )
 
 // ---- a lock that pact has never heard of ----
@@ -512,4 +518,629 @@ func storeInSlice(buf []byte) {
 //pact:never write(p)
 func storePtr(dst **int, p *int) {
 	*dst = p
+}
+
+// ---- default names for unnamed parameters and results ----
+
+//pact:fact CtxReady(c context.Context)
+
+//pact:assume provides Ready(n) if err == nil
+func defaultErrSingle(n int) error { return nil }
+
+//pact:assume provides Ready(result0) if err == nil
+func defaultErrLast(n int) (int, error) { return n, nil }
+
+//pact:assume provides Ready(n) if err == nil
+func defaultErrBlank(n int) (v int, _ error) { return n, nil }
+
+//pact:assume provides Ready(n) if ok
+func defaultOkSingle(n int) bool { return true }
+
+//pact:assume provides Ready(result0) if ok
+func defaultOkLast(n int) (int, bool) { return n, true }
+
+//pact:assume provides Ready(n) if ok
+func defaultOkBlank(n int) (v int, _ bool) { return n, true }
+
+//pact:assume provides Ready(n) if err == nil
+func defaultBoolAndErr(n int) (bool, error) { return true, nil }
+
+//pact:assume provides CtxReady(ctx)
+//pact:noescape ctx
+func defaultCtxFirst(context.Context, int) {}
+
+//pact:assume provides CtxReady(ctx)
+func defaultCtxBlank(_ context.Context, x int) {}
+
+//pact:assume provides Ready(result1) if result0 == nil
+func swappedResultNames() (result1 int, result0 error) { return 0, nil }
+
+type namedRecvType struct{}
+
+//pact:requires r != nil && recv > 0
+func (r *namedRecvType) recvParam(recv int) {}
+
+//pact:assume provides Ready(n) if err == nil
+func paramNamedResult0UseErr(result0 int, n int) error { return nil }
+
+//pact:fn f provides Ready(arg0) if err == nil
+func fnDefaultErr(f func(int) error) {
+	if err := f(1); err == nil {
+		consumeReady(1)
+	}
+}
+
+func useDefaults(c context.Context) {
+	if defaultErrSingle(1) == nil {
+		consumeReady(1)
+	}
+	if n, err := defaultErrLast(2); err == nil {
+		consumeReady(n)
+	}
+	if _, err := defaultErrBlank(3); err == nil {
+		consumeReady(3)
+	}
+	if defaultOkSingle(4) {
+		consumeReady(4)
+	}
+	if n, ok := defaultOkLast(5); ok {
+		consumeReady(n)
+	}
+	if _, ok := defaultOkBlank(6); ok {
+		consumeReady(6)
+	}
+	if _, err := defaultBoolAndErr(7); err == nil {
+		consumeReady(7)
+	}
+	if paramNamedResult0UseErr(0, 8) == nil {
+		consumeReady(8)
+	}
+	defaultCtxFirst(c, 1)
+	defaultCtxBlank(c, 1)
+	//pact:assert CtxReady(c)
+	if n, err := swappedResultNames(); err == nil {
+		consumeReady(n)
+	}
+	var nr namedRecvType
+	nr.recvParam(1)
+	fnDefaultErr(defaultErrSingle)
+}
+
+func goFuncReturnDoesNotShadowOuterErr() {
+	var err error
+	if defaultErrSingle(9) == nil {
+		go func() error {
+			//pact:requires Ready(9) && err == nil
+			consumeReady(9)
+			return err
+		}()
+	}
+}
+
+// ---- transitive nopanic inference ----
+
+type BlobName [16]byte
+
+//pact:nopanic
+func (n BlobName) Compare(o BlobName) int { return bytes.Compare(n[:], o[:]) }
+
+//pact:nopanic
+func (n BlobName) Equal(o BlobName) bool { return bytes.Equal(n[:], o[:]) }
+
+func inferredLeaf(a, b int) int { return a + b }
+
+func inferredChain(a, b int) int { return inferredLeaf(a, b) + 1 }
+
+func inferredRecA(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return inferredRecB(n - 1)
+}
+
+func inferredRecB(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return inferredRecA(n - 1)
+}
+
+//pact:requires p != nil
+func inferredWithPrecond(p *int) int { return *p }
+
+//pact:nopanic
+func callInferred(a, b int, n, o BlobName) int {
+	x := 42
+	if n.Equal(o) {
+		return inferredChain(a, b) + inferredRecA(a) + inferredWithPrecond(&x)
+	}
+	return n.Compare(o)
+}
+
+//pact:fn f nopanic
+func runNoPanicFn(f func(int, int) int) int { return f(1, 2) }
+
+//pact:nopanic
+func passInferredToFn() int { return runNoPanicFn(inferredChain) }
+
+func (n BlobName) EqualUnannotated(o BlobName) bool { return bytes.Equal(n[:], o[:]) }
+
+type noPanicIface interface {
+	//pact:nopanic
+	EqualUnannotated(BlobName) bool
+}
+
+var _ noPanicIface = BlobName{}
+
+// ---- conditional non-nil nopanic inference ----
+
+type box struct{ v int }
+
+func (b *box) Get() int { return b.v }
+
+func (b *box) Add(o *box, unused *int) int { return b.v + o.v }
+
+type outerBox struct{ in *box }
+
+func (o *outerBox) Get() int {
+	in := o.in
+	if in == nil {
+		return 0
+	}
+	return in.Get()
+}
+
+type wrapBox struct{ box }
+
+func derefInt(p *int) int { return *p }
+
+func setMapKey(m map[string]int) { m["a"] = 1 }
+
+//pact:nopanic
+func useConditionalNoPanic(b *box, o *outerBox, w *wrapBox) int {
+	var local box
+	sum := local.Get()
+	p := &box{v: 1}
+	sum += p.Add(&local, nil)
+	if b != nil {
+		sum += b.Get()
+		sum += b.Add(p, nil)
+	}
+	if o != nil {
+		sum += o.Get()
+	}
+	var lw wrapBox
+	sum += lw.Get()
+	if w != nil {
+		sum += w.Get()
+	}
+	x := 10
+	sum += derefInt(&x)
+	m := make(map[string]int)
+	setMapKey(m)
+	return sum
+}
+
+// ---- pointer-to-array indexing, shifts, divisors, min/max, conversions, slice len, bounded make, slices.Clone ----
+
+//pact:requires p != nil
+//pact:nopanic
+func indexPtrArray(p *[2]byte) byte {
+	return p[0] + p[1]
+}
+
+//pact:nopanic
+func callIndexPtrArray() byte {
+	var a [2]byte
+	return indexPtrArray(&a)
+}
+
+//pact:nopanic
+func divByMaxUint64(rem uint64, size int) uint64 {
+	return rem / uint64(max(size, 1))
+}
+
+//pact:nopanic
+func sliceByMin(buf []byte, n int) []byte {
+	if n < 0 {
+		return nil
+	}
+	return buf[:min(n, len(buf))]
+}
+
+//pact:nopanic
+func signedNonNegShift(x uint64, b *[9]byte) uint64 {
+	if b == nil {
+		return 0
+	}
+	var out uint64
+	for i := 0; i < 9; i++ {
+		out |= uint64(b[i]&0x7f) << (i * 7)
+	}
+	return out
+}
+
+//pact:nopanic
+func sliceToArrayPtr(buf []byte, p int) byte {
+	if p < 0 || p > len(buf)-9 {
+		return 0
+	}
+	arr := (*[9]byte)(buf[p:])
+	return arr[0] + arr[8]
+}
+
+//pact:nopanic
+func sliceExactLenToArray(buf []byte, p int) [4]byte {
+	if p < 0 || p > len(buf)-4 {
+		return [4]byte{}
+	}
+	sub := buf[p : p+4]
+	return [4]byte(sub)
+}
+
+//pact:nopanic
+func unsignedIndex(buf []byte, i uint) byte {
+	if int(i) < 0 { // unsigned i is >= 0 even without check
+		return 0
+	}
+	if i < uint(len(buf)) {
+		return buf[i]
+	}
+	return 0
+}
+
+//pact:nopanic
+func boundedMake(n int) []byte {
+	if n < 0 || n > 1024 {
+		return nil
+	}
+	b := make([]byte, n)
+	if n > 0 {
+		b[0] = 1
+	}
+	return b
+}
+
+//pact:nopanic
+func boundedMakeCap(n, capN int) []byte {
+	if n < 0 || capN < n || capN > 1024 {
+		return nil
+	}
+	return make([]byte, n, capN)
+}
+
+//pact:nopanic
+func cloneBytes(b []byte) []byte {
+	return slices.Clone(b)
+}
+
+// ---- 3-index slices, a <= b && a != b, bitwise &, math/bits, binary.LittleEndian, minLen & retBounds ----
+
+//pact:nopanic
+func threeIndexSlice(buf []byte, p, e int) []byte {
+	if p < 0 || e < p || e > len(buf) {
+		return nil
+	}
+	sub := buf[p:e:e]
+	return slices.Clone(sub)
+}
+
+//pact:nopanic
+func nonEmptyByNe(buf []byte) byte {
+	if len(buf) == 0 {
+		return 0
+	}
+	return buf[0]
+}
+
+//pact:nopanic
+func nonZeroCount(buf []byte) byte {
+	rem := len(buf)
+	if rem == 0 {
+		return 0
+	}
+	return buf[0]
+}
+
+//pact:nopanic
+func maskedSignedShift(x uint64, n int) uint64 {
+	return x << ((8*n - n) & 63)
+}
+
+//pact:nopanic
+func useMathBits(x uint64, y uint8, buf []byte) uint64 {
+	n := bits.TrailingZeros8(y)
+	v := x >> n
+	if len(buf) >= 8 {
+		_ = buf[:n]
+	}
+	v += uint64(bits.TrailingZeros16(uint16(x)))
+	v += uint64(bits.TrailingZeros32(uint32(x)))
+	v += uint64(bits.TrailingZeros64(x))
+	v += uint64(bits.LeadingZeros64(x))
+	v += uint64(bits.OnesCount64(x))
+	v += uint64(bits.Len64(x))
+	v = bits.RotateLeft64(v, n)
+	return v
+}
+
+//pact:nopanic
+func useBinaryLE(buf []byte) uint64 {
+	if len(buf) < 8 {
+		return 0
+	}
+	a := binary.LittleEndian.Uint64(buf)
+	b := uint64(binary.LittleEndian.Uint32(buf[:4]))
+	c := uint64(binary.LittleEndian.Uint16(buf[4:6]))
+	binary.LittleEndian.PutUint64(buf, a+b+c)
+	return a + b + c
+}
+
+func readSecondU32(b []byte) uint32 {
+	return binary.LittleEndian.Uint32(b[4:])
+}
+
+type byteView []byte
+
+func (v byteView) firstFour() [4]byte {
+	return [4]byte(v)
+}
+
+//pact:nopanic
+func callLocalMinLen(buf []byte) uint32 {
+	if len(buf) < 8 {
+		return 0
+	}
+	_ = byteView(buf).firstFour()
+	return readSecondU32(buf)
+}
+
+func smallDigit(x uint8) int {
+	return int(x & 7)
+}
+
+//pact:nopanic
+func indexByInferredBound(a [8]byte, x uint8) byte {
+	return a[smallDigit(x)]
+}
+
+//pact:nopanic
+//pact:provides 1 <= result0 && result0 <= 9
+func varintLenFromBits(val uint64) int {
+	n := 575*bits.Len64(val)/4096 + 1
+	//pact:assert 1 <= n && n <= 9
+	var buf [9]byte
+	_ = buf[:n]
+	return n
+}
+
+//pact:nopanic
+//pact:provides 0 <= result0 && result0 <= 64
+func leadingZeros64Bound(val uint64) int {
+	return bits.LeadingZeros64(val)
+}
+
+type bufWriter struct {
+	buf []byte
+}
+
+// Callers placed before callees in file order to exercise post-order Bounds propagation during inferNoPanic.
+func (w *bufWriter) writeDelim(s string) {
+	w.writeVarint(uint64(len(s)))
+	w.buf = append(w.buf, s...)
+}
+
+func (w *bufWriter) writeVarint(val uint64) {
+	var tmp [9]byte
+	n := varintAppendHelper(&tmp, val)
+	w.buf = append(w.buf, tmp[:n]...)
+}
+
+func varintAppendHelper(dst *[9]byte, val uint64) int {
+	n := 575*bits.Len64(val)/4096 + 1
+	dst[0] = byte(val)
+	return n
+}
+
+//pact:nopanic
+func callInferredVarintWriter(s string) []byte {
+	var w bufWriter
+	w.writeDelim(s)
+	return w.buf
+}
+
+func sliceByUncondLen(val uint64) []byte {
+	var tmp [9]byte
+	n := uncondVarintLen(val)
+	return append([]byte(nil), tmp[:n]...)
+}
+
+func uncondVarintLen(val uint64) int {
+	return 575*bits.Len64(val)/4096 + 1
+}
+
+func sliceByExplicitNoPanicLen(val uint64) []byte {
+	var tmp [9]byte
+	n := explicitNoPanicVarintLen(val)
+	return append([]byte(nil), tmp[:n]...)
+}
+
+//pact:nopanic
+func explicitNoPanicVarintLen(val uint64) int {
+	return 575*bits.Len64(val)/4096 + 1
+}
+
+//pact:nopanic
+func callUncondAndExplicitBounded(val uint64) []byte {
+	_ = sliceByUncondLen(val)
+	return sliceByExplicitNoPanicLen(val)
+}
+
+func bytesToString(x []byte) string {
+	return unsafe.String(unsafe.SliceData(x), len(x))
+}
+
+func stringToBytes(s string) []byte {
+	p := unsafe.StringData(s)
+	return unsafe.Slice(p, len(s))
+}
+
+//pact:nopanic
+func useUnsafeConversions(x []byte, s string) (string, []byte) {
+	a := bytesToString(x)
+	b := stringToBytes(s)
+	_ = unsafe.String(nil, 0)
+	_ = unsafe.Slice((*byte)(nil), 0)
+	if len(x) >= 4 {
+		c := unsafe.String(unsafe.SliceData(x), 4)
+		//pact:assert len(c) == 4
+		_ = c[3]
+	}
+	return a, b
+}
+
+// ---- on close never, sync.Once.Do (FnNoPanic), context.Context.Err/Done ----
+
+//pact:on close never
+type lockChan chan struct{}
+
+type ctxMutex struct {
+	on sync.Once
+	ch lockChan
+}
+
+//pact:assume provides Locked(s) && Inside(s)
+func (s *ctxMutex) WaitLock() {
+	s.on.Do(func() {
+		s.ch = make(lockChan, 1)
+	})
+	s.ch <- struct{}{}
+}
+
+//pact:assume provides Locked(s) && Inside(s) if err == nil
+func (s *ctxMutex) Lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.on.Do(func() {
+		s.ch = make(lockChan, 1)
+	})
+	select {
+	case s.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+//pact:requires Locked(s) && Inside(s)
+func (s *ctxMutex) Unlock() {
+	//pact:use Locked(s) && Inside(s)
+	<-s.ch
+}
+
+//pact:nopanic
+func useCtxMutex(ctx context.Context) error {
+	var m ctxMutex
+	m.WaitLock()
+	m.Unlock()
+	if ctx == nil {
+		return nil
+	}
+	if err := m.Lock(ctx); err != nil {
+		return err
+	}
+	m.Unlock()
+	return nil
+}
+
+func runCallback(f func()) { f() }
+
+// Non-nopanic callers can still pass panicking callbacks to sync.Once.Do / runCallback.
+func normalCallerPanickingOnce(o *sync.Once) {
+	o.Do(func() { panic("allowed in non-nopanic caller") })
+	runCallback(func() { panic("allowed") })
+}
+
+func nopFunc() {}
+
+//pact:nopanic
+func nopanicHigherOrder() {
+	var o sync.Once
+	o.Do(nopFunc)
+	runCallback(nopFunc)
+	runCallback(func() {})
+}
+
+func recvOnlyView(c lockChan) <-chan struct{} {
+	return c
+}
+
+func equalComparable[T comparable](a, b T) bool {
+	return a == b
+}
+
+// ---- inferred never-closed unexported channel field & package var (zero annotations) ----
+
+type plainCtxMutex struct {
+	on sync.Once
+	ch chan struct{}
+}
+
+//pact:assume provides Locked(s) && Inside(s)
+func (s *plainCtxMutex) WaitLock() {
+	s.on.Do(func() {
+		s.ch = make(chan struct{}, 1)
+	})
+	s.ch <- struct{}{}
+}
+
+//pact:assume provides Locked(s) && Inside(s) if err == nil
+func (s *plainCtxMutex) Lock(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.on.Do(func() {
+		s.ch = make(chan struct{}, 1)
+	})
+	select {
+	case s.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+//pact:requires Locked(s) && Inside(s)
+func (s *plainCtxMutex) Unlock() {
+	//pact:use Locked(s) && Inside(s)
+	<-s.ch
+}
+
+func newPlainCtxMutex() *plainCtxMutex {
+	return &plainCtxMutex{}
+}
+
+var unclosedPkgChan = make(chan struct{}, 1)
+
+//pact:nopanic
+func usePlainCtxMutex(ctx context.Context) error {
+	m := newPlainCtxMutex()
+	m.WaitLock()
+	m.Unlock()
+	unclosedPkgChan <- struct{}{}
+	<-unclosedPkgChan
+	if err := m.Lock(ctx); err != nil {
+		return err
+	}
+	m.Unlock()
+	return nil
+}
+
+func useLockChanComparable(a, b lockChan) bool {
+	_ = recvOnlyView(a)
+	return equalComparable(a, b)
 }

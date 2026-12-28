@@ -3,6 +3,7 @@ package check
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"go/version"
@@ -38,10 +39,43 @@ type fn struct {
 	switchVars map[*ast.SwitchStmt]*types.Var
 	selectVars map[ast.Stmt][2]*types.Var
 	intKinds   map[term]types.BasicKind
+	dataOf     map[term]term     // unsafe.SliceData/StringData term -> backing slice/string term
 	names      map[string]string // ids to source text
-	reporting bool
-	tooBig    bool
-	quiet     bool // evaluating something whose value is unreachable
+	reporting   bool
+	tooBig      bool
+	quiet       bool   // evaluating something whose value is unreachable
+	probe          bool            // inferring nopanic; suppress reports and record panics
+	panicked       bool            // set during probe when a panic or error is possible
+	probeNonNil    uint64          // receiver/parameter non-nil assumptions during probe
+	probeFnNoPanic uint64          // receiver/parameter nopanic function assumptions during probe
+	probeMinLen    []minLenReq     // receiver/parameter min-len assumptions during probe
+	discoverMinLen bool            // record constant min-len needs instead of panicking
+	needMinLen     map[int]int64   // slot -> required min len discovered during probe
+	lenParams      []lenParamSlot  // entry slice/string slots for min-len discovery
+	trackRet       bool            // record integer return bounds and non-nil results during probe
+	retBounds      []retBoundState // per-result return bounds collected across returns
+	retNonNilInit  bool            // whether retNonNil has seen at least one reachable return
+	retNonNil      uint64          // bit i = result i proven != nil on every reachable return
+}
+
+type lenParamSlot struct {
+	slot int
+	id   term
+}
+
+type retBoundState struct {
+	init  bool
+	hasLo bool
+	lo    int64
+	hasHi bool
+	hi    int64
+}
+
+type probeResult struct {
+	panicked   bool
+	needMinLen map[int]int64
+	bounds     []retBound
+	retNonNil  uint64
 }
 
 // A graph is a control-flow graph and what the analysis needs to know of it.
@@ -77,7 +111,7 @@ func newFn(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.Signature,
 		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{}, noAddr: map[*types.Var]bool{},
 		inlined: map[*ast.FuncLit]bool{}, graphs: map[*ast.BlockStmt]*graph{}, resVars: map[*ast.FuncLit][]*types.Var{},
 		rangeVars: map[*ast.RangeStmt]*types.Var{}, switchVars: map[*ast.SwitchStmt]*types.Var{},
-		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, names: map[string]string{},
+		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, dataOf: map[term]term{}, names: map[string]string{},
 	}
 	var root ast.Node = node
 	if body != nil {
@@ -308,6 +342,168 @@ func (f *fn) addr(e ast.Expr) term {
 	return ""
 }
 
+func typeIntBounds(typ types.Type) (lo, hi int64, hasLo, hasHi bool) {
+	if typ == nil {
+		return 0, 0, false, false
+	}
+	b, ok := under(typ).(*types.Basic)
+	if !ok || b.Info()&types.IsInteger == 0 {
+		return 0, 0, false, false
+	}
+	switch b.Kind() {
+	case types.Uint8:
+		return 0, 255, true, true
+	case types.Uint16:
+		return 0, 65535, true, true
+	case types.Int8:
+		return -128, 127, true, true
+	case types.Int16:
+		return -32768, 32767, true, true
+	case types.Uint32, types.Uint, types.Uint64, types.Uintptr:
+		return 0, 0, true, false
+	}
+	return 0, 0, false, false
+}
+
+func (f *fn) learnTypeBounds(t term, typ types.Type) {
+	if t == "" || isConst(t) {
+		return
+	}
+	lo, hi, hasLo, hasHi := typeIntBounds(typ)
+	if hasLo {
+		f.learn(le(constTerm(constant.MakeInt64(lo)), t, 0))
+	}
+	if hasHi {
+		f.learn(le(t, constTerm(constant.MakeInt64(hi)), 0))
+	}
+}
+
+func addTypeBounds(s *state, t term, typ types.Type) {
+	if t == "" || isConst(t) {
+		return
+	}
+	lo, hi, hasLo, hasHi := typeIntBounds(typ)
+	if hasLo {
+		s.atoms[le(constTerm(constant.MakeInt64(lo)), t, 0)] = true
+		s.th = nil
+	}
+	if hasHi {
+		s.atoms[le(t, constTerm(constant.MakeInt64(hi)), 0)] = true
+		s.th = nil
+	}
+}
+
+const maxInferredMinLen = 1 << 16
+
+func (f *fn) resolveNeedLen(x term, minVal int64) (int, int64, bool) {
+	if !f.discoverMinLen || x == "" || minVal < 1 || minVal > maxInferredMinLen || len(f.lenParams) == 0 {
+		return 0, 0, false
+	}
+	th := f.st.theory()
+	nx := th.norm("len(" + x + ")")
+	for _, lp := range f.lenParams {
+		if th.norm("len("+lp.id+")") == nx {
+			return lp.slot, minVal, true
+		}
+	}
+	for _, lp := range f.lenParams {
+		np := th.norm("len(" + lp.id + ")")
+		if off, ok := th.dist(np, nx); ok {
+			if off2, ok2 := th.dist(nx, np); ok2 && off2 == -off {
+				need := minVal + off
+				if need >= 1 && need <= maxInferredMinLen {
+					return lp.slot, need, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func (f *fn) recordNeedMinLen(slot int, minVal int64) {
+	if f.needMinLen == nil {
+		f.needMinLen = map[int]int64{}
+	}
+	if minVal > f.needMinLen[slot] {
+		f.needMinLen[slot] = minVal
+	}
+}
+
+func (f *fn) recordRetBounds(vals []term) {
+	res := f.sig.Results()
+	if res.Len() == 0 {
+		return
+	}
+	if len(f.retBounds) == 0 {
+		f.retBounds = make([]retBoundState, res.Len())
+	}
+	th := f.st.theory()
+	for i := range min(len(vals), res.Len()) {
+		t := vals[i]
+		if i < 64 && canBeNil(res.At(i).Type()) {
+			nonNil := t != "" && f.st.entails(ne(t, "nil"))
+			if !f.retNonNilInit {
+				if nonNil {
+					f.retNonNil |= 1 << i
+				}
+			} else if !nonNil {
+				f.retNonNil &^= 1 << i
+			}
+		}
+		b, ok := under(res.At(i).Type()).(*types.Basic)
+		if !ok || b.Info()&types.IsInteger == 0 {
+			continue
+		}
+		var lo, hi int64
+		var hasLo, hasHi bool
+		if t != "" {
+			nt := th.norm(t)
+			if d, ok := th.dist(zero, nt); ok && -d > -1<<40 && -d < 1<<40 {
+				lo, hasLo = -d, true
+			}
+			if d, ok := th.dist(nt, zero); ok && d > -1<<40 && d < 1<<40 {
+				hi, hasHi = d, true
+			}
+		}
+		rb := &f.retBounds[i]
+		if !rb.init {
+			*rb = retBoundState{init: true, hasLo: hasLo, lo: lo, hasHi: hasHi, hi: hi}
+		} else {
+			rb.hasLo = rb.hasLo && hasLo
+			if rb.hasLo && lo < rb.lo {
+				rb.lo = lo
+			}
+			rb.hasHi = rb.hasHi && hasHi
+			if rb.hasHi && hi > rb.hi {
+				rb.hi = hi
+			}
+		}
+	}
+	f.retNonNilInit = true
+}
+
+func (f *fn) extractedRetBounds() []retBound {
+	res := f.sig.Results()
+	var out []retBound
+	for i, rb := range f.retBounds {
+		if !rb.init || (!rb.hasLo && !rb.hasHi) {
+			continue
+		}
+		tLo, tHi, tHasLo, tHasHi := typeIntBounds(res.At(i).Type())
+		if (!rb.hasLo || (tHasLo && rb.lo <= tLo)) && (!rb.hasHi || (tHasHi && rb.hi >= tHi)) {
+			continue
+		}
+		out = append(out, retBound{
+			Result: i,
+			HasLo:  rb.hasLo,
+			Lo:     rb.lo,
+			HasHi:  rb.hasHi,
+			Hi:     rb.hi,
+		})
+	}
+	return out
+}
+
 func (f *fn) recordKind(t term, typ types.Type) {
 	if t == "" || isConst(t) || typ == nil {
 		return
@@ -346,6 +542,10 @@ func (f *fn) declare(e ast.Expr) {
 
 func (f *fn) report(pos token.Pos, format string, args ...any) {
 	if f.reporting && !f.st.dead() {
+		if f.probe {
+			f.panicked = true
+			return
+		}
 		f.errorf(pos, format, args...)
 	}
 }
@@ -417,16 +617,16 @@ func (f *fn) describe(t term) string {
 // signature.
 func (f *fn) declared(t term) string {
 	for i, v := range slices.Collect(f.sig.Params().Variables()) {
-		if v.Name() != "" {
+		if hasName(v) {
 			t = strings.ReplaceAll(t, ph("p", i), v.Name())
 		}
 	}
 	for i, v := range slices.Collect(f.sig.Results().Variables()) {
-		if v.Name() != "" {
+		if hasName(v) {
 			t = strings.ReplaceAll(t, ph("r", i), v.Name())
 		}
 	}
-	if r := f.sig.Recv(); r != nil && r.Name() != "" {
+	if r := f.sig.Recv(); r != nil && hasName(r) {
 		t = strings.ReplaceAll(t, recvPH, r.Name())
 	}
 	return plainTerm(t)
@@ -783,7 +983,7 @@ func (f *fn) leaks(pos token.Pos, when string) {
 
 func (c *checker) function(node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract, name string) {
 	c.nevers(node, body, sig, ct)
-	if ct == nil && !c.relevant(body) {
+	if ct == nil && !c.relevant(node) {
 		return
 	}
 	f := newFn(c, node, body, sig, ct, name)
@@ -791,17 +991,48 @@ func (c *checker) function(node ast.Node, body *ast.BlockStmt, sig *types.Signat
 	f.start(body, nil, nil)
 }
 
+func (c *checker) probeNoPanic(node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract, name string, nonNil, fnNoPanic uint64, minLen []minLenReq, discover, trackRet bool) probeResult {
+	f := newFn(c, node, body, sig, ct, name)
+	f.probe = true
+	f.probeNonNil = nonNil
+	f.probeFnNoPanic = fnNoPanic
+	f.probeMinLen = minLen
+	f.discoverMinLen = discover
+	f.trackRet = trackRet
+	f.st = newState()
+	f.start(body, nil, nil)
+	res := probeResult{panicked: f.panicked, needMinLen: f.needMinLen}
+	if trackRet && !f.panicked {
+		res.bounds = f.extractedRetBounds()
+		if f.retNonNilInit {
+			res.retNonNil = f.retNonNil
+		}
+	}
+	return res
+}
+
 // start runs the whole function from f.st. Asserts in given are held at entry.
 func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 	f.reporting = true
 	g := f.graph(body)
 	f.frames = []*frame{{g: g, sig: f.sig}}
-	param := func(v *types.Var, place string) term {
+	param := func(v *types.Var, place string, slot int) term {
 		if v == nil {
 			return ""
 		}
 		id := f.fresh(f.node.Pos(), 1000+len(f.bind), v.Name())
 		f.recordKind(id, v.Type())
+		f.learnTypeBounds(id, v.Type())
+		if f.probe && hasLenForNoPanic(v.Type()) {
+			f.lenParams = append(f.lenParams, lenParamSlot{slot: slot, id: id})
+		}
+		if f.probe {
+			for _, req := range f.probeMinLen {
+				if req.Slot == slot {
+					f.learn(le(constTerm(constant.MakeInt64(req.Min)), "len("+id+")", 0))
+				}
+			}
+		}
 		f.bind = append(f.bind, [2]string{place, id})
 		if f.clean(v) {
 			f.st.env[v] = id
@@ -811,9 +1042,14 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 		}
 		return id
 	}
-	param(f.sig.Recv(), recvPH)
+	if id := param(f.sig.Recv(), recvPH, 0); id != "" && f.probeNonNil&1 != 0 {
+		f.learn(ne(id, "nil"))
+	}
 	for i := range f.sig.Params().Len() {
-		id := param(f.sig.Params().At(i), ph("p", i))
+		id := param(f.sig.Params().At(i), ph("p", i), i+1)
+		if id != "" && i < 63 && f.probeNonNil&(1<<(i+1)) != 0 {
+			f.learn(ne(id, "nil"))
+		}
 		if id != "" && i < len(args) && args[i] != "" {
 			f.learn(eq(id, args[i]))
 		}
@@ -898,7 +1134,9 @@ func (f *fn) graph(body *ast.BlockStmt) *graph {
 				if ds[i].pos > from {
 					m := &ast.EmptyStmt{Semicolon: ds[i].pos}
 					g.marks[m] = ds[i]
-					f.used[ds[i].pos] = true
+					if !f.probe {
+						f.used[ds[i].pos] = true
+					}
 					out = append(out, m)
 				}
 			}
@@ -1071,7 +1309,7 @@ func (f *fn) run(g *graph, entry *state) {
 		if len(ss) == 1 && !g.reach[b][b] {
 			return ss[0].clone()
 		}
-		j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), b)}
+		j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), b), loop: g.reach[b][b]}
 		j.kill = func(id string) bool {
 			s, ok := g.site[id]
 			return ok && g.reach[b][s]
@@ -1089,6 +1327,7 @@ func (f *fn) run(g *graph, entry *state) {
 		out := j.join(ss)
 		for v, t := range out.env {
 			f.recordKind(t, v.Type())
+			addTypeBounds(out, t, v.Type())
 		}
 		for _, id := range out.allIDs() {
 			if strings.HasPrefix(id, idOpen+"φ"+j.at+".") {
@@ -1126,11 +1365,19 @@ func (f *fn) run(g *graph, entry *state) {
 		budget--
 		f.st = s
 		for i, o := range f.block(g, g.Blocks[b]) {
+			if f.panicked {
+				f.reporting = reporting
+				return
+			}
 			outs[edge{b, i}] = o
 			if t := int(g.Blocks[b].Succs[i].Index); !queued[t] {
 				queued[t] = true
 				work = append(work, t)
 			}
+		}
+		if f.panicked {
+			f.reporting = reporting
+			return
 		}
 	}
 	f.reporting = reporting
@@ -1141,6 +1388,9 @@ func (f *fn) run(g *graph, entry *state) {
 	}
 	f.frame().exits = nil
 	for _, b := range g.Blocks {
+		if f.panicked {
+			return
+		}
 		if s := in(int(b.Index), true); s != nil {
 			f.st = s
 			f.block(g, b)
@@ -1149,6 +1399,9 @@ func (f *fn) run(g *graph, entry *state) {
 }
 
 func (f *fn) block(g *graph, b *cfg.Block) []*state {
+	if f.panicked {
+		return nil
+	}
 	f.frame().block = int(b.Index)
 	if b.Kind == cfg.KindRangeDone {
 		if r, ok := b.Stmt.(*ast.RangeStmt); ok && g.rangeFunc[r] {
@@ -1170,6 +1423,9 @@ func (f *fn) block(g *graph, b *cfg.Block) []*state {
 		}
 	}
 	for i, n := range b.Nodes {
+		if f.panicked {
+			return nil
+		}
 		if d, ok := g.marks[n]; ok {
 			f.directive(d)
 			continue
@@ -1365,7 +1621,9 @@ func (f *fn) stmt(n ast.Node) {
 				}
 			}
 		}
-		f.mayPanic(n.Pos(), "sending on a channel that may be closed")
+		if !f.chanNeverClosed(n.Chan) {
+			f.mayPanic(n.Pos(), "sending on a channel that may be closed")
+		}
 
 	case *ast.DeferStmt:
 		f.deferCall(n.Call)
@@ -1455,7 +1713,9 @@ func (f *fn) selectCase(st ast.Stmt) {
 				}
 			}
 		}
-		f.mayPanic(s.Pos(), "sending on a channel that may be closed")
+		if !f.chanNeverClosed(s.Chan) {
+			f.mayPanic(s.Pos(), "sending on a channel that may be closed")
+		}
 	case *ast.AssignStmt:
 		if len(s.Rhs) == 1 {
 			if u, ok := ast.Unparen(s.Rhs[0]).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
@@ -1539,7 +1799,7 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 			return "c:1"
 		}
 		ty := f.expr(rhs)
-		f.arithPanics(op, l, rhs)
+		f.arithPanics(op, l, rhs, ty)
 		return ty
 	}
 	if _, ok := l.(*ast.Ident); ok {
@@ -1752,6 +2012,9 @@ func (f *fn) finish(vals []term, pos token.Pos) {
 		}
 		fr.exits = append(fr.exits, f.st)
 		return
+	}
+	if f.trackRet && !f.st.dead() {
+		f.recordRetBounds(vals)
 	}
 	b := slices.Clone(f.bind)
 	for i, t := range vals {
@@ -2001,6 +2264,10 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable bool) {
 	if f.st.dead() {
 		return
 	}
+	if f.probe {
+		f.panicked = true
+		return
+	}
 	if f.contract.proves("nopanic") {
 		f.report(pos, "%s is nopanic, but %s may panic", f.name, why)
 	}
@@ -2128,8 +2395,11 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 	if !f.reporting {
 		return
 	}
-	f.checker.nevers(lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct)
+	if !f.probe {
+		f.checker.nevers(lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct)
+	}
 	in := newFn(f.checker, lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct, name)
+	in.probe = f.probe
 	in.st = newState()
 	for v, t := range f.st.env {
 		if f.clean(v) && !f.assigned[v] {
@@ -2148,6 +2418,149 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 	maps.Copy(in.names, f.names)
 	maps.Copy(in.intKinds, f.intKinds)
 	in.start(lit.Body, given, args)
+	if in.panicked {
+		f.panicked = true
+	}
+}
+
+func (f *fn) chanNeverClosed(e ast.Expr) bool {
+	e = ast.Unparen(e)
+	if ct := f.info.TypeOf(e); ct != nil {
+		if op := f.op(ct, "close"); op != nil && op.Never {
+			return true
+		}
+	}
+	switch x := e.(type) {
+	case *ast.Ident:
+		if v, ok := f.info.Uses[x].(*types.Var); ok && f.neverClosed[v] {
+			return true
+		}
+	case *ast.SelectorExpr:
+		if sel := f.info.Selections[x]; sel != nil && sel.Kind() == types.FieldVal {
+			if v, ok := sel.Obj().(*types.Var); ok && f.neverClosed[v] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (f *fn) paramSlotIfEntry(v *types.Var) (int, bool) {
+	if v == nil || !f.clean(v) {
+		return 0, false
+	}
+	slot := -1
+	place := ""
+	if v == f.sig.Recv() {
+		slot = 0
+		place = recvPH
+	} else if i := f.paramIndex(v); i >= 0 {
+		slot = i + 1
+		place = ph("p", i)
+	}
+	if slot < 0 {
+		return 0, false
+	}
+	cur := f.variable(v)
+	if cur == "" {
+		return 0, false
+	}
+	for _, b := range f.bind {
+		if b[0] == place && f.st.entails(eq(cur, b[1])) {
+			return slot, true
+		}
+	}
+	return 0, false
+}
+
+func (f *fn) probeLitNoPanic(lit *ast.FuncLit) bool {
+	sig, ok := f.info.TypeOf(lit).(*types.Signature)
+	if !ok {
+		return false
+	}
+	in := newFn(f.checker, lit, lit.Body, sig, nil, "function literal")
+	in.probe = true
+	in.st = newState()
+	for v, t := range f.st.env {
+		if f.clean(v) && !f.assigned[v] {
+			in.captured[v] = true
+			in.st.env[v] = t
+		}
+	}
+	for a := range f.st.atoms {
+		in.st.atoms[a] = true
+	}
+	for t, h := range f.st.toks {
+		if f.kind(t.name) == Fact && t.name != implied {
+			in.st.toks[t] = h
+		}
+	}
+	maps.Copy(in.names, f.names)
+	maps.Copy(in.intKinds, f.intKinds)
+	maps.Copy(in.dataOf, f.dataOf)
+	in.start(lit.Body, nil, nil)
+	return !in.panicked
+}
+
+func (f *fn) argIsNoPanic(arg ast.Expr) bool {
+	if arg == nil {
+		return false
+	}
+	if lit, ok := arg.(*ast.FuncLit); ok {
+		return f.probeLitNoPanic(lit)
+	}
+	if fn := f.funcRef(arg); fn != nil {
+		if fn.Signature().Recv() == nil {
+			return f.checker.effectiveContract(fn).has("nopanic")
+		}
+		if sel, ok := arg.(*ast.SelectorExpr); ok {
+			if s := f.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+				recvNonNil := func() bool {
+					if !isPtr(s.Recv()) && len(s.Index()) == 1 {
+						return true
+					}
+					if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
+						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && f.clean(v) {
+							if t := f.variable(v); t != "" && f.st.entails(ne(t, "nil")) {
+								return true
+							}
+						}
+					}
+					return false
+				}
+				if ct := f.checker.effectiveContract(fn); ct.has("nopanic") {
+					if types.IsInterface(recvType(fn)) || isPtr(recvType(fn)) && slices.ContainsFunc(ct.Clauses, func(cl Clause) bool {
+						return cl.Verb == "nopanic" && cl.From == preludePath
+					}) {
+						return recvNonNil()
+					}
+					return true
+				}
+				if info, ok := f.checker.inferredNoPanicInfo(fn); ok && info.FnNoPanic == 0 && len(info.MinLen) == 0 {
+					if info.NonNil == 0 {
+						return true
+					}
+					if info.NonNil == 1 {
+						return recvNonNil()
+					}
+				}
+			}
+		}
+		return false
+	}
+	if id, ok := arg.(*ast.Ident); ok {
+		if v, ok := f.info.Uses[id].(*types.Var); ok {
+			if slot, ok := f.paramSlotIfEntry(v); ok {
+				if slot > 0 && f.contract.fn(slot-1).has("nopanic") {
+					return true
+				}
+				if f.probe && slot < 64 && f.probeFnNoPanic&(1<<slot) != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // relevant reports whether anything in root could involve a contract. If not,

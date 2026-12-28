@@ -8,7 +8,10 @@ import "errors"
 
 type conn struct{ open bool }
 
-func (c *conn) commit() error { return nil }
+func (c *conn) commit() error {
+	_ = c.open
+	return nil
+}
 
 //pact:strict
 type Tx struct {
@@ -35,7 +38,9 @@ func Begin() (tx *Tx, err error) {
 
 //pact:borrows Open(tx)
 func (tx *Tx) Exec(q string) error {
-	tx.rows++
+	if tx.c.open {
+		tx.rows++
+	}
 	return nil
 }
 
@@ -52,6 +57,9 @@ func (tx *Tx) Commit() error {
 func (tx *Tx) Rollback() error {
 	//pact:use Open(tx) or Closed(tx)
 	//pact:assume Closed(tx)
+	if tx.c.open {
+		tx.rows = 0
+	}
 	return nil
 }
 

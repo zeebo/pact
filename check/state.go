@@ -312,6 +312,7 @@ func ids(t string) (out []string) {
 type joiner struct {
 	c    *checker
 	at   string               // names the point, for the ids of merged variables
+	loop bool                 // true at loop headers (avoid widening intervals)
 	kill func(id string) bool // the id may mean different things in different states
 	lost func(*state, tok)    // a must token became unreachable
 }
@@ -475,6 +476,40 @@ func (j *joiner) join(in []*state) *state {
 	for a := range cand {
 		if !slices.ContainsFunc(pre, func(s *state) bool { return !s.entails(a) }) {
 			out.atoms[a] = true
+		}
+	}
+	if !j.loop {
+		for _, id := range groups {
+			hasLo, hasHi := true, true
+			var lo, hi int64
+			for i, s := range pre {
+				th := s.theory()
+				nid := th.norm(id)
+				if hasLo {
+					if d, ok := th.dist(zero, nid); ok && -d > -1<<40 && -d < 1<<40 {
+						if i == 0 || -d < lo {
+							lo = -d
+						}
+					} else {
+						hasLo = false
+					}
+				}
+				if hasHi {
+					if d, ok := th.dist(nid, zero); ok && d > -1<<40 && d < 1<<40 {
+						if i == 0 || d > hi {
+							hi = d
+						}
+					} else {
+						hasHi = false
+					}
+				}
+			}
+			if hasLo {
+				out.atoms[le(intTerm(lo), id, 0)] = true
+			}
+			if hasHi {
+				out.atoms[le(id, intTerm(hi), 0)] = true
+			}
 		}
 	}
 

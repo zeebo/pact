@@ -25,8 +25,10 @@ func example(f *os.File) {
 }
 ```
 
-- Use the parameter names from the function's declaration, or `arg0`, `result0`
-  and `recv`.
+- Use the parameter, receiver and result names from the function's declaration.
+  Unnamed slots (including `_`) use `arg0`, `result0` and `recv`, plus `err`
+  for a unique last `error` result, `ok` for a unique last `bool` result, and
+  `ctx` for a unique first `context.Context` parameter.
 - Pact can't check a body in another package, so everything except `requires` and
   `fn` needs `assume`.
 - For an interface method, write `var _ = io.Writer.Write`. Here `assume` is a

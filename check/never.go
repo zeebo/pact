@@ -110,13 +110,17 @@ func minDepth(a, b int) int {
 func (n *neverCheck) selIndirs(s *types.Selection) int {
 	t := s.Recv()
 	k := 0
-	for _, idx := range s.Index() {
+	idxs := s.Index()
+	if s.Kind() != types.FieldVal && len(idxs) > 0 {
+		idxs = idxs[:len(idxs)-1]
+	}
+	for _, idx := range idxs {
 		if p, ok := under(t).(*types.Pointer); ok {
 			k++
 			t = p.Elem()
 		}
 		st, ok := under(t).(*types.Struct)
-		if !ok {
+		if !ok || idx < 0 || idx >= st.NumFields() {
 			return k
 		}
 		t = st.Field(idx).Type()
