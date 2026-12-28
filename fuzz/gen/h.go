@@ -177,3 +177,61 @@ func (goodImpl) Do() {}
 type badImpl struct{}
 
 func (badImpl) Do() { panic("boom") }
+
+func infAdd(a, b int) int { return a + b }
+
+func infDeref(p *int) int { return *p }
+
+func infCall(f func()) { f() }
+
+func infThird(s []int) int { return s[2] }
+
+func infBounded(n int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > 3 {
+		return 3
+	}
+	return n
+}
+
+func infSignedBounded(n int) int {
+	if n < -2 {
+		return -2
+	}
+	if n > 2 {
+		return 2
+	}
+	return n
+}
+
+func infNewInt() *int {
+	v := 42
+	return &v
+}
+
+func infMaybeNil(cond bool) *int {
+	if cond {
+		v := 7
+		return &v
+	}
+	return nil
+}
+
+//pact:on close never
+type safeCh chan int
+
+type unclosedFieldStruct struct {
+	ch chan int
+}
+
+type closedFieldStruct struct {
+	ch chan int
+}
+
+func closeFieldStruct(c *closedFieldStruct) {
+	if c != nil && c.ch != nil {
+		close(c.ch)
+	}
+}

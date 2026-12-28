@@ -263,7 +263,9 @@ func CheckNever(p, r []byte, flags int) string {
 			bad = bad || in(b)
 		}
 		for len(pCh) > 0 {
-			bad = bad || in(<-pCh)
+			if in(<-pCh) {
+				bad = true
+			}
 		}
 		if b, ok := ga.([]byte); ok {
 			bad = bad || in(b)

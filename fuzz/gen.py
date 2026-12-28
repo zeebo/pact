@@ -149,7 +149,7 @@ def bnd(d,fatal):
         elif r<.74:o+=[f'_ = s[{R.choice(["i","0","1","j"])}:{R.choice(["n","j","","len(s)"])}]']
         elif r<.76:o+=[f't += 10 / {R.choice("ijn")}' if R.random()<.5 else f't %= 7']
         elif r<.92:
-            k=R.randrange(7)
+            k=R.randrange(15)
             if k==0:
                 o+=R.choice([
                     ['{','\tvar x8 int8 = 127','\tif len(s) >= 128 {','\t\ty8 := x8 + 1','\t\tif y8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
@@ -199,7 +199,7 @@ def bnd(d,fatal):
                     ['{','\tm := &sync.Mutex{}','\tm.Lock()','\tm.Unlock()','}'],
                     ['{','\tvar m *sync.Mutex','\tif b() {','\t\tm = &sync.Mutex{}','\t}','\tif m != nil {','\t\tm.Lock()','\t\tm.Unlock()','\t}','}'],
                 ])
-            else:
+            elif k==6:
                 o+=R.choice([
                     ['{','\tvar a any = badImpl{}','\ta.(safeIface).Do()','}'],
                     ['{','\tvar a any = badImpl{}','\tif si, ok := a.(safeIface); ok {','\t\tsi.Do()','\t}','}'],
@@ -207,9 +207,130 @@ def bnd(d,fatal):
                     ['{','\tvar a any = goodImpl{}','\tif si, ok := a.(safeIface); ok {','\t\tsi.Do()','\t}','}'],
                     ['{','\tvar si safeIface = goodImpl{}','\tsi.Do()','}'],
                 ])
+            elif k==7:
+                o+=R.choice([
+                    ['{','\ta := i & 3','\tif len(s) >= 4 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\ta := i & 3','\tif len(s) >= 3 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\ta := i & -1','\tif len(s) >= 4 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\tu := uint8(i)','\ta := int(u >> 6)','\tif len(s) >= 4 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\tu := uint8(i)','\ta := int(u >> 6)','\tif len(s) >= 3 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\ta := (i & 1) * 2','\tif len(s) >= 3 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\ta := (i & 1) * 2','\tif len(s) >= 2 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\ta := i / 2','\tif i >= -2 && i <= 4 {','\t\tif a < -1 || a > 2 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tif i >= -2 && i <= 4 {','\t\ta := i / 2','\t\tif a < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\ta := (i & 1) + (j & 1)','\tif len(s) >= 3 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\ta := (i & 1) - (j & 1)','\tif len(s) >= 3 {','\t\tt += s[a]','\t}','}'],
+                    ['{','\tif i >= 0 && j >= 0 && len(s) > 0 {','\t\ta := min(i, len(s)-1)','\t\tt += s[a]','\t}','}'],
+                    ['{','\tif len(s) > 0 {','\t\ta := min(i, len(s)-1)','\t\tt += s[a]','\t}','}'],
+                    ['{','\tif i <= j && i != j && j <= len(s) && i >= 0 {','\t\tt += s[i]','\t}','}'],
+                    ['{','\tif i <= j && j <= len(s) && i >= 0 {','\t\tt += s[i]','\t}','}'],
+                ])
+            elif k==8:
+                o+=R.choice([
+                    ['{','\tk := 0','\tif b() {','\t\tk = 2','\t} else {','\t\tk = 3','\t}','\tif len(s) >= 4 {','\t\tt += s[k]','\t}','}'],
+                    ['{','\tk := 0','\tif b() {','\t\tk = 2','\t} else {','\t\tk = 4','\t}','\tif len(s) >= 4 {','\t\tt += s[k]','\t}','}'],
+                    ['{','\tvar x8 int8 = 100','\tif b() {','\t\tx8 = 60','\t}','\ty8 := x8 + x8','\tif y8 < 0 {','\t\tpanic(1)','\t}','}'],
+                    ['{','\tvar x8 int8 = 50','\tif b() {','\t\tx8 = 60','\t}','\ty8 := x8 + x8','\tif y8 < 0 {','\t\tpanic(1)','\t}','}'],
+                ])
+            elif k==9:
+                o+=R.choice([
+                    ['{','\tif len(s) >= 3 {','\t\tsub := s[1:3:3]','\t\tt += sub[1]','\t}','}'],
+                    ['{','\tif len(s) >= 3 {','\t\tsub := s[1:3:3]','\t\tt += sub[2]','\t}','}'],
+                    ['{','\tif len(s) >= 3 {','\t\tsub := s[:2:2]','\t\t_ = sub[:3]','\t}','}'],
+                    ['{','\tif len(s) >= 2 {','\t\ta := [2]int(s)','\t\tt += a[1]','\t}','}'],
+                    ['{','\ta := [2]int(s)','\tt += a[1]','}'],
+                    ['{','\tif len(s) >= 2 {','\t\tp := (*[2]int)(s)','\t\tt += p[1]','\t}','}'],
+                    ['{','\tvar ns []int','\tif b() {','\t\tns = []int{}','\t}','\tp := (*[0]int)(ns)','\t_ = *p','}'],
+                    ['{','\tvar p *[2]int','\tif b() {','\t\tp = &[2]int{1, 2}','\t}','\tt += p[0]','}'],
+                    ['{','\tp := &[2]int{1, 2}','\tt += p[i&1]','}'],
+                    ['{','\tt += int("abcd"[i&3])','}'],
+                    ['{','\tt += int("abcd"[i&7])','}'],
+                ])
+            elif k==10:
+                o+=R.choice([
+                    ['{','\tm := make([]int, i&3)','\t_ = m','}'],
+                    ['{','\tm := make([]int, i)','\t_ = m','}'],
+                    ['{','\tm := make([]int, i&3, j&3)','\t_ = m','}'],
+                    ['{','\tm := make([]int, i&3, 4)','\t_ = m','}'],
+                ])
+            elif k==11:
+                o+=R.choice([
+                    ['{','\tbs := []byte("abcd")','\tif i >= 0 && i <= len(bs) {','\t\t_ = unsafe.String(unsafe.SliceData(bs), i)','\t}','}'],
+                    ['{','\tbs := []byte("abcd")','\t_ = unsafe.String(unsafe.SliceData(bs), i)','}'],
+                    ['{','\tbs := []byte("abcd")','\tp := unsafe.SliceData(bs)','\tbs = nil','\t_ = unsafe.String(p, len(bs))','}'],
+                    ['{','\tvar bs []byte','\t_ = unsafe.String(unsafe.SliceData(bs), 0)','}'],
+                    ['{','\tvar bs []byte','\t_ = unsafe.String(unsafe.SliceData(bs), 1)','}'],
+                    ['{','\tstr := "abcd"','\tif i >= 0 && i <= len(str) {','\t\t_ = unsafe.Slice(unsafe.StringData(str), i)','\t}','}'],
+                    ['{','\tstr := "abcd"','\t_ = unsafe.Slice(unsafe.StringData(str), 5)','}'],
+                ])
+            elif k==12:
+                o+=R.choice([
+                    ['{','\tt += infAdd(i, j)','}'],
+                    ['{','\tv := 1','\tt += infDeref(&v)','}'],
+                    ['{','\tvar p *int','\tif b() {','\t\tv := 1','\t\tp = &v','\t}','\tt += infDeref(p)','}'],
+                    ['{','\tinfCall(func() { t += 1 })','}'],
+                    ['{','\tinfCall(func() { panic("x") })','}'],
+                    ['{','\tvar fn func()','\tif b() {','\t\tfn = func() {}','\t}','\tinfCall(fn)','}'],
+                    ['{','\tif len(s) >= 3 {','\t\tt += infThird(s)','\t}','}'],
+                    ['{','\tif len(s) >= 2 {','\t\tt += infThird(s)','\t}','}'],
+                    ['{','\tk := infBounded(i)','\tif len(s) >= 4 {','\t\tt += s[k]','\t}','}'],
+                    ['{','\tk := infBounded(i)','\tif len(s) >= 3 {','\t\tt += s[k]','\t}','}'],
+                    ['{','\tk := infSignedBounded(i)','\tif len(s) >= 3 {','\t\tt += s[k]','\t}','}'],
+                    ['{','\tp := infNewInt()','\tt += *p','}'],
+                    ['{','\tp := infMaybeNil(b())','\tt += *p','}'],
+                ])
+            elif k==13:
+                o+=R.choice([
+                    ['{','\tu := unclosedFieldStruct{ch: make(chan int, 1)}','\tu.ch <- 1','}'],
+                    ['{','\tc := &closedFieldStruct{ch: make(chan int, 1)}','\tif b() {','\t\tcloseFieldStruct(c)','\t}','\tc.ch <- 1','}'],
+                    ['{','\tsc := make(safeCh, 1)','\tsc <- 1','}'],
+                ])
+            else:
+                h=R.randrange(20)
+                parg=R.choice(['&v','&v','&v','nil','mp'])
+                farg=R.choice(['func() {}','func() {}','func() {}','func() { panic("cb") }','nil'])
+                use=R.choice(['t += r','if len(s) >= 4 { t += s[r] }','if len(s) >= 3 { t += s[r] }','t += *rp','if rp != nil { t += *rp }'])
+                guard=R.choice(['','if len(s) >= 3 {','if len(s) >= 4 {'])
+                body=['\tv := 1','\tvar mp *int','\tif b() {','\t\tmp = &v','\t}','\t_ = mp',f'\tr, rp := gHelp{h}(s, {parg}, {farg}, i, 3)','\t_, _ = r, rp',f'\t{use}']
+                if guard:
+                    o+=['{','\t'+guard]+['\t'+ln for ln in body]+['\t}','}']
+                else:
+                    o+=['{']+body+['}']
         elif r<.96:o+=[f'{v} = {w}']
         else:o+=[f'{v}{R.choice(["++","--"])}']
     return o
+for h in range(20):
+    hb=['\tif depth <= 0 {']
+    if R.random()<.85:
+        hb+=['\t\tv := 0','\t\treturn 0, &v']
+    else:
+        hb+=['\t\treturn 0, nil']
+    hb+=['\t}','\tacc := 0']
+    for _ in range(R.randint(1,2)):
+        c=R.randrange(10)
+        if c in (0,1):
+            hb+=R.choice([['\tacc += *p'],['\tif p != nil {','\t\tacc += *p','\t}']])
+        elif c in (2,3):
+            hb+=R.choice([['\tfn()'],['\tif fn != nil {','\t\tfn()','\t}']])
+        elif c in (4,5):
+            hb+=R.choice([['\tacc += s[0]'],['\tacc += s[2]'],['\tif len(s) >= 2 {','\t\tacc += s[1]','\t}'],['\tacc += s[i&1]']])
+        elif c in (6,7):
+            m=R.randrange(20)
+            sarg=R.choice(['s','s','s[1:]'])
+            hb+=[f'\tif b() {{',f'\t\treturn gHelp{m}({sarg}, p, fn, i, depth-1)','\t}']
+        elif c==8:
+            hb+=R.choice([['\tif b() {','\t\tpanic("h")','\t}'],['\tif b() {','\t\tv := acc','\t\treturn i & 3, &v','\t}']])
+        else:
+            hb+=['\tif b() {','\t\treturn 2, p','\t}']
+    ret=R.choice([
+        ['\tretv := acc','\treturn i & 3, &retv'],
+        ['\tretv := acc','\treturn 1, &retv'],
+        ['\treturn i & 3, p'],
+        ['\treturn i & 7, nil'],
+        ['\treturn i, p'],
+    ])
+    hb+=['\t_ = acc']+ret
+    L+=[f'func gHelp{h}(s []int, p *int, fn func(), i int, depth int) (int, *int) {{']+hb+['}','']
 g_fatal=[]
 for i in range(N):
     fatal=[False]
@@ -407,6 +528,11 @@ L+=['var GMayFatal = map[int]bool{']+[f'\t{i}: true,' for i in g_fatal]+['}','']
 L+=['var F = []func(){']+[f'\tF{i},' for i in range(N)]+['}','','var G = []func(s []int, i, j, n int){']+[f'\tG{i},' for i in range(N)]+['}']
 body='\n'.join(L)
 hdr=['package gen','']
+imps=[]
 if 'sync.' in body:
-    hdr+=['import "sync"','']
+    imps.append('"sync"')
+if 'unsafe.' in body:
+    imps.append('"unsafe"')
+if imps:
+    hdr+=['import (']+['\t'+x for x in imps]+[')','']
 open('gen/gen.go','w').write('\n'.join(hdr)+body+'\n')
