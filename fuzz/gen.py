@@ -4,7 +4,11 @@ Z=[0]; cnt=[0]
 def noisy(): return R.random()<Z[0]
 # state of vars: o owned, d deferred, x dead/closed, p plain
 def dis(v,l):
-    l[v]='x'; return [R.choice(['eat(%s)','rel(%s)','func() { eat(%s) }()','go eat(%s)'])%v]
+    l[v]='x'
+    k=R.random()
+    if k<.8: return [R.choice(['eat(%s)','rel(%s)','func() { eat(%s) }()','go eat(%s)'])%v]
+    if noisy(): return ['select {',f'case sinkCh <- eatInt({v}):','default:',f'\teat({v})','}']
+    return ['select {',f'case sinkCh <- eatInt({v}):','default:']+([f'\trel({v})'] if R.random()<.5 else [])+['}']
 def close(l,vs):
     o=[]
     for v in vs:
@@ -60,71 +64,158 @@ def stmt(d,loop,l,sc):
         return o+['}'],t
     r=R.random();v=R.choice(sc)
     if noisy():
-        return [R.choice([f'eat({v})',f'rel({v})',f'defer rel({v})','risky()',f'use({v})',f'{v} = mk()','return',f'ack({v})',f'{v} = {R.choice(["x","y"])}',f'func() {{ eat({v}) }}()'])],False
-    if r<.2:
+        return [R.choice([f'eat({v})',f'rel({v})',f'defer rel({v})','risky()',f'use({v})',f'{v} = mk()','return',f'ack({v})',f'{v} = {R.choice(["x","y"])}',f'func() {{ eat({v}) }}()',f'for range 2 {{ defer eat({v}) }}','{ rc := func() { recover() }; defer rc() }'])],False
+    if r<.19:
         if free:v=R.choice(free);l[v]='o';return [f'{v} = mk()'],False
-    elif r<.27:
+    elif r<.25:
         cnt[0]+=1;u=f'l{cnt[0]}';sc.append(u);l[u]='o';return [f'{u} := mk()',f'_ = {u}'],False
-    elif r<.38:
+    elif r<.36:
         if own:return dis(R.choice(own),l),False
-    elif r<.5:
+    elif r<.49:
         if own:
             v=R.choice(own);l[v]='d';k=R.random()
-            if k<.5:return [f'defer rel({v})'],False
-            if k<.7:l[v]='D';return [f'defer eat({v})'],False
-            return ['defer func() {',f'\trel({v})','}()'],False
-    elif r<.6:
+            if k<.32:return [f'defer rel({v})'],False
+            if k<.48:l[v]='D';return [f'defer eat({v})'],False
+            if k<.64:return ['defer func() {',f'\trel({v})','}()'],False
+            if k<.80:return ['for range 2 {',f'\tdefer rel({v})','}'],False
+            if k<.90:
+                l[v]='D'
+                return ['for range 2 {',f'\tdefer eat({v})','}'],False
+            l[v]='o'
+            return ['for range 2 {','\tu := mk()','\tdefer eat(u)','}'],False
+    elif r<.58:
         if own and free:
             v,w=R.choice(own),R.choice(free);l[w]='o';l[v]='x';return [f'{w} = {v}'],False
-    elif r<.66:
+    elif r<.64:
         a=[v for v in sc if l[v] in 'opx']
         if len(a)>1:
             v,w=R.sample(a,2);l[v],l[w]=l[w],l[v];return [f'{v}, {w} = {w}, {v}'],False
-    elif r<.71:
+    elif r<.69:
         a=[v for v in sc if l[v] in 'od']
         if a:return [f'use({R.choice(a)})'],False
-    elif r<.77:
+    elif r<.74:
         if not own or noisy():return ['risky()'],False
-    elif r<.81:return ['if q, e := mke(); e == nil {','\t_ = q','\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'}'],False
+    elif r<.81:
+        k=R.random()
+        if k<.4:return ['if q, e := mke(); e == nil {','\t_ = q','\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'}'],False
+        if k<.7:return ['if q, e := mkeTyped(); e == nil {','\t_ = q','\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'}'],False
+        return ['{','\tvar err error','\tvar q int','\tq, err = mkeTyped()','\tif err == nil {','\t\t_ = q','\t\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'\t}','}'],False
     elif r<.86:
         if noisy():return [f'syn({v})',f'ack({v})'],False
         return R.choice([[f'if syn({v}) {{',f'\tack({v})','}'],[f's{v} := syn({v})' if False else f'if ok := syn({v}); ok {{',f'\t{R.choice(["ack("+v+")","ack("+R.choice(sc)+")" if noisy() else "ack("+v+")"])}','}'],[f'if !syn({v}) {{']+ind(close(dict(l),sc))+['\treturn','}',f'ack({v})']]),False
-    elif r<.91:
+    elif r<.90:
         a=dict(l);return ['if b() {']+ind(close(a,sc))+['\treturn','}'],False
-    elif r<.94 and loop:return ['if b() {','\t'+R.choice(['break','continue']),'}'],False
-    elif not own and r<.96:return ['if b() {','\tpanic(1)','}'],False
-    elif not own:return ['func() {','\tdefer func() { recover() }()','\trisky()','}()'],False
+    elif r<.93 and loop:return ['if b() {','\t'+R.choice(['break','continue']),'}'],False
+    elif not own and r<.95:return ['if b() {','\tpanic(1)','}'],False
+    elif r<.98:
+        k=R.random()
+        if k<.3:return ['func() {','\tdefer func() { recover() }()','\trisky()','}()'],False
+        if k<.55:return ['func() {','\trc := func() { recover() }','\tdefer rc()','\trisky()','}()'],False
+        if k<.8:return ['func() {','\tdefer func() { if false { recover() } }()','\trisky()','}()'],False
+        return ['func() {','\tdefer func() { if b() { recover() } }()','\trisky()','}()'],False
+    elif r<1.0:
+        return ['{','\trc := func() { recover() }','\tdefer rc()','}'],False
     return [f'_ = {v}'],False
-L=['package gen','']
+L=[]
 for i in range(N):
     Z[0]=R.choice([0,0,.04,.1]); l=dict(x='p',y='p',z='p');sc=['x','y','z']
     b,t=block(R.randint(0,3),False,R.randint(3,9),l,sc)
     if not t:b+=close(l,sc)
-    L+=[f'func F{i}() {{','\tvar x, y, z int','\tc1, c2 := b(), b()','\t_, _, _, _, _ = x, y, z, c1, c2']+ind(b)+['}','']
-def bnd(d):
+    helper=[]
+    if R.random()<.3:
+        b=['{',f'\tu := f{i}p()','\t'+R.choice(['eat(u)','defer rel(u)']),'}']+b
+        if R.random()<.5:
+            helper=['//pact:provides Open(v)',f'func f{i}p() (v int) {{','\tv = mk()','\tr := func() { recover() }','\tdefer r()','\trisky()','\treturn v','}','']
+        else:
+            helper=['//pact:provides Open(v)',f'func f{i}p() (v int) {{','\tr := func() { recover() }','\tdefer r()','\trisky()','\treturn mk()','}','']
+    L+=[f'func F{i}() {{','\tvar x, y, z int','\tc1, c2 := b(), b()','\t_, _, _, _, _ = x, y, z, c1, c2']+ind(b)+['}','']+helper
+def bnd(d,fatal):
     o=[];
     for _ in range(R.randint(1,4)):
         r=R.random();v=R.choice('ijn');w=R.choice(['i','j','n','0','1','len(s)','len(s)-1','2'])
         idx=R.choice(['i','j','n','0','1','i+1','j-1'])
         cond=lambda:f'{R.choice("ijn")} {R.choice(["<","<=",">",">=","==","!="])} {R.choice(["i","j","n","0","1","len(s)","2"])}'
-        if d and r<.45:
+        if d and r<.38:
             c=R.choice([cond(),cond()+' && '+cond(),'i >= 0 && i < len(s)','j >= 0 && j < len(s)','!('+cond()+')',cond()+' || '+cond(),'len(s) > 1'])
-            o+=[f'if {c} {{']+ind(bnd(d-1))+(['\treturn'] if R.random()<.25 else [])+['}']+(['else'] if False else [])
-        elif d and r<.62:
-            o+=[R.choice([f'for {v} = 0; {v} < len(s); {v}++ {{',f'for {v} = range s {{',f'for {v} = range n {{',f'for {v} = 1; {v} < {w}; {v}++ {{'])]+ind(bnd(d-1))+['\tif stop() {','\t\tbreak','\t}','}']
-        elif r<.7:
+            o+=[f'if {c} {{']+ind(bnd(d-1,fatal))+(['\treturn'] if R.random()<.25 else [])+['}']+(['else'] if False else [])
+        elif d and r<.52:
+            o+=[R.choice([f'for {v} = 0; {v} < len(s); {v}++ {{',f'for {v} = range s {{',f'for {v} = range n {{',f'for {v} = 1; {v} < {w}; {v}++ {{'])]+ind(bnd(d-1,fatal))+['\tif stop() {','\t\tbreak','\t}','}']
+        elif r<.60:
             if idx in 'ij' or idx=='n':
                 o+=[f'if {R.choice([idx+" >= 0 && "+idx+" < len(s)",idx+" >= 0 && len(s) > "+idx,"!("+idx+" < 0 || "+idx+" >= len(s))",idx+" > 0 && "+idx+" <= len(s)-1",idx+" >= 0 && "+idx+" <= len(s)" ])} {{',f'\tt += s[{idx}]','}']
             else:o+=['if len(s) > 1 {','\tt += s[%s]'%R.choice(['0','1','1','2']),'}']
-        elif r<.76:o+=[f'for {v} = {R.choice(["0","1","0","-1"])}; {v} < len(s){R.choice(["","","-1"])}; {v}++ {{',f'\tt += s[{v}{R.choice(["","","+1","-1"])}]']+(ind(bnd(0)) if R.random()<.3 else [])+['\tif stop() {','\t\tbreak','\t}','}']
-        elif r<.78:o+=[f't += s[{idx}]']
-        elif r<.88:o+=[f'_ = s[{R.choice(["i","0","1","j"])}:{R.choice(["n","j","","len(s)"])}]']
-        elif r<.89:o+=[f't += 10 / {R.choice("ijn")}' if R.random()<.5 else f't %= 7']
+        elif r<.65:o+=[f'for {v} = {R.choice(["0","1","0","-1"])}; {v} < len(s){R.choice(["","","-1"])}; {v}++ {{',f'\tt += s[{v}{R.choice(["","","+1","-1"])}]']+(ind(bnd(0,fatal)) if R.random()<.3 else [])+['\tif stop() {','\t\tbreak','\t}','}']
+        elif r<.68:o+=[f't += s[{idx}]']
+        elif r<.74:o+=[f'_ = s[{R.choice(["i","0","1","j"])}:{R.choice(["n","j","","len(s)"])}]']
+        elif r<.76:o+=[f't += 10 / {R.choice("ijn")}' if R.random()<.5 else f't %= 7']
+        elif r<.92:
+            k=R.randrange(7)
+            if k==0:
+                o+=R.choice([
+                    ['{','\tvar x8 int8 = 127','\tif len(s) >= 128 {','\t\ty8 := x8 + 1','\t\tif y8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tvar u8 uint8 = 255','\tif len(s) >= 128 {','\t\tv8 := u8 + 1','\t\tif v8 == 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tif len(s) >= 128 {','\t\tx8 := int8(len(s))','\t\tif x8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tif len(s) >= 256 {','\t\tu8 := uint8(len(s))','\t\tif u8 == 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tvar x8 int8 = 100','\tif len(s) >= 128 {','\t\ty8 := x8 + 1','\t\tif y8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tif len(s) > 0 && len(s) < 128 {','\t\tx8 := int8(len(s))','\t\tif x8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tvar u8 uint8 = 10','\tif len(s) >= 128 {','\t\tv8 := u8 + 1','\t\tif v8 == 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                ])
+            elif k==1:
+                o+=R.choice([
+                    ['{','\t_, ok := anyMap[any([]int{})]','\t_ = ok','}'],
+                    ['{','\t_, ok := anyMap[any(s)]','\t_ = ok','}'],
+                    ['{','\tvar k any = []int{1}','\tif b() {','\t\tk = 1','\t}','\t_, ok := anyMap[k]','\t_ = ok','}'],
+                    ['{','\t_, ok := anyMap[any(i)]','\t_ = ok','}'],
+                    ['{','\t_, ok := anyMap[any("k")]','\t_ = ok','}'],
+                ])
+            elif k==2:
+                o+=R.choice([
+                    ['{','\tvar eo embOuter','\t_ = eo.M()','}'],
+                    ['{','\tvar eo embOuter','\tif b() {','\t\teo.embInner = &embInner{x: 1}','\t}','\t_ = eo.M()','}'],
+                    ['{','\teo := embOuter{embInner: &embInner{x: 1}}','\t_ = eo.M()','}'],
+                ])
+            elif k==3:
+                o+=R.choice([
+                    ['_ = (*S).readVal(nil)'],
+                    ['_ = (*embInner).readVal(nil)'],
+                    ['{','\tvar p *embInner','\tif b() {','\t\tp = &embInner{x: 1}','\t}','\t_ = (*embInner).readVal(p)','}'],
+                    ['_ = (*S).readVal(&S{n: 1})'],
+                    ['_ = (*embInner).readVal(&embInner{x: 1})'],
+                ])
+            elif k==4:
+                c=R.randrange(3)
+                if c==0:
+                    fatal[0]=True
+                    o+=['{','\tvar fn func()','\tgo fn()','}']
+                elif c==1:
+                    fatal[0]=True
+                    o+=['{','\tvar fn func()','\tif b() {','\t\tfn = func() {}','\t}','\tgo fn()','}']
+                else:
+                    o+=['{','\tfn := func() {}','\tgo fn()','}']
+            elif k==5:
+                o+=R.choice([
+                    ['{','\tvar m *sync.Mutex','\tif b() {','\t\tm = &sync.Mutex{}','\t}','\tm.Lock()','\tm.Unlock()','}'],
+                    ['{','\tvar m *sync.Mutex','\tm.Lock()','\tm.Unlock()','}'],
+                    ['{','\tm := &sync.Mutex{}','\tm.Lock()','\tm.Unlock()','}'],
+                    ['{','\tvar m *sync.Mutex','\tif b() {','\t\tm = &sync.Mutex{}','\t}','\tif m != nil {','\t\tm.Lock()','\t\tm.Unlock()','\t}','}'],
+                ])
+            else:
+                o+=R.choice([
+                    ['{','\tvar a any = badImpl{}','\ta.(safeIface).Do()','}'],
+                    ['{','\tvar a any = badImpl{}','\tif si, ok := a.(safeIface); ok {','\t\tsi.Do()','\t}','}'],
+                    ['{','\tvar a any = 1','\ta.(safeIface).Do()','}'],
+                    ['{','\tvar a any = goodImpl{}','\tif si, ok := a.(safeIface); ok {','\t\tsi.Do()','\t}','}'],
+                    ['{','\tvar si safeIface = goodImpl{}','\tsi.Do()','}'],
+                ])
         elif r<.96:o+=[f'{v} = {w}']
         else:o+=[f'{v}{R.choice(["++","--"])}']
     return o
+g_fatal=[]
 for i in range(N):
-    L+=['//pact:nopanic',f'func G{i}(s []int, i, j, n int) {{','\tt := 0']+ind(bnd(R.randint(0,2)))+['\t_ = t','}','']
+    fatal=[False]
+    gbod=bnd(R.randint(0,2),fatal)
+    if fatal[0]: g_fatal.append(i)
+    L+=['//pact:nopanic',f'func G{i}(s []int, i, j, n int) {{','\tt := 0']+ind(gbod)+['\t_ = t','}','']
 
 # ---- ownership: objects o1..o3, a bank b that locks one of them, a channel c
 def own(d,st,lv):
@@ -132,7 +223,7 @@ def own(d,st,lv):
     for _ in range(R.randint(1,5)):
         x=R.choice(['o1','o2','o3']); r=R.random(); wild=R.random()<Z[0]
         h=st[x]
-        if d and r<.18:
+        if d and r<.16:
             c=R.choice(['b()','k1','!k1']); a,e=dict(st),dict(st)
             p=own(d-1,a,lv+1); q=own(d-1,e,lv+1) if R.random()<.5 else []
             if a['m']!=e['m'] and not wild:
@@ -140,37 +231,67 @@ def own(d,st,lv):
                     if s2['m']: l+=unl(s2)
             for k in st: st[k]=a[k] if a[k]==e[k] else ('?' if k!='m' else None)
             out+=[f'if {c} {{']+ind(p)+(['} else {']+ind(q) if q else [])+['}']
-        elif d and r<.24:
+        elif d and r<.21:
             a=dict(st); p=own(d-1,a,lv+1)
             if a['m']!=st['m'] and a['m']: p+=unl(a)
             for k in st: st[k]=st[k] if a[k]==st[k] else ('?' if k!='m' else None)
             out+=['for range 2 {']+ind(p)+['}']
-        elif r<.36: st[x]='own'; out+=[f'{x} = &S{{}}',f'made({x})']
-        elif r<.56:
+        elif r<.31: st[x]='own'; out+=[f'{x} = &S{{}}',f'made({x})']
+        elif r<.48:
             if h=='own' or wild: out+=[f'w({x})',f'{x}.n++']
-        elif r<.66:
+        elif r<.56:
             if h in('own','frz') or wild: out+=[f'r({x})',f'_ = {x}.n']
-        elif r<.71:
+        elif r<.61:
             if h=='own' or wild: st[x]='?'; out+=[f'snd({x})',f'c <- {x}']
-        elif r<.77:
+        elif r<.66:
             y=R.choice(['o1','o2','o3'])
             if st['m'] is None or wild:
                 out+=['select {',f'case t, ok := <-c:','\tif ok {','\t\trcv(t)','\t\tw(t)','\t\tt.n = 3',f'\t\t{y} = t','\t}','default:','}']; st[y]='?'
-        elif r<.80:
+        elif r<.69:
             if h=='own' or wild: st[x]='frz'; out+=[f'frz({x})',f'//pact:freeze {x}']
-        elif r<.84:
+        elif r<.73:
             if (h=='own' and not st['m']) or wild:
                 st[x]='?'; st['b']=1; out+=[f'g = &Bank{{s: {x}}}',f'bld(g)']
-        elif r<.92:
+        elif r<.80:
             if (st.get('b') and not st['m']) or wild:
                 if R.random()<.65: st['m']='w'; out+=['g.mu.Lock()','lk(g)']
                 else: st['m']='r'; out+=['g.mu.RLock()','rlk(g)']
                 if R.random()<.4: st['m']='d'+st['m']; out+=['defer '+('g.mu.Unlock()' if st['m']=='dw' else 'g.mu.RUnlock()'),'defer '+('ulk(g)' if st['m']=='dw' else 'rulk(g)')]
-        elif r<.96:
+        elif r<.84:
             if st['m'] or wild:
                 if (st['m'] or '').endswith('w') or wild: out+=['w(g.s)','g.s.n++']
                 else: out+=['r(g.s)','_ = g.s.n']
-        elif r<.98: out+=unl(st)
+        elif r<.86: out+=unl(st)
+        elif r<.91:
+            if wild or R.random()<.5:
+                out+=R.choice([
+                    ['{','\tub := new(UnguardedBank)','\tub.mu.Lock()','\tuseTok(ub.k)','\tub.mu.Unlock()','}'],
+                    ['{','\tvar ub UnguardedBank','\tub.mu.Lock()','\tuseTok(ub.k)','\tub.mu.Unlock()','}'],
+                    ['{','\tub := &UnguardedBank{}','\tub.mu.Lock()','\tuseTok(ub.k)','\tub.mu.Unlock()','}'],
+                ])
+            else:
+                out+=['{','\tk := mkTok()','\tub := &UnguardedBank{k: k}','\tub.mu.Lock()','\tuseTok(ub.k)','\tub.mu.Unlock()','}']
+        elif r<.95:
+            k=R.randrange(5)
+            if k==0 and (st['m'] is None or wild):
+                out+=['{','\tb2 := *g','\tg.mu.Lock()','\tlk(g)','\tb2.mu.Lock()','\tlk(&b2)','\tulk(&b2)','\tb2.mu.Unlock()','\tulk(g)','\tg.mu.Unlock()','}']
+            elif k==1:
+                out+=['{','\tvar b1 Bank','\tb2 := b1','\t_ = b2','}']
+            elif k==2 and (h=='own' or wild):
+                st[x]='?'
+                out+=['{',f'\tb1 := Bank{{s: {x}}}','\tbld(&b1)','\tb2 := b1','\tb1.mu.Lock()','\tlk(&b1)','\tb2.mu.Lock()','\tlk(&b2)','\tulk(&b2)','\tb2.mu.Unlock()','\tulk(&b1)','\tb1.mu.Unlock()','}']
+            elif k==3:
+                out+=['{','\tvar ub UnguardedBank','\tub2 := ub','\tub.mu.Lock()','\tuseTok(ub.k)','\tub2.mu.Lock()','\tuseTok(ub2.k)','\tub2.mu.Unlock()','\tub.mu.Unlock()','}']
+            elif st['m'] is None:
+                out+=['{','\tb2 := g','\tb2.mu.Lock()','\tlk(b2)','\tw(b2.s)','\tb2.s.n++','\tulk(b2)','\tb2.mu.Unlock()','}']
+        elif r<.99:
+            k=R.randrange(3)
+            if k==0:
+                out+=['{','\to := &EmbS{}','\tmadeEmb(o)','\to.Mutate()','}']
+            elif k==1:
+                out+=['{','\to := &EmbS{}','\tmadeEmb(o)','\tfrzEmb(o)','\t//pact:freeze o','\to.Mutate()','}']
+            else:
+                out+=['{','\to := &EmbS{}','\tmadeEmb(o)','\tdropEmb(o)','\to.Mutate()','}']
         else:
             y=R.choice(['o1','o2','o3'])
             if x!=y: st[x]='?'; out+=[f'{x} = {y}']
@@ -182,33 +303,110 @@ for i in range(N):
     Z[0]=R.choice([0,.02,.06,.15]); st=dict(o1='own',o2='own',o3='own',m=None,b=1)
     b=own(R.randint(0,2),st,0)
     if st['m'] in('w','r'): b+=unl(st)
-    L+=[f'func H{i}(c Ch) {{','\to1, o2, o3 := &S{}, &S{}, &S{}','\tmade(o1)','\tmade(o2)','\tmade(o3)','\tg := &Bank{s: &S{}}','\tmade(g.s)','\tbld(g)','\tk1 := b()','\t_, _, _, _, _ = o1, o2, o3, g, k1']+ind(b)+['}','']
+    helper=[]
+    if R.random()<.35:
+        k=R.randrange(4)
+        if k==0:
+            b=['{','\tg.mu.RLock()','\trlk(g)',f'\th{i}sneak(g.s)','\trulk(g)','\tg.mu.RUnlock()','}']+b
+            helper=['//pact:borrows read Own(s)',f'func h{i}sneak(s *S) {{','\tsneakSpawn()','\tgo func() {','\t\t<-sneakGo','\t\tr(s)','\t\t_ = s.n','\t\tsneakAck <- struct{}{}','\t}()','}','']
+        elif k==1:
+            b=['{','\tg.mu.RLock()','\trlk(g)',f'\th{i}sneak(g.s)','\trulk(g)','\tg.mu.RUnlock()','}']+b
+            helper=['//pact:borrows read Own(s)',f'func h{i}sneak(s *S) {{','\tsneakSpawn()','\tgo func() {','\t\t//pact:requires read Own(s)','\t\t<-sneakGo','\t\tr(s)','\t\t_ = s.n','\t\tsneakAck <- struct{}{}','\t}()','}','']
+        elif k==2:
+            b=['{','\tg.mu.RLock()','\trlk(g)',f'\th{i}sneak(g.s)','\trulk(g)','\tg.mu.RUnlock()','}']+b
+            helper=['//pact:borrows read Own(s)',f'func h{i}sneak(s *S) {{','\tr(s)','\t_ = s.n','}','']
+        else:
+            b=['{','\tf := &S{}','\tmade(f)','\tfrz(f)','\t//pact:freeze f',f'\th{i}sneak(f)','}']+b
+            helper=['//pact:requires Frozen(s)',f'func h{i}sneak(s *S) {{','\tsneakSpawn()','\tgo func() {','\t\t<-sneakGo','\t\tr(s)','\t\t_ = s.n','\t\tsneakAck <- struct{}{}','\t}()','}','']
+    L+=[f'func H{i}(c Ch) {{','\to1, o2, o3 := &S{}, &S{}, &S{}','\tmade(o1)','\tmade(o2)','\tmade(o3)','\tg := &Bank{s: &S{}}','\tmade(g.s)','\tbld(g)','\tk1 := b()','\t_, _, _, _, _ = o1, o2, o3, g, k1']+ind(b)+['}','']+helper
 
 # ---- never: p must not be stored, returned or written to
-def nev(d,ret):
+def nev(d,deny):
     out=[]
     for _ in range(R.randint(1,4)):
         q=R.choice(['q1','q2','q3']); s1=R.choice(['p','q1','q2','q3']); r=R.random(); bad=R.random()<Z[0]
-        if d and r<.2: out+=['if b() {']+ind(nev(d-1,ret))+['}']
-        elif d and r<.27: out+=['for range 2 {']+ind(nev(d-1,ret))+['}']
-        elif r<.40: out+=[f'{q} = {s1}[:len({s1})/2]']
-        elif r<.46: out+=[f'{q} = append([]byte(nil), {s1}...)']
-        elif r<.50: out+=[f'{q} = []byte(string({s1}))']
-        elif r<.55: out+=[f'{q} = same({s1})']
-        elif r<.60: out+=[f'lh.b = {s1}',f'{q} = lh.b']
-        elif r<.64: out+=[f'{q} = func() []byte {{ return {s1} }}()']
-        elif r<.68: out+=[f'{q}, {R.choice(["q1","q2","q3"]) if False else "_"} = two({s1})']
-        elif r<.72: out+=[f'for _, e := range [][]byte{{{s1}}} {{',f'\t{q} = e','}']
-        elif r<.76: out+=[f'switch t := any({s1}).(type) {{','case []byte:',f'\t{q} = t','}']
-        elif r<.80: out+=[f'look({s1})']
-        elif r<.84: out+=[f'copy(scratch[:], {s1})']
-        elif bad or R.random()<.25:
-            out+=[R.choice([f'gb = {s1}',f'gh.b = {s1}',f'gs = append(gs, {s1})',f'gf = func() []byte {{ return {s1} }}',f'gm["k"] = {s1}',f'gb = same({s1})',f'if len({s1}) > 0 {{ {s1}[0]++ }}',f'copy({s1}, "zz")',f'_ = append({s1}[:0], 7)',f'gp = &{s1}',f'ga = {s1}',f'keepit({s1})',f'return {s1}'])]
+        if d and r<.16: out+=['if b() {']+ind(nev(d-1,deny))+['}']
+        elif d and r<.22: out+=['for range 2 {']+ind(nev(d-1,deny))+['}']
+        elif r<.30: out+=[f'{q} = {s1}[:len({s1})/2]']
+        elif r<.34: out+=[f'{q} = append([]byte(nil), {s1}...)']
+        elif r<.37: out+=[f'{q} = []byte(string({s1}))']
+        elif r<.41: out+=[f'{q} = same({s1})']
+        elif r<.45: out+=[f'lh.b = {s1}',f'{q} = lh.b']
+        elif r<.49: out+=[R.choice([f'{q} = func() []byte {{ return {s1} }}()',f'{q} = func(x []byte) []byte {{ return x }}({s1})',f'func(x []byte) {{ _ = len(x) }}({s1})'])]
+        elif r<.53: out+=[R.choice([f'{q}, _ = two({s1})',f'_ = peekPair(two({s1}))'])]
+        elif r<.57: out+=R.choice([[f'for _, e := range [][]byte{{{s1}}} {{',f'\t{q} = e','}'],[f'for _, {q} = range [][]byte{{{s1}}} {{}}']])
+        elif r<.60: out+=[f'switch t := any({s1}).(type) {{','case []byte:',f'\t{q} = t','}']
+        elif r<.63: out+=[f'look({s1})']
+        elif r<.66: out+=[f'copy(scratch[:], {s1})']
+        elif r<.70: out+=[R.choice([f'{q} = *new({s1})',f'{{ np := new({s1}); _ = len(*np) }}'])]
+        elif r<.74: out+=[R.choice([f'{{ bw := &bufWrap{{b: {s1}}}; f := bw.Peek; _ = f() }}',f'{{ locCap := make([][]byte, 0, 4); _ = append(locCap, {s1}) }}',f'defer func() {{ res = append([]byte(nil), {s1}...) }}()',f'select {{ case {q} = <-pCh: default: }}'])]
+        else:
+            writes=[
+                [f'if len({s1}) > 0 {{ {s1}[0]++ }}'],
+                [f'copy({s1}, "zz")'],
+                [f'_ = append({s1}[:0], 7)'],
+                [f'func(x []byte) {{ if len(x) > 0 {{ x[0] = 1 }} }}({s1})'],
+                ['func(x []byte) { x[0] = 1 }(p)'],
+                ['{',f'\tbw := &bufWrap{{b: {s1}}}','\tf := bw.Mutate','\tf()','}'],
+                ['{',f'\tnp := new({s1})','\tif len(*np) > 0 {','\t\t(*np)[0] = 1','\t}','}'],
+                [f'writePair(two({s1}))'],
+            ]
+            stores=[
+                [f'gb = {s1}'],
+                [f'gh.b = {s1}'],
+                [f'gs = append(gs, {s1})'],
+                [f'_ = append(gsCap, {s1})'],
+                [f'gf = func() []byte {{ return {s1} }}'],
+                ['{',f'\tbw := &bufWrap{{b: {s1}}}','\tgf = bw.Get','}'],
+                [f'gm["k"] = {s1}'],
+                [f'gb = same({s1})'],
+                [f'gp = &{s1}'],
+                [f'gp = new({s1})'],
+                [f'ga = {s1}'],
+                [f'keepit({s1})'],
+                [f'func(x []byte) {{ gb = x }}({s1})'],
+                [f'for _, gb = range [][]byte{{{s1}}} {{}}'],
+                [f'for _, gh.b = range [][]byte{{{s1}}} {{}}'],
+                ['select {',f'case pCh <- {s1}:','default:','}'],
+                ['select {',f'case pCh <- {s1}:',f'\t{q} = <-pCh','default:','}'],
+                ['{','\tlc := make(chan []byte, 1)',f'\tlc <- {s1}',f'\t{q} = <-lc','}'],
+                [f'takePair(two({s1}))'],
+            ]
+            rets=[
+                [f'return {s1}'],
+                [f'return *new({s1})'],
+                [f'defer func() {{ res = {s1} }}()'],
+                ['if b() {',f'\tdefer func() {{ res = {s1} }}()','\treturn nil','}'],
+            ]
+            allowed=[]
+            forbidden=[]
+            for kind,pool in (('write',writes),('store',stores),('return',rets)):
+                if kind in deny: forbidden+=pool
+                else: allowed+=pool
+            if (bad or R.random()<.2) and forbidden:
+                out+=R.choice(forbidden)
+            elif allowed:
+                out+=R.choice(allowed)
     return out
+n_modes=[
+    (['//pact:never write(p)'],'CheckWrite',{'write'}),
+    (['//pact:never return(p)'],'CheckReturn',{'return'}),
+    (['//pact:never store(p)'],'CheckStore',{'store'}),
+    (['//pact:noescape p','//pact:never write(p)'],'CheckWrite | CheckReturn | CheckStore',{'write','return','store'}),
+]
+n_flags=[]
 for i in range(N):
-    Z[0]=R.choice([0,.03,.1])
-    b=nev(R.randint(0,2),True)
-    L+=['//pact:noescape p','//pact:never write(p)',f'func N{i}(p []byte) []byte {{','\tvar q1, q2, q3 []byte','\tvar lh holder','\tvar scratch [4]byte','\t_, _, _, _, _ = q1, q2, q3, lh, scratch']+ind(b)+['\treturn nil','}','']
+    Z[0]=R.choice([0,0,.04,.15])
+    dirs,fl,deny=n_modes[i%len(n_modes)]
+    n_flags.append(fl)
+    b=nev(R.randint(0,2),deny)
+    L+=dirs+[f'func N{i}(p []byte) (res []byte) {{','\tvar q1, q2, q3 []byte','\tvar lh holder','\tvar scratch [4]byte','\t_, _, _, _, _ = q1, q2, q3, lh, scratch']+ind(b)+['\treturn nil','}','']
 L+=['var H = []func(c Ch){']+[f'\tH{i},' for i in range(N)]+['}','','var N = []func(p []byte) []byte{']+[f'\tN{i},' for i in range(N)]+['}','']
+L+=['var NFlags = []int{']+[f'\t{fl},' for fl in n_flags]+['}','']
+L+=['var GMayFatal = map[int]bool{']+[f'\t{i}: true,' for i in g_fatal]+['}','']
 L+=['var F = []func(){']+[f'\tF{i},' for i in range(N)]+['}','','var G = []func(s []int, i, j, n int){']+[f'\tG{i},' for i in range(N)]+['}']
-open('gen/gen.go','w').write('\n'.join(L)+'\n')
+body='\n'.join(L)
+hdr=['package gen','']
+if 'sync.' in body:
+    hdr+=['import "sync"','']
+open('gen/gen.go','w').write('\n'.join(hdr)+body+'\n')

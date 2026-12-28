@@ -15,15 +15,23 @@ var synced = map[int]bool{}
 var Err string
 
 func Reset() {
+	flushSneak()
 	clear(st)
 	clear(synced)
 	Err = ""
 	ticks = 0
 	clear(objs)
 	clear(locks)
+	clear(embObjs)
+	clear(tokLive)
 	clear(gm)
 	hung = false
 	gb, gs, gf, gp, ga, gh.b = nil, nil, nil, nil, nil, nil
+	clear(gsCap[:cap(gsCap)])
+	gsCap = gsCap[:0]
+	for len(pCh) > 0 {
+		<-pCh
+	}
 }
 func Check() string {
 	if Err != "" {
@@ -116,3 +124,56 @@ func ack(v int) {
 
 //pact:assume nopanic
 func set(v int) { st[v] = 2 }
+
+var sinkCh = make(chan int)
+var anyMap = map[any]int{}
+
+type myErr struct{}
+
+func (*myErr) Error() string { return "e" }
+
+//pact:assume provides Open(v) if err == nil
+//pact:assume nopanic
+func mkeTyped() (v int, err *myErr) {
+	if b() {
+		return 0, &myErr{}
+	}
+	return mk1(), nil
+}
+
+//pact:requires Open(v)
+//pact:assume always Closed(v)
+//pact:assume nopanic
+func eatInt(v int) int {
+	if st[v] != 1 {
+		Err = "eat of a value that isn't open"
+	}
+	//pact:use Open(v)
+	set(v)
+	return v
+}
+
+type embInner struct{ x int }
+
+//pact:nopanic
+func (e embInner) M() int { return e.x }
+
+//pact:requires e != nil
+//pact:nopanic
+func (e *embInner) readVal() int { return e.x }
+
+type embOuter struct{ *embInner }
+
+type safeIface interface {
+	//pact:nopanic
+	Do()
+}
+
+type goodImpl struct{}
+
+//pact:nopanic
+func (goodImpl) Do() {}
+
+type badImpl struct{}
+
+func (badImpl) Do() { panic("boom") }

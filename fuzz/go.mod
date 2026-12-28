@@ -1,3 +1,3 @@
 module pz
 
-go 1.27
+go 1.28rc1
