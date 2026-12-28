@@ -28,19 +28,50 @@ func mkTok(name string, args []term) tok { return tok{name, strings.Join(args, "
 // is true, or on some unknown set of paths.
 type hold struct {
 	guard   [4]Atom // conditions that all mean the same; the first is zero if unconditional
+	and     [4]Atom
 	unknown bool
 }
 
 func when(a Atom) hold { return hold{guard: [4]Atom{a}} }
 
+func whenAll(as []Atom) hold {
+	switch len(as) {
+	case 0:
+		return hold{}
+	case 1:
+		return when(as[0])
+	}
+	if len(as) > len(hold{}.and) {
+		return hold{unknown: true}
+	}
+	var h hold
+	copy(h.and[:], as)
+	return h
+}
+
 func (h hold) certain() bool { return h == hold{} }
+
+func (h hold) show(describe func(term) string) string {
+	if h.and[0] != (Atom{}) {
+		var parts []string
+		for _, g := range h.and {
+			if g == (Atom{}) {
+				break
+			}
+			parts = append(parts, showAtom(g, describe))
+		}
+		return strings.Join(parts, " && ")
+	}
+	return showAtom(h.guard[0], describe)
+}
 
 // A deferred call, with its arguments already evaluated.
 type deferred struct {
-	call *ast.CallExpr
-	args string // terms, joined by \x00
-	when Atom   // if set, registered exactly on the paths where this is true
-	may  bool   // registered on some unknown set of paths
+	call  *ast.CallExpr
+	args  string // terms, joined by \x00
+	when  Atom   // if set, registered exactly on the paths where this is true
+	may   bool   // registered on some unknown set of paths
+	multi bool
 }
 
 type state struct {
@@ -88,6 +119,28 @@ func (s *state) learn(a Atom) {
 	}
 	for t, h := range s.toks {
 		if h.unknown {
+			continue
+		}
+		if h.and[0] != (Atom{}) {
+			var rem []Atom
+			dead := false
+			for _, g := range h.and {
+				if g == (Atom{}) {
+					break
+				}
+				if s.entails(g.not()) {
+					dead = true
+					break
+				}
+				if !s.entails(g) {
+					rem = append(rem, g)
+				}
+			}
+			if dead {
+				delete(s.toks, t)
+			} else {
+				s.toks[t] = whenAll(rem)
+			}
 			continue
 		}
 		for _, g := range h.guard {
@@ -144,23 +197,37 @@ func (s *state) key() string {
 	}
 	for _, d := range s.defers {
 		for _, x := range d {
-			fmt.Fprint(&b, x.call.Pos(), x.args, x.when, x.may, ",")
+			fmt.Fprint(&b, x.call.Pos(), x.args, x.when, x.may, x.multi, ",")
 		}
 		fmt.Fprint(&b, "|")
 	}
 	return b.String()
 }
 
+func replaceJoined(s, old, new string) string {
+	if s == "" || !strings.Contains(s, old) {
+		return s
+	}
+	parts := strings.Split(s, "\x00")
+	for i, p := range parts {
+		parts[i] = replaceInTerm(p, old, new)
+	}
+	return strings.Join(parts, "\x00")
+}
+
 // rename replaces an id everywhere in s.
 func (s *state) rename(old, new string) {
 	for v, t := range s.env {
-		s.env[v] = strings.ReplaceAll(t, old, new)
+		s.env[v] = replaceInTerm(t, old, new)
 	}
 	toks := map[tok]hold{}
 	for t, h := range s.toks {
-		t.args = strings.ReplaceAll(t.args, old, new)
+		t.args = replaceJoined(t.args, old, new)
 		for i := range h.guard {
 			h.guard[i] = h.guard[i].replace(old, new)
+		}
+		for i := range h.and {
+			h.and[i] = h.and[i].replace(old, new)
 		}
 		toks[t] = h
 	}
@@ -172,14 +239,61 @@ func (s *state) rename(old, new string) {
 	s.atoms, s.th = atoms, nil
 	for _, d := range s.defers {
 		for i := range d {
-			d[i].args = strings.ReplaceAll(d[i].args, old, new)
+			d[i].args = replaceJoined(d[i].args, old, new)
 			d[i].when = d[i].when.replace(old, new)
 		}
 	}
 }
 
+func (s *state) allIDs() (out []string) {
+	add := func(t string) {
+		out = append(out, ids(t)...)
+	}
+	for _, t := range s.env {
+		add(t)
+	}
+	for t, h := range s.toks {
+		add(t.args)
+		for _, g := range h.guard {
+			if g != (Atom{}) {
+				add(g.A)
+				add(g.B)
+			}
+		}
+		for _, g := range h.and {
+			if g != (Atom{}) {
+				add(g.A)
+				add(g.B)
+			}
+		}
+	}
+	for a := range s.atoms {
+		add(a.A)
+		add(a.B)
+	}
+	for _, ds := range s.defers {
+		for _, d := range ds {
+			add(d.args)
+			if d.when != (Atom{}) {
+				add(d.when.A)
+				add(d.when.B)
+			}
+		}
+	}
+	return out
+}
+
 // ids lists the atomic ids in t.
 func ids(t string) (out []string) {
+	if strings.Contains(t, "\x00") {
+		for p := range strings.SplitSeq(t, "\x00") {
+			out = append(out, ids(p)...)
+		}
+		return out
+	}
+	if isConst(t) {
+		return nil
+	}
 	for {
 		i := strings.Index(t, idOpen)
 		if i < 0 {
@@ -225,7 +339,7 @@ func (j *joiner) join(in []*state) *state {
 		pre[i] = s.clone()
 		// Values merged here last time around a loop are now history.
 		done := map[string]bool{}
-		for _, id := range ids(s.key()) {
+		for _, id := range s.allIDs() {
 			if strings.HasPrefix(id, prefix) && !done[id] {
 				done[id] = true
 				pre[i].rename(id, "‹old"+strings.TrimPrefix(id, idOpen))
@@ -278,6 +392,7 @@ func (j *joiner) join(in []*state) *state {
 	alias := func(s *state, t string) []string {
 		res := []string{t}
 		for _, id := range sortedKeys(invert(groups), func(s string) string { return s }) {
+			var others []string
 			for a := range s.atoms {
 				other := ""
 				if a.Op == "==" && a.A == id {
@@ -285,10 +400,31 @@ func (j *joiner) join(in []*state) *state {
 				} else if a.Op == "==" && a.B == id {
 					other = a.A
 				}
-				if other == "" || isConst(other) || !strings.Contains(t, other) {
-					continue
+				if other != "" && !isConst(other) {
+					others = append(others, other)
 				}
-				res = append(res, strings.ReplaceAll(t, other, id))
+			}
+			if len(others) == 0 {
+				continue
+			}
+			curLen := len(res)
+			for i := 0; i < curLen && len(res) < 32; i++ {
+				for _, other := range others {
+					if !strings.Contains(res[i], other) {
+						continue
+					}
+					parts := strings.Split(res[i], "\x00")
+					changed := false
+					for j, p := range parts {
+						if r := replaceTerm(p, other, id); r != p {
+							parts[j] = r
+							changed = true
+						}
+					}
+					if changed {
+						res = append(res, strings.Join(parts, "\x00"))
+					}
+				}
 			}
 		}
 		var ok []string
@@ -406,6 +542,27 @@ func (j *joiner) join(in []*state) *state {
 					out.toks[u] = hold{}
 					continue
 				}
+				if occ[0].ok && occ[0].h.and[0] != (Atom{}) {
+					sameAnd := true
+					var shared []Atom
+					for _, g := range occ[0].h.and {
+						if g == (Atom{}) {
+							break
+						}
+						if bad(g.A) || bad(g.B) {
+							sameAnd = false
+							break
+						}
+						shared = append(shared, g)
+					}
+					for k := 1; sameAnd && k < len(occ); k++ {
+						sameAnd = occ[k].ok && occ[k].h.and == occ[0].h.and
+					}
+					if sameAnd && len(shared) > 0 {
+						out.toks[u] = whenAll(shared)
+						continue
+					}
+				}
 				path, onPath := Atom{}, len(pre) == 2 && occ[0].ok != occ[1].ok && (occ[0].h.certain() || !occ[0].ok) && (occ[1].h.certain() || !occ[1].ok)
 				if onPath {
 					path = eq(prefix+"path"+idClose, fmt.Sprint(occ[0].ok))
@@ -449,18 +606,59 @@ func (j *joiner) join(in []*state) *state {
 			ds = append(ds, pre[0].defers[lvl][n])
 			n++
 		}
-		have := map[*ast.CallExpr]bool{}
+		type dkey struct {
+			call *ast.CallExpr
+			args string
+		}
+		counts := make([]map[*ast.CallExpr]int, len(pre))
+		for i, s := range pre {
+			counts[i] = map[*ast.CallExpr]int{}
+			for _, d := range s.defers[lvl][n:] {
+				counts[i][d.call]++
+			}
+		}
+		have := map[dkey]int{}
+		haveCall := map[*ast.CallExpr]int{}
 		for i, s := range pre {
 			for _, d := range s.defers[lvl][n:] {
-				if have[d.call] {
+				multi := d.multi || counts[i][d.call] > 1
+				if multi {
+					if idx, ok := haveCall[d.call]; ok {
+						ds[idx].multi = true
+						ds[idx].when, ds[idx].may = Atom{}, true
+						if ds[idx].args != d.args {
+							ds[idx].args = unknownArgs(ds[idx].args)
+						}
+						continue
+					}
+					d.multi, d.when, d.may = true, Atom{}, true
+					haveCall[d.call] = len(ds)
+					have[dkey{d.call, d.args}] = len(ds)
+					ds = append(ds, d)
 					continue
 				}
-				have[d.call] = true
-				both := len(pre) == 2 && slices.ContainsFunc(pre[1-i].defers[lvl][n:], func(o deferred) bool { return o.call == d.call })
+				k := dkey{d.call, d.args}
+				if idx, ok := have[k]; ok {
+					if d.multi {
+						ds[idx].multi = true
+					}
+					continue
+				}
+				if idx, ok := haveCall[d.call]; ok && ds[idx].multi {
+					if ds[idx].args != d.args {
+						ds[idx].args = unknownArgs(ds[idx].args)
+					}
+					continue
+				}
+				both := len(pre) == 2 && slices.ContainsFunc(pre[1-i].defers[lvl][n:], func(o deferred) bool { return o.call == d.call && o.args == d.args })
 				if len(pre) == 2 && !both && !d.may && d.when == (Atom{}) {
 					d.when = eq(prefix+"path"+idClose, fmt.Sprint(i == 0))
 				} else {
 					d.when, d.may = Atom{}, true // its old condition no longer says it all
+				}
+				have[k] = len(ds)
+				if _, ok := haveCall[d.call]; !ok {
+					haveCall[d.call] = len(ds)
 				}
 				ds = append(ds, d)
 			}
@@ -492,6 +690,14 @@ func (j *joiner) join(in []*state) *state {
 	return out
 }
 
+func unknownArgs(args string) string {
+	parts := strings.Split(args, "\x00")
+	for i := range parts {
+		parts[i] = "‹old?›"
+	}
+	return strings.Join(parts, "\x00")
+}
+
 func invert(m map[string]string) map[string]bool {
 	out := map[string]bool{}
 	for _, v := range m {
@@ -506,7 +712,7 @@ func findGuard(pre []*state, occ func(int) (hold, bool), _ map[Atom]bool, bad fu
 	cands := map[Atom]bool{}
 	for i, s := range pre {
 		h, ok := occ(i)
-		if h.unknown {
+		if h.unknown || h.and[0] != (Atom{}) {
 			return hold{}, false
 		}
 		add := func(a Atom, neg bool) {
@@ -575,6 +781,11 @@ func (s *state) mentions(id string) bool {
 			return true
 		}
 		for _, g := range h.guard {
+			if g.mentions(id) {
+				return true
+			}
+		}
+		for _, g := range h.and {
 			if g.mentions(id) {
 				return true
 			}

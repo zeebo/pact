@@ -407,3 +407,109 @@ func tallies() (*tally, *tally) {
 	u.add()
 	return u, &tally{}
 }
+
+//pact:must Ready(n int)
+
+//pact:assume provides Ready(n) if ok && err == nil
+func prepare2(n int) (ok bool, err error) { return true, nil }
+
+//pact:requires Ready(n)
+func consumeReady(n int) {
+	//pact:use Ready(n)
+}
+
+func conjunctionGuard(n int) {
+	ok, err := prepare2(n)
+	if ok && err == nil {
+		consumeReady(n)
+	}
+}
+
+func taggedSwitch(n int) {
+	ok, err := prepare2(n)
+	switch err {
+	case nil:
+		switch ok {
+		case true:
+			consumeReady(n)
+		}
+	}
+}
+
+//pact:requires n >= -1
+//pact:provides r >= -2
+func negLit(n int) (r int) { return n }
+
+func useNegLit() {
+	_ = negLit(-1)
+}
+
+func goFuncLitParam(n int) {
+	ok, err := prepare2(n)
+	if ok && err == nil {
+		go func(a int) {
+			//pact:requires Ready(a)
+			consumeReady(a)
+		}(n)
+	}
+}
+
+//pact:requires s == "http://a or b if c"
+func needURL(s string) {}
+
+func passURL() {
+	needURL("http://a or b if c")
+}
+
+//pact:nopanic
+func sliceConstArray() []int {
+	var a [4]int
+	return a[1:3]
+}
+
+//pact:nopanic
+func nonNilMutex() {
+	m := new(sync.Mutex)
+	m.Lock()
+	m.Unlock()
+}
+
+//pact:requires Ready(n)
+func idxOnce(n int) int {
+	consumeReady(n)
+	return 0
+}
+
+func compoundOnce(a []int, n int) {
+	ok, err := prepare2(n)
+	if ok && err == nil {
+		a[idxOnce(n)] += 1
+	}
+}
+
+type bufHolder struct {
+	buf  []byte
+	flag bool
+}
+
+//pact:never write(buf)
+func (h *bufHolder) initStruct(buf []byte) {
+	*h = bufHolder{buf: buf, flag: true}
+}
+
+//pact:never write(buf)
+func (h *bufHolder) initField(buf []byte) {
+	h.buf = buf
+	h.flag = true
+}
+
+//pact:never write(buf)
+func storeInSlice(buf []byte) {
+	s := [][]byte{buf}
+	s[0] = nil
+}
+
+//pact:never write(p)
+func storePtr(dst **int, p *int) {
+	*dst = p
+}

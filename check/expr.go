@@ -1,7 +1,6 @@
 package check
 
 import (
-	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
@@ -37,12 +36,29 @@ func (f *fn) coerce(t term, e ast.Expr, to types.Type) term {
 	if to == nil || from == nil {
 		return t
 	}
-	f.channelType(e.Pos(), from, to)
-	f.copied(e, from)
-	if _, tp := types.Unalias(to).(*types.TypeParam); tp || !types.IsInterface(to) || types.IsInterface(from) || f.info.Types[e].IsNil() {
+	if f.info.Types[e].IsNil() {
 		return t
 	}
-	id := f.fresh(e.Pos(), 300, src(e))
+	return f.coerceType(t, e.Pos(), from, to, e)
+}
+
+func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) term {
+	if to == nil || from == nil {
+		return t
+	}
+	f.channelType(pos, from, to)
+	if e != nil {
+		f.copied(e, from)
+		f.copiedExprDefs(e, from)
+	}
+	if _, tp := types.Unalias(to).(*types.TypeParam); tp || !types.IsInterface(to) || types.IsInterface(from) {
+		return t
+	}
+	label := ""
+	if e != nil {
+		label = src(e)
+	}
+	id := f.fresh(pos, 300, label)
 	f.learn(ne(id, "nil")) // even a nil pointer makes a non-nil interface
 	return id
 }
@@ -57,6 +73,25 @@ func (f *fn) copied(e ast.Expr, t types.Type) {
 	switch ast.Unparen(e).(type) {
 	case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.StarExpr:
 		f.report(e.Pos(), "a %s must never be copied", f.checker.str(t))
+	}
+}
+
+func (f *fn) copiedDefs(pos token.Pos, t types.Type) {
+	if isPtr(t) {
+		return
+	}
+	if st, field := f.hasDefs(t); st != nil {
+		f.report(pos, "copying a %s would copy its field %s, and what that stands for", f.checker.str(st), field)
+	}
+}
+
+func (f *fn) copiedExprDefs(e ast.Expr, t types.Type) {
+	if isPtr(t) {
+		return
+	}
+	switch ast.Unparen(e).(type) {
+	case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr:
+		f.copiedDefs(e.Pos(), t)
 	}
 }
 
@@ -94,9 +129,19 @@ func (f *fn) tuple(e ast.Expr, n int) []term {
 		out = []term{v, ok}
 	case *ast.TypeAssertExpr:
 		f.expr(x.X)
+		if t := f.info.TypeOf(x.Type); t != nil && !isPtr(t) {
+			if op := f.op(t, "copy"); op != nil && op.Never {
+				f.report(x.Pos(), "a %s must never be copied", f.checker.str(t))
+			}
+			f.copiedDefs(x.Pos(), t)
+		}
 	case *ast.IndexExpr:
-		f.expr(x.X)
-		f.expr(x.Index)
+		x0, i0 := f.expr(x.X), f.expr(x.Index)
+		f.indexPanics(x, x0, i0, false)
+		if tup, ok := f.info.TypeOf(x).(*types.Tuple); ok && tup.Len() > 0 {
+			f.copied(x, tup.At(0).Type())
+			f.copiedDefs(x.Pos(), tup.At(0).Type())
+		}
 	default:
 		f.expr(e)
 	}
@@ -126,6 +171,14 @@ func (f *fn) receive(t types.Type, ch, v, ok term, pos token.Pos) {
 
 // expr evaluates e and returns the term for its value, or "".
 func (f *fn) expr(e ast.Expr) term {
+	t := f.exprVal(e)
+	if t != "" {
+		f.recordKind(t, f.info.TypeOf(e))
+	}
+	return t
+}
+
+func (f *fn) exprVal(e ast.Expr) term {
 	tv := f.info.Types[e]
 	if tv.IsType() {
 		return ""
@@ -191,12 +244,7 @@ func (f *fn) expr(e ast.Expr) term {
 		x := f.expr(e.X)
 		f.deref(e.X, x)
 		f.access(e.X, x, f.info.TypeOf(e.X), e.Pos(), false)
-		for _, d := range f.defs {
-			if k := typeKey(tv.Type); k != "" && strings.HasPrefix(d.Field, k+".") {
-				f.report(e.Pos(), "copying a %s would copy its field %s, and what that stands for", f.checker.str(tv.Type), d.Field[len(k)+1:])
-				break
-			}
-		}
+		f.copiedDefs(e.Pos(), tv.Type)
 		return ""
 
 	case *ast.UnaryExpr:
@@ -216,7 +264,7 @@ func (f *fn) expr(e ast.Expr) term {
 		if ct != nil && len(ct.Clauses) > 0 {
 			f.report(e.Pos(), "a contract on a function literal is only understood in a go statement")
 		}
-		f.closure(e, nil, nil, "this closure")
+		f.closure(e, nil, nil, nil, "this closure")
 		id := f.fresh(e.Pos(), 0, "the closure")
 		f.learn(ne(id, "nil"))
 		return id
@@ -226,6 +274,12 @@ func (f *fn) expr(e ast.Expr) term {
 
 	case *ast.TypeAssertExpr:
 		f.expr(e.X)
+		if t := f.info.TypeOf(e.Type); t != nil && !isPtr(t) {
+			if op := f.op(t, "copy"); op != nil && op.Never {
+				f.report(e.Pos(), "a %s must never be copied", f.checker.str(t))
+			}
+			f.copiedDefs(e.Pos(), t)
+		}
 		f.mayPanic(e.Pos(), "a type assertion")
 		return ""
 	}
@@ -246,29 +300,7 @@ func funcIdent(e ast.Expr) *ast.Ident {
 func (f *fn) unary(e *ast.UnaryExpr) term {
 	switch e.Op {
 	case token.ARROW:
-		ch := f.expr(e.X)
-		ct := f.info.TypeOf(e.X)
-		op := f.op(ct, "recv")
-		if op == nil {
-			return ""
-		}
-		v := f.fresh(e.Pos(), 0, src(e))
-		if !slices.ContainsFunc(op.Clauses, func(cl Clause) bool { return strings.Contains(fmt.Sprint(cl), okPH) }) {
-			f.receive(ct, ch, v, "true", e.Pos())
-		} else if isPtr(f.info.TypeOf(e)) { // nil if the channel is closed
-			ok := f.fresh(e.Pos(), 1, src(e)+" != nil")
-			st := f.st
-			f.receive(ct, ch, v, ok, e.Pos())
-			f.st = st
-			for t, h := range f.st.toks {
-				if h.guard[0] == eq(ok, "true") {
-					f.st.toks[t] = when(ne(v, "nil"))
-				}
-			}
-		} else {
-			f.report(e.Pos(), "use v, ok := <-%s, so that a closed channel can be told apart", src(e.X))
-		}
-		return v
+		return f.recvUnary(e, f.expr(e.X))
 	case token.AND:
 		if lit, ok := ast.Unparen(e.X).(*ast.CompositeLit); ok {
 			return f.composite(lit, true)
@@ -283,6 +315,42 @@ func (f *fn) unary(e *ast.UnaryExpr) term {
 	}
 	f.expr(e.X)
 	return ""
+}
+
+func (f *fn) recvUnary(e *ast.UnaryExpr, ch term) term {
+	ct := f.info.TypeOf(e.X)
+	op := f.op(ct, "recv")
+	if op == nil {
+		return ""
+	}
+	v := f.fresh(e.Pos(), 0, src(e))
+	if !slices.ContainsFunc(op.Clauses, func(cl Clause) bool { return clauseMentions(cl, okPH) }) {
+		f.receive(ct, ch, v, "true", e.Pos())
+	} else if isPtr(f.info.TypeOf(e)) { // nil if the channel is closed
+		ok := f.fresh(e.Pos(), 1, src(e)+" != nil")
+		st := f.st
+		f.receive(ct, ch, v, ok, e.Pos())
+		f.st = st
+		for t, h := range f.st.toks {
+			if h.guard[0] == eq(ok, "true") {
+				f.st.toks[t] = when(ne(v, "nil"))
+			} else if h.and[0] != (Atom{}) {
+				changed := false
+				for i := range h.and {
+					if h.and[i] == eq(ok, "true") {
+						h.and[i] = ne(v, "nil")
+						changed = true
+					}
+				}
+				if changed {
+					f.st.toks[t] = h
+				}
+			}
+		}
+	} else {
+		f.report(e.Pos(), "use v, ok := <-%s, so that a closed channel can be told apart", src(e.X))
+	}
+	return v
 }
 
 // lvalueAddr evaluates &x, and rejects pointers into protected memory.
@@ -314,6 +382,8 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 				f.report(x.Pos(), "a pointer to the const field %s could change it", src(x))
 			case f.owned[typeKey(base)]:
 				f.report(x.Pos(), "a pointer into the owned %s would escape its owner", f.checker.str(base))
+			case f.hasAccess(base):
+				f.report(x.Pos(), "a pointer to %s would escape its access rules", src(x))
 			}
 		}
 	default:
@@ -368,9 +438,17 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 
 func (f *fn) merge(e ast.Expr, states ...*state) *state {
 	at := "c" + strings.TrimSuffix(strings.TrimPrefix(f.siteName(e), idOpen), idClose)
-	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(*state, tok) {}}
+	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(s *state, t tok) {
+		old := f.st
+		f.st = s
+		f.report(e.Pos(), "%s is still held when its value goes out of reach here", f.tokStr(t))
+		f.st = old
+	}}
 	s := j.join(states)
-	for _, id := range ids(s.key()) {
+	for v, t := range s.env {
+		f.recordKind(t, v.Type())
+	}
+	for _, id := range s.allIDs() {
 		if strings.HasPrefix(id, idOpen+"φ"+at+".") {
 			for _, fr := range f.frames {
 				fr.g.site[id] = fr.block
@@ -384,6 +462,28 @@ func (f *fn) siteName(e ast.Expr) string {
 	return idOpen + constant.MakeInt64(int64(e.Pos())).ExactString() + "e" + constant.MakeInt64(int64(e.End())).ExactString() + idClose
 }
 
+func intMax(k types.BasicKind) (int64, bool) {
+	switch k {
+	case types.Int8:
+		return 1<<7 - 1, true
+	case types.Int16:
+		return 1<<15 - 1, true
+	case types.Int32, types.Int:
+		return 1<<31 - 1, true
+	case types.Int64:
+		return 1<<62 - 1, true
+	case types.Uint8:
+		return 1<<8 - 1, true
+	case types.Uint16:
+		return 1<<16 - 1, true
+	case types.Uint32, types.Uint, types.Uintptr:
+		return 1<<32 - 1, true
+	case types.Uint64:
+		return 1<<62 - 1, true
+	}
+	return 0, false
+}
+
 // arith evaluates x op y, with y nil meaning 1. The result has a name only if
 // it can't have overflowed.
 func (f *fn) arith(op token.Token, x, y ast.Expr, pos token.Pos) term {
@@ -393,6 +493,10 @@ func (f *fn) arith(op token.Token, x, y ast.Expr, pos token.Pos) term {
 		ty = f.expr(y)
 		f.arithPanics(op, x, y)
 	}
+	return f.arithTerms(op, x, tx, ty, pos)
+}
+
+func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) term {
 	k, ok := intConst(ty)
 	b, isBasic := under(f.info.TypeOf(x)).(*types.Basic)
 	if !ok || tx == "" || !isBasic || b.Info()&types.IsInteger == 0 || op != token.ADD && op != token.SUB || k < 0 {
@@ -404,12 +508,12 @@ func (f *fn) arith(op token.Token, x, y ast.Expr, pos token.Pos) term {
 		d, ok := th.dist(zero, th.norm(tx))
 		safe = ok && d <= -k
 	} else {
-		if b.Kind() == types.Int || b.Kind() == types.Int64 {
+		if maxV, okMax := intMax(b.Kind()); okMax {
 			d, ok := th.dist(th.norm(tx), zero)
-			safe = ok && d+k < 1<<31
+			safe = ok && d <= maxV-k
 		}
 		for _, a := range th.le { // x+k <= some other value of the same type
-			if !isConst(a.B) {
+			if !isConst(a.B) && f.termKind(a.B) == b.Kind() {
 				if d, ok := th.dist(th.norm(tx), a.B); ok && d <= -k {
 					safe = true
 				}
@@ -423,6 +527,7 @@ func (f *fn) arith(op token.Token, x, y ast.Expr, pos token.Pos) term {
 		k = -k
 	}
 	id := f.fresh(pos, 0, "")
+	f.intKinds[id] = b.Kind()
 	f.learn(le(id, tx, k))
 	f.learn(le(tx, id, -k))
 	return id
@@ -584,6 +689,11 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 			v, set := fields[fd.Name()]
 			if !set {
 				v = f.zeroField(e, i, fd)
+				if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
+					f.zeroConstFields(fd.Type(), fst, id+"."+fd.Name(), e.Pos())
+					f.made(fd.Type(), id+"."+fd.Name(), e.Pos())
+					f.fill(fd.Type(), fst, id+"."+fd.Name(), e.Pos(), true)
+				}
 			}
 			if f.consts[key] || !addr {
 				f.learn(eq(id+"."+fd.Name(), v))
@@ -609,10 +719,24 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 	return id
 }
 
+func (f *fn) zeroConstFields(typ types.Type, st *types.Struct, id term, pos token.Pos) {
+	for i := range st.NumFields() {
+		fd := st.Field(i)
+		key := fieldKey(typ, fd)
+		if f.consts[key] {
+			f.learn(eq(id+"."+fd.Name(), f.zeroFieldPos(pos, i, fd)))
+		}
+		if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
+			f.zeroConstFields(fd.Type(), fst, id+"."+fd.Name(), pos)
+		}
+	}
+}
+
 func (f *fn) fill(typ types.Type, st *types.Struct, id term, pos token.Pos, need bool) {
 	// What a field stands for starts out inside it, so it must be given up.
 	for i := range st.NumFields() {
-		for _, d := range f.defsOf(fieldKey(typ, st.Field(i))) {
+		fd := st.Field(i)
+		for _, d := range f.defsOf(fieldKey(typ, fd)) {
 			for _, a := range d.A {
 				a = a.replace(recvPH, id)
 				if len(a.Args) > 0 && f.st.entails(eq(a.Args[0], "nil")) {
@@ -621,8 +745,20 @@ func (f *fn) fill(typ types.Type, st *types.Struct, id term, pos token.Pos, need
 				if _, why := f.check(a); why != "" && !need {
 					continue
 				}
-				f.take(a, pos, "building this puts something inside "+st.Field(i).Name()+", which needs")
+				f.take(a, pos, "building this puts something inside "+fd.Name()+", which needs")
 			}
+		}
+	}
+}
+
+func (f *fn) fillNested(typ types.Type, st *types.Struct, id term, pos token.Pos) {
+	for i := range st.NumFields() {
+		fd := st.Field(i)
+		if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
+			sub := id + "." + fd.Name()
+			f.made(fd.Type(), sub, pos)
+			f.fill(fd.Type(), fst, sub, pos, true)
+			f.fillNested(fd.Type(), fst, sub, pos)
 		}
 	}
 }
@@ -651,6 +787,10 @@ func (f *fn) made(t types.Type, id term, pos token.Pos) {
 }
 
 func (f *fn) zeroField(e ast.Expr, i int, v *types.Var) term {
+	return f.zeroFieldPos(e.Pos(), i, v)
+}
+
+func (f *fn) zeroFieldPos(pos token.Pos, i int, v *types.Var) term {
 	switch t := v.Type().Underlying().(type) {
 	case *types.Basic:
 		if t.Info()&types.IsInteger != 0 {
@@ -662,7 +802,7 @@ func (f *fn) zeroField(e ast.Expr, i int, v *types.Var) term {
 	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature, *types.Interface:
 		return "nil"
 	}
-	return f.fresh(e.Pos(), 400+i, v.Name())
+	return f.fresh(pos, 400+i, v.Name())
 }
 
 // ---- memory ----
@@ -696,7 +836,7 @@ func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, x term, write bool) t
 		if isConst && last && write && (ptr || !private) {
 			f.report(e.Pos(), "%s is const, so it can only be set when the struct is built", src(e))
 		}
-		if !isConst && f.owned[typeKey(base)] {
+		if !isConst && f.hasAccess(base) {
 			if ptr {
 				f.access(e, t, typ, e.Pos(), write)
 			} else if !private {
@@ -782,18 +922,56 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 		return
 	}
 	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
-	_, ptr := s.Recv().Underlying().(*types.Pointer)
-	if ptr && !ptrRecv && len(s.Index()) == 1 {
-		if p := s.Recv().Underlying().(*types.Pointer); true {
-			if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
-				f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), e.Sel.Name)
+	cur := s.Recv()
+	curTerm := x
+	idx := s.Index()
+	for i, k := range idx[:len(idx)-1] {
+		base := cur
+		p, ptr := cur.Underlying().(*types.Pointer)
+		if ptr {
+			base = p.Elem()
+			if i == 0 {
+				f.deref(e.X, curTerm)
+			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
+				f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
 			}
 		}
+		st, ok := base.Underlying().(*types.Struct)
+		if !ok {
+			return
+		}
+		fd := st.Field(k)
+		isConst := f.consts[fieldKey(base, fd)]
+		if ptr && !isConst && f.hasAccess(base) {
+			f.access(e, curTerm, cur, e.Pos(), ptrRecv)
+		}
+		if curTerm != "" && (isConst || !ptr) {
+			curTerm += "." + fd.Name()
+		} else {
+			curTerm = ""
+		}
+		cur = fd.Type()
 	}
-	if len(s.Index()) > 1 && ptr || ptr && !ptrRecv {
-		f.deref(e.X, x)
-		if ptr && !ptrRecv && len(s.Index()) == 1 {
-			f.access(e.X, x, s.Recv(), e.Pos(), false)
+	p, ptr := cur.Underlying().(*types.Pointer)
+	if ptr && !ptrRecv {
+		if len(idx) == 1 {
+			f.deref(e.X, curTerm)
+		} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
+			f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
+		}
+		if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
+			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), e.Sel.Name)
+		}
+		f.copiedDefs(e.Pos(), p.Elem())
+		f.access(e.X, curTerm, cur, e.Pos(), false)
+	} else if !ptr && !ptrRecv {
+		if op := f.op(cur, "copy"); op != nil && op.Never {
+			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), e.Sel.Name)
+		}
+		f.copiedDefs(e.Pos(), cur)
+	} else if !ptr && ptrRecv {
+		if op := f.op(cur, "addr"); op != nil && op.Never {
+			f.report(e.Pos(), "a %s must never have its address taken", f.checker.str(cur))
 		}
 	}
 }
@@ -827,19 +1005,53 @@ func (f *fn) indexPanics(e *ast.IndexExpr, x, i term, store bool) {
 
 func (f *fn) slice(e *ast.SliceExpr) term {
 	x := f.expr(e.X)
-	lo, hi := zero, ""
+	xt := f.info.TypeOf(e.X)
+	var arrLen term
+	ptr := false
+	if xt != nil {
+		switch u := under(xt).(type) {
+		case *types.Array:
+			arrLen = constTerm(constant.MakeInt64(u.Len()))
+			if op := f.op(xt, "addr"); op != nil && op.Never {
+				f.report(e.X.Pos(), "a %s must never have its address taken", f.checker.str(xt))
+			}
+		case *types.Pointer:
+			ptr = true
+			if arr, ok := under(u.Elem()).(*types.Array); ok {
+				arrLen = constTerm(constant.MakeInt64(arr.Len()))
+			}
+		}
+	}
+	lo, hi, mx := zero, "", ""
 	if e.Low != nil {
 		lo = f.expr(e.Low)
 	}
 	if e.High != nil {
 		hi = f.expr(e.High)
+	} else if arrLen != "" {
+		hi = arrLen
 	} else if x != "" {
 		hi = "len(" + x + ")"
 	}
 	if e.Max != nil {
-		f.expr(e.Max)
+		mx = f.expr(e.Max)
 	}
-	_, ptr := under(f.info.TypeOf(e.X)).(*types.Pointer)
+	if ptr && (x == "" || !f.st.entails(ne(x, "nil"))) {
+		f.mayPanic(e.Pos(), "slicing "+src(e.X))
+		return ""
+	}
+	if arrLen != "" {
+		ok := lo != "" && hi != "" && f.st.entails(le(zero, lo, 0)) && f.st.entails(le(lo, hi, 0))
+		if e.Max != nil {
+			ok = ok && mx != "" && f.st.entails(le(hi, mx, 0)) && f.st.entails(le(mx, arrLen, 0))
+		} else {
+			ok = ok && f.st.entails(le(hi, arrLen, 0))
+		}
+		if !ok {
+			f.mayPanic(e.Pos(), "slicing "+src(e.X))
+		}
+		return ""
+	}
 	all := e.Low == nil && e.High == nil && !ptr
 	ok := !ptr && e.Max == nil && lo != "" && hi != "" && x != "" && f.st.entails(le(zero, lo, 0)) &&
 		f.st.entails(le(lo, hi, 0)) && f.st.entails(le(hi, "len("+x+")", 0))

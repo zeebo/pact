@@ -32,10 +32,13 @@ type fn struct {
 
 	st        *state
 	frames    []*frame
-	graphs    map[*ast.BlockStmt]*graph
-	resVars   map[*ast.FuncLit][]*types.Var
-	rangeVars map[*ast.RangeStmt]*types.Var
-	names     map[string]string // ids to source text
+	graphs     map[*ast.BlockStmt]*graph
+	resVars    map[*ast.FuncLit][]*types.Var
+	rangeVars  map[*ast.RangeStmt]*types.Var
+	switchVars map[*ast.SwitchStmt]*types.Var
+	selectVars map[ast.Stmt][2]*types.Var
+	intKinds   map[term]types.BasicKind
+	names      map[string]string // ids to source text
 	reporting bool
 	tooBig    bool
 	quiet     bool // evaluating something whose value is unreachable
@@ -44,11 +47,16 @@ type fn struct {
 // A graph is a control-flow graph and what the analysis needs to know of it.
 type graph struct {
 	*cfg.CFG
-	reach [][]bool          // reach[b][s]: s can run after b
-	site  map[string]int    // the block that creates each id
-	conds map[ast.Expr]bool // nodes that branch on their value
-	skip  map[ast.Node]bool // nodes handled elsewhere
-	marks map[ast.Node]directive
+	reach       [][]bool          // reach[b][s]: s can run after b
+	site        map[string]int    // the block that creates each id
+	conds       map[ast.Expr]bool // nodes that branch on their value
+	switchTag   map[ast.Expr]*ast.SwitchStmt
+	switchCase  map[ast.Expr]*ast.SwitchStmt
+	selectComm  map[ast.Stmt]*ast.CommClause
+	rangeFunc   map[*ast.RangeStmt]bool
+	inRangeFunc map[*ast.ReturnStmt]*ast.RangeStmt
+	skip        map[ast.Node]bool // nodes handled elsewhere
+	marks       map[ast.Node]directive
 }
 
 // A frame is the outermost function or an inlined literal being run.
@@ -68,7 +76,8 @@ func newFn(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.Signature,
 		checker: c, node: node, name: name, sig: sig, contract: ct,
 		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{}, noAddr: map[*types.Var]bool{},
 		inlined: map[*ast.FuncLit]bool{}, graphs: map[*ast.BlockStmt]*graph{}, resVars: map[*ast.FuncLit][]*types.Var{},
-		rangeVars: map[*ast.RangeStmt]*types.Var{}, names: map[string]string{},
+		rangeVars: map[*ast.RangeStmt]*types.Var{}, switchVars: map[*ast.SwitchStmt]*types.Var{},
+		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, names: map[string]string{},
 	}
 	var root ast.Node = node
 	if body != nil {
@@ -299,6 +308,22 @@ func (f *fn) addr(e ast.Expr) term {
 	return ""
 }
 
+func (f *fn) recordKind(t term, typ types.Type) {
+	if t == "" || isConst(t) || typ == nil {
+		return
+	}
+	if b, ok := under(typ).(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+		f.intKinds[t] = b.Kind()
+	}
+}
+
+func (f *fn) termKind(t term) types.BasicKind {
+	if strings.HasPrefix(t, "len(") {
+		return types.Int
+	}
+	return f.intKinds[t]
+}
+
 func (f *fn) declare(e ast.Expr) {
 	id, ok := ast.Unparen(e).(*ast.Ident)
 	if !ok {
@@ -312,8 +337,10 @@ func (f *fn) declare(e ast.Expr) {
 	f.st.env[f.addrs[v]] = t
 	f.learn(ne(t, "nil"))
 	if st, ok := v.Type().Underlying().(*types.Struct); ok {
+		f.zeroConstFields(v.Type(), st, t, id.Pos())
 		f.made(v.Type(), t, id.Pos())
-		f.fill(v.Type(), st, t, id.Pos(), false)
+		f.fill(v.Type(), st, t, id.Pos(), true)
+		f.fillNested(v.Type(), st, t, id.Pos())
 	}
 }
 
@@ -461,14 +488,7 @@ func (f *fn) give(a Assert, cond []Atom, pos token.Pos) {
 			open = append(open, c)
 		}
 	}
-	h := hold{}
-	switch len(open) {
-	case 0:
-	case 1:
-		h.guard[0] = open[0]
-	default:
-		h.unknown = true
-	}
+	h := whenAll(open)
 	if len(a.Cmp) > 0 {
 		if h.certain() {
 			f.learn(a.Cmp[0])
@@ -576,7 +596,7 @@ func (f *fn) check(a Assert) (tok, string) {
 		return u, "is held on only some of the paths here"
 	}
 	if !h.certain() {
-		return u, "holds only if " + showAtom(h.guard[0], f.describe)
+		return u, "holds only if " + h.show(f.describe)
 	}
 	return u, ""
 }
@@ -714,7 +734,7 @@ func (f *fn) takeEither(a Assert, pos token.Pos, who string) bool {
 			return f.st.entails(x.Cmp[0]), Atom{}, tok{}
 		}
 		u, held := f.st.find(mkTok(x.Token, x.Args))
-		if !held || f.st.toks[u].unknown {
+		if !held || f.st.toks[u].unknown || f.st.toks[u].and[0] != (Atom{}) {
 			return false, Atom{}, u
 		}
 		return f.st.toks[u].certain(), f.st.toks[u].guard[0], u
@@ -752,7 +772,7 @@ func (f *fn) leaks(pos token.Pos, when string) {
 			if h := f.st.toks[t]; h.unknown || strings.Contains(h.guard[0].A+h.guard[0].B, ".path"+idClose) {
 				some = " on some paths"
 			} else if !h.certain() {
-				some = " when " + showAtom(h.guard[0], f.describe)
+				some = " when " + h.show(f.describe)
 			}
 			f.report(pos, "%s is still held%s %s", f.tokStr(t), some, when)
 		}
@@ -768,19 +788,20 @@ func (c *checker) function(node ast.Node, body *ast.BlockStmt, sig *types.Signat
 	}
 	f := newFn(c, node, body, sig, ct, name)
 	f.st = newState()
-	f.start(body, nil)
+	f.start(body, nil, nil)
 }
 
 // start runs the whole function from f.st. Asserts in given are held at entry.
-func (f *fn) start(body *ast.BlockStmt, given []Assert) {
+func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 	f.reporting = true
 	g := f.graph(body)
 	f.frames = []*frame{{g: g, sig: f.sig}}
-	param := func(v *types.Var, place string) {
+	param := func(v *types.Var, place string) term {
 		if v == nil {
-			return
+			return ""
 		}
 		id := f.fresh(f.node.Pos(), 1000+len(f.bind), v.Name())
+		f.recordKind(id, v.Type())
 		f.bind = append(f.bind, [2]string{place, id})
 		if f.clean(v) {
 			f.st.env[v] = id
@@ -788,10 +809,14 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert) {
 		if g := f.graphs[body]; g != nil {
 			delete(g.site, id) // exists before the body starts
 		}
+		return id
 	}
 	param(f.sig.Recv(), recvPH)
 	for i := range f.sig.Params().Len() {
-		param(f.sig.Params().At(i), ph("p", i))
+		id := param(f.sig.Params().At(i), ph("p", i))
+		if id != "" && i < len(args) && args[i] != "" {
+			f.learn(eq(id, args[i]))
+		}
 	}
 	for v := range f.sig.Results().Variables() {
 		if v.Name() != "" && f.clean(v) {
@@ -850,7 +875,12 @@ func (f *fn) graph(body *ast.BlockStmt) *graph {
 	if g := f.graphs[body]; g != nil {
 		return g
 	}
-	g := &graph{site: map[string]int{}, conds: map[ast.Expr]bool{}, skip: map[ast.Node]bool{}, marks: map[ast.Node]directive{}}
+	g := &graph{
+		site: map[string]int{}, conds: map[ast.Expr]bool{},
+		switchTag: map[ast.Expr]*ast.SwitchStmt{}, switchCase: map[ast.Expr]*ast.SwitchStmt{},
+		selectComm: map[ast.Stmt]*ast.CommClause{}, rangeFunc: map[*ast.RangeStmt]bool{}, inRangeFunc: map[*ast.ReturnStmt]*ast.RangeStmt{},
+		skip: map[ast.Node]bool{}, marks: map[ast.Node]directive{},
+	}
 	var undo []func()
 	var ds []directive
 	for _, d := range f.body {
@@ -912,18 +942,26 @@ func (f *fn) graph(body *ast.BlockStmt) *graph {
 						g.conds[e] = true
 					}
 				}
+			} else {
+				g.switchTag[n.Tag] = n
+				for _, cc := range n.Body.List {
+					for _, e := range cc.(*ast.CaseClause).List {
+						g.switchCase[e] = n
+					}
+				}
 			}
 		case *ast.TypeSwitchStmt:
 			clauses(n.Body)
 		case *ast.SelectStmt:
 			clauses(n.Body)
 			for _, cc := range n.Body.List {
-				switch comm := cc.(*ast.CommClause).Comm.(type) {
-				case *ast.AssignStmt:
-					g.skip[comm] = true
-					g.skip[comm.Lhs[0]] = true
-				case ast.Stmt:
-					g.skip[comm] = true
+				clause := cc.(*ast.CommClause)
+				if clause.Comm == nil {
+					continue
+				}
+				g.selectComm[clause.Comm] = clause
+				if as, ok := clause.Comm.(*ast.AssignStmt); ok {
+					g.skip[as.Lhs[0]] = true
 				}
 			}
 		case *ast.BlockStmt:
@@ -951,6 +989,21 @@ func (f *fn) graph(body *ast.BlockStmt) *graph {
 			}
 			if n.Value != nil {
 				g.skip[n.Value] = true
+			}
+			if typ := f.info.TypeOf(n.X); typ != nil {
+				switch typ.Underlying().(type) {
+				case *types.Signature, *types.Interface:
+					g.rangeFunc[n] = true
+					ast.Inspect(n.Body, func(m ast.Node) bool {
+						if _, ok := m.(*ast.FuncLit); ok {
+							return false
+						}
+						if ret, ok := m.(*ast.ReturnStmt); ok {
+							g.inRangeFunc[ret] = n
+						}
+						return true
+					})
+				}
 			}
 		}
 		return true
@@ -1034,7 +1087,10 @@ func (f *fn) run(g *graph, entry *state) {
 			}
 		}
 		out := j.join(ss)
-		for _, id := range ids(out.key()) {
+		for v, t := range out.env {
+			f.recordKind(t, v.Type())
+		}
+		for _, id := range out.allIDs() {
 			if strings.HasPrefix(id, idOpen+"φ"+j.at+".") {
 				g.site[id] = b
 			}
@@ -1094,8 +1150,24 @@ func (f *fn) run(g *graph, entry *state) {
 
 func (f *fn) block(g *graph, b *cfg.Block) []*state {
 	f.frame().block = int(b.Index)
+	if b.Kind == cfg.KindRangeDone {
+		if r, ok := b.Stmt.(*ast.RangeStmt); ok && g.rangeFunc[r] {
+			f.mayPanic(r.X.Pos(), "ranging over a function")
+			if f.holdsAny() {
+				f.report(r.Pos(), "ranging over a function isn't supported while permits are held")
+			}
+		}
+	}
 	if cc, ok := b.Stmt.(*ast.CommClause); ok && b.Kind == cfg.KindSelectCaseBody && cc.Comm != nil {
-		f.stmt(cc.Comm)
+		f.selectCase(cc.Comm)
+	}
+	if cc, ok := b.Stmt.(*ast.CaseClause); ok && b.Kind == cfg.KindSwitchCaseBody {
+		if v, ok := f.info.Implicits[cc].(*types.Var); ok && !isPtr(v.Type()) {
+			if op := f.op(v.Type(), "copy"); op != nil && op.Never {
+				f.report(cc.Pos(), "a %s must never be copied", f.checker.str(v.Type()))
+			}
+			f.copiedDefs(cc.Pos(), v.Type())
+		}
 	}
 	for i, n := range b.Nodes {
 		if d, ok := g.marks[n]; ok {
@@ -1108,10 +1180,34 @@ func (f *fn) block(g *graph, b *cfg.Block) []*state {
 			}
 			continue
 		}
+		if st, ok := n.(ast.Stmt); ok && g.selectComm[st] != nil {
+			f.selectPrep(st)
+			continue
+		}
 		if e, ok := n.(ast.Expr); ok {
 			if i == len(b.Nodes)-1 && g.conds[e] && len(b.Succs) == 2 {
 				t, e := f.cond(e)
 				return []*state{t, e}
+			}
+			if sw := g.switchCase[e]; sw != nil && i == len(b.Nodes)-1 && len(b.Succs) == 2 {
+				v := f.expr(e)
+				f.comparePanics(sw.Tag, e)
+				tag := f.st.env[f.switchVars[sw]]
+				if tag != "" && v != "" && f.simple(sw.Tag, e) {
+					t, fl := f.split(eq(tag, v))
+					return []*state{t, fl}
+				}
+				return []*state{f.st.clone(), f.st.clone()}
+			}
+			if sw := g.switchTag[e]; sw != nil {
+				t := f.named(f.expr(e), e, 0)
+				v := f.switchVars[sw]
+				if v == nil {
+					v = types.NewVar(sw.Pos(), f.pkg, "‹switch›", f.info.TypeOf(e))
+					f.switchVars[sw] = v
+				}
+				f.st.env[v] = t
+				continue
 			}
 			f.expr(e)
 			f.comparePanics(e, nil)
@@ -1221,8 +1317,7 @@ func (f *fn) stmt(n ast.Node) {
 		}
 		if n.Tok != token.ASSIGN && n.Tok != token.DEFINE {
 			op := token.Token(int(n.Tok) + int(token.ADD) - int(token.ADD_ASSIGN))
-			t := f.arith(op, n.Lhs[0], n.Rhs[0], n.TokPos)
-			f.assign(n.Lhs[0], t, nil, n.Pos())
+			f.compoundAssign(n.Lhs[0], op, n.Rhs[0], n.Pos(), n.TokPos)
 			return
 		}
 		f.assignAll(n.Lhs, n.Rhs, n.Pos())
@@ -1256,7 +1351,7 @@ func (f *fn) stmt(n ast.Node) {
 		if n.Tok == token.DEC {
 			op = token.SUB
 		}
-		f.assign(n.X, f.arith(op, n.X, nil, n.TokPos), nil, n.Pos())
+		f.compoundAssign(n.X, op, nil, n.Pos(), n.TokPos)
 
 	case *ast.SendStmt:
 		ch := f.expr(n.Chan)
@@ -1276,7 +1371,14 @@ func (f *fn) stmt(n ast.Node) {
 		f.deferCall(n.Call)
 	case *ast.GoStmt:
 		f.goCall(n.Call)
+	case *ast.TypeSwitchStmt:
 	case *ast.ReturnStmt:
+		if r := f.frame().g.inRangeFunc[n]; r != nil {
+			f.mayPanic(r.X.Pos(), "ranging over a function")
+			if f.holdsAny() {
+				f.report(r.Pos(), "ranging over a function isn't supported while permits are held")
+			}
+		}
 		f.ret(n)
 	case *ast.EmptyStmt:
 	default:
@@ -1304,16 +1406,121 @@ func isBlank(e ast.Expr) bool {
 	return ok && id.Name == "_"
 }
 
+func (f *fn) selectVar(st ast.Stmt) [2]*types.Var {
+	vs := f.selectVars[st]
+	if vs[0] == nil {
+		vs[0] = types.NewVar(st.Pos(), f.pkg, "‹selch›", types.Typ[types.Int])
+		vs[1] = types.NewVar(st.Pos()+1, f.pkg, "‹selval›", types.Typ[types.Int])
+		f.selectVars[st] = vs
+	}
+	return vs
+}
+
+func (f *fn) selectPrep(st ast.Stmt) {
+	vs := f.selectVar(st)
+	switch s := st.(type) {
+	case *ast.SendStmt:
+		ch := f.named(f.expr(s.Chan), s.Chan, 1)
+		ct := f.info.TypeOf(s.Chan)
+		v := f.named(f.coerce(f.expr(s.Value), s.Value, elemOf(ct)), s.Value, 0)
+		f.st.env[vs[0]] = ch
+		f.st.env[vs[1]] = v
+	case *ast.AssignStmt:
+		if len(s.Rhs) == 1 {
+			if u, ok := ast.Unparen(s.Rhs[0]).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+				ch := f.named(f.expr(u.X), u.X, 1)
+				f.st.env[vs[0]] = ch
+			}
+		}
+	case *ast.ExprStmt:
+		if u, ok := ast.Unparen(s.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+			ch := f.named(f.expr(u.X), u.X, 1)
+			f.st.env[vs[0]] = ch
+		}
+	}
+}
+
+func (f *fn) selectCase(st ast.Stmt) {
+	vs := f.selectVar(st)
+	switch s := st.(type) {
+	case *ast.SendStmt:
+		ch := f.st.env[vs[0]]
+		v := f.st.env[vs[1]]
+		ct := f.info.TypeOf(s.Chan)
+		if op := f.op(ct, "send"); op != nil {
+			b := binding{{valuePH, v}, {chanPH, ch}}
+			for _, cl := range op.Clauses {
+				for _, a := range cl.A {
+					f.take(b.assert(a), s.Pos(), "sending on "+src(s.Chan)+" requires")
+				}
+			}
+		}
+		f.mayPanic(s.Pos(), "sending on a channel that may be closed")
+	case *ast.AssignStmt:
+		if len(s.Rhs) == 1 {
+			if u, ok := ast.Unparen(s.Rhs[0]).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+				ch := f.st.env[vs[0]]
+				ct := f.info.TypeOf(u.X)
+				if len(s.Lhs) == 2 {
+					v, okTerm := f.fresh(u.Pos(), 0, src(u)), f.fresh(u.Pos(), 1, "ok")
+					f.receive(ct, ch, v, okTerm, u.Pos())
+					vals := []term{v, okTerm}
+					if !isBlank(s.Lhs[0]) {
+						vals[0] = f.coerceType(vals[0], u.Pos(), elemOf(ct), f.info.TypeOf(s.Lhs[0]), nil)
+					}
+					if !isBlank(s.Lhs[1]) {
+						vals[1] = f.coerceType(vals[1], u.Pos(), types.Typ[types.Bool], f.info.TypeOf(s.Lhs[1]), nil)
+					}
+					for i, l := range s.Lhs {
+						f.assign(l, vals[i], nil, s.Pos())
+					}
+				} else {
+					v := f.recvUnary(u, ch)
+					if !isBlank(s.Lhs[0]) {
+						v = f.coerceType(v, u.Pos(), elemOf(ct), f.info.TypeOf(s.Lhs[0]), nil)
+					}
+					f.assign(s.Lhs[0], v, nil, s.Pos())
+				}
+				if s.Tok == token.DEFINE {
+					for _, l := range s.Lhs {
+						f.declare(l)
+					}
+				}
+				return
+			}
+		}
+		f.stmt(s)
+	case *ast.ExprStmt:
+		if u, ok := ast.Unparen(s.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+			f.recvUnary(u, f.st.env[vs[0]])
+			return
+		}
+		f.stmt(s)
+	default:
+		f.stmt(st)
+	}
+}
+
 func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 	var vals []term
 	var from []ast.Expr
 	if len(rhs) == 1 && len(lhs) > 1 {
 		vals = f.tuple(rhs[0], len(lhs))
 		from = make([]ast.Expr, len(lhs))
+		if tup, ok := f.info.TypeOf(rhs[0]).(*types.Tuple); ok {
+			for i := range min(len(lhs), tup.Len()) {
+				if !isBlank(lhs[i]) {
+					vals[i] = f.coerceType(vals[i], rhs[0].Pos(), tup.At(i).Type(), f.info.TypeOf(lhs[i]), nil)
+				}
+			}
+		}
 	} else {
 		for i, r := range rhs {
 			t := f.expr(r)
-			if !isBlank(lhs[i]) {
+			if isBlank(lhs[i]) {
+				f.copied(r, f.info.TypeOf(r))
+				f.copiedDefs(r.Pos(), f.info.TypeOf(r))
+			} else {
 				t = f.coerce(t, r, f.info.TypeOf(lhs[i]))
 			}
 			vals = append(vals, t)
@@ -1323,6 +1530,60 @@ func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 	for i, l := range lhs {
 		f.assign(l, vals[i], from[i], pos)
 	}
+}
+
+func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos token.Pos) {
+	l = ast.Unparen(l)
+	evalRHS := func() term {
+		if rhs == nil {
+			return "c:1"
+		}
+		ty := f.expr(rhs)
+		f.arithPanics(op, l, rhs)
+		return ty
+	}
+	if _, ok := l.(*ast.Ident); ok {
+		tx := f.expr(l)
+		ty := evalRHS()
+		f.assign(l, f.arithTerms(op, l, tx, ty, opPos), nil, pos)
+		return
+	}
+	switch l := l.(type) {
+	case *ast.SelectorExpr:
+		if s := f.info.Selections[l]; s != nil {
+			base := f.expr(l.X)
+			tx := f.path(l, s, base, false)
+			ty := evalRHS()
+			f.arithTerms(op, l, tx, ty, opPos)
+			f.path(l, s, base, true)
+		} else {
+			tx := f.expr(l)
+			ty := evalRHS()
+			f.arithTerms(op, l, tx, ty, opPos)
+		}
+	case *ast.IndexExpr:
+		x, i := f.expr(l.X), f.expr(l.Index)
+		f.indexPanics(l, x, i, true)
+		ty := evalRHS()
+		f.arithTerms(op, l, "", ty, opPos)
+	case *ast.StarExpr:
+		x := f.expr(l.X)
+		f.deref(l.X, x)
+		f.access(l.X, x, f.info.TypeOf(l.X), l.Pos(), false)
+		ty := evalRHS()
+		f.arithTerms(op, l, "", ty, opPos)
+		f.access(l.X, x, f.info.TypeOf(l.X), l.Pos(), true)
+	default:
+		tx := f.expr(l)
+		ty := evalRHS()
+		f.arithTerms(op, l, tx, ty, opPos)
+	}
+	if v := f.root(l); f.clean(v) {
+		delete(f.st.env, v)
+		f.st.env[v] = f.fresh(l.Pos(), 0, v.Name())
+		return
+	}
+	f.overwrite(l, pos)
 }
 
 // assign stores the value named t, which may be "" for unknown.
@@ -1341,6 +1602,7 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 			delete(f.st.env, v)
 			t = f.fresh(id.Pos(), 0, id.Name)
 		}
+		f.recordKind(t, v.Type())
 		f.st.env[v] = t
 		return
 	}
@@ -1365,6 +1627,55 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	f.overwrite(l, pos)
 }
 
+func (c *checker) hasConst(t types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		prefix := typeKey(t) + "."
+		if prefix != "." {
+			for k := range c.consts {
+				if strings.HasPrefix(k, prefix) {
+					return t
+				}
+			}
+		}
+		for fd := range u.Fields() {
+			if found := c.hasConst(fd.Type()); found != nil {
+				return found
+			}
+		}
+	case *types.Array:
+		return c.hasConst(u.Elem())
+	}
+	return nil
+}
+
+func (c *checker) hasDefs(t types.Type) (types.Type, string) {
+	if t == nil || len(c.defs) == 0 {
+		return nil, ""
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		if k := typeKey(t); k != "" {
+			for _, d := range c.defs {
+				if strings.HasPrefix(d.Field, k+".") {
+					return t, d.Field[len(k)+1:]
+				}
+			}
+		}
+		for fd := range u.Fields() {
+			if st, field := c.hasDefs(fd.Type()); st != nil {
+				return st, field
+			}
+		}
+	case *types.Array:
+		return c.hasDefs(u.Elem())
+	}
+	return nil, ""
+}
+
 // overwrite rejects replacing a whole struct in shared memory if some of its
 // fields are supposed to be const.
 func (f *fn) overwrite(l ast.Expr, pos token.Pos) {
@@ -1377,15 +1688,8 @@ func (f *fn) overwrite(l ast.Expr, pos token.Pos) {
 			return
 		}
 	}
-	if _, ok := t.Underlying().(*types.Struct); !ok {
-		return
-	}
-	prefix := typeKey(t) + "."
-	for k := range f.consts {
-		if strings.HasPrefix(k, prefix) && prefix != "." {
-			f.report(pos, "overwriting a whole %s would change its const fields", f.checker.str(t))
-			return
-		}
+	if ct := f.hasConst(t); ct != nil {
+		f.report(pos, "overwriting a whole %s would change its const fields", f.checker.str(ct))
 	}
 }
 
@@ -1404,6 +1708,11 @@ func (f *fn) ret(n *ast.ReturnStmt) {
 		}
 	case len(n.Results) == 1 && res.Len() > 1:
 		vals = f.tuple(n.Results[0], res.Len())
+		if tup, ok := f.info.TypeOf(n.Results[0]).(*types.Tuple); ok {
+			for i := range min(res.Len(), tup.Len()) {
+				vals[i] = f.coerceType(vals[i], n.Results[0].Pos(), tup.At(i).Type(), res.At(i).Type(), nil)
+			}
+		}
 	default:
 		for i, r := range n.Results {
 			vals = append(vals, f.coerce(f.expr(r), r, res.At(i).Type()))
@@ -1460,12 +1769,13 @@ func (f *fn) finish(vals []term, pos token.Pos) {
 			todo = append(todo, cl)
 		}
 	}
-	f.settle(todo, b, pos)
+	splits := 256
+	f.settle(todo, b, pos, &splits)
 }
 
 // settle checks what the function provides, splitting into cases where a
 // condition isn't decided yet.
-func (f *fn) settle(todo []Clause, b binding, pos token.Pos) {
+func (f *fn) settle(todo []Clause, b binding, pos token.Pos, splits *int) {
 	if f.st.dead() {
 		return
 	}
@@ -1474,17 +1784,32 @@ func (f *fn) settle(todo []Clause, b binding, pos token.Pos) {
 		return
 	}
 	cl := todo[0]
+	conds := b.atoms(cl.If)
+	for _, c := range conds {
+		if f.st.entails(c.not()) {
+			f.settle(todo[1:], b, pos, splits)
+			return
+		}
+	}
 	st := f.st
 	yes := st.clone()
 	f.st = yes
-	for _, c := range b.atoms(cl.If) {
+	for _, c := range conds {
 		if !f.st.entails(c) {
+			if *splits <= 0 {
+				f.tooBig = true
+				return
+			}
+			*splits--
 			no := f.st.clone()
 			f.st = no
 			f.learn(c.not())
-			f.settle(todo[1:], b, pos)
+			f.settle(todo[1:], b, pos, splits)
 			f.st = yes
 			f.learn(c)
+			if f.st.dead() {
+				return
+			}
 		}
 	}
 	if f.st.dead() {
@@ -1505,11 +1830,15 @@ func (f *fn) settle(todo []Clause, b binding, pos token.Pos) {
 		}
 		who := f.name + " provides"
 		if len(cl.If) > 0 {
-			who = "when " + showAtom(cl.If[0], f.declared) + ", " + who
+			var parts []string
+			for _, c := range cl.If {
+				parts = append(parts, showAtom(c, f.declared))
+			}
+			who = "when " + strings.Join(parts, " && ") + ", " + who
 		}
 		f.take(a, pos, who)
 	}
-	f.settle(todo[1:], b, pos)
+	f.settle(todo[1:], b, pos, splits)
 }
 
 // returnBorrows checks that what was lent to the function is still there.
@@ -1529,7 +1858,12 @@ func (f *fn) returnBorrows(pos token.Pos, when string) {
 				continue // comparisons can't stop being true
 			}
 			if strings.HasPrefix(a.Token, readPrefix) {
-				delete(f.st.toks, mkTok(a.Token, a.Args)) // the lender never lost it
+				if t, why := f.lendable(a); why != "" {
+					f.report(pos, "%s was only borrowed and %s %s", f.str(a), strings.Replace(why, "isn't established here", "isn't held any more", 1), when)
+					delete(f.st.toks, t)
+				} else if t.name != "" {
+					delete(f.st.toks, t)
+				}
 				continue
 			}
 			if t, why := f.check(a); why != "" {
@@ -1568,7 +1902,20 @@ func (f *fn) runDefers(lvl int) {
 		if d.when != (Atom{}) {
 			f.learn(d.when)
 		}
-		f.perform(d.call, strings.Split(d.args, "\x00"), "defer")
+		args := strings.Split(d.args, "\x00")
+		f.perform(d.call, args, "defer")
+		if d.multi {
+			once := f.st.clone()
+			f.perform(d.call, args, "defer")
+			j := joiner{c: f.checker, at: fmt.Sprintf("d%d", d.call.Pos()), kill: func(string) bool { return false }, lost: func(s *state, t tok) {
+				old := f.st
+				f.st = s
+				f.report(d.call.Pos(), "%s is still held when its value goes out of reach here", f.tokStr(t))
+				f.st = old
+			}}
+			f.st = j.join([]*state{before, once, f.st})
+			continue
+		}
 		if d.when != (Atom{}) {
 			after := f.st
 			f.st = before
@@ -1576,7 +1923,12 @@ func (f *fn) runDefers(lvl int) {
 			before, f.st = f.st, after
 		}
 		if d.may || d.when != (Atom{}) {
-			j := joiner{c: f.checker, at: fmt.Sprintf("d%d", d.call.Pos()), kill: func(string) bool { return false }, lost: func(*state, tok) {}}
+			j := joiner{c: f.checker, at: fmt.Sprintf("d%d", d.call.Pos()), kill: func(string) bool { return false }, lost: func(s *state, t tok) {
+				old := f.st
+				f.st = s
+				f.report(d.call.Pos(), "%s is still held when its value goes out of reach here", f.tokStr(t))
+				f.st = old
+			}}
 			f.st = j.join([]*state{before, f.st})
 		}
 	}
@@ -1588,15 +1940,64 @@ func (f *fn) mayRecover(call *ast.CallExpr) bool {
 	}
 	switch o := typeutil.Callee(f.info, call).(type) {
 	case *types.Func:
+		if types.IsInterface(recvType(o)) {
+			return true
+		}
 		return f.recovers[funcKey(o)]
 	case *types.Builtin:
 		return o.Name() == "recover"
+	default:
+		if !f.info.Types[call.Fun].IsType() {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fn) mustRecover(d deferred) bool {
+	if d.may || d.multi || d.when != (Atom{}) {
+		return false
+	}
+	if b, ok := typeutil.Callee(f.info, d.call).(*types.Builtin); ok && b.Name() == "recover" {
+		return true
+	}
+	lit, ok := ast.Unparen(d.call.Fun).(*ast.FuncLit)
+	if !ok {
+		return false
+	}
+	return alwaysRecovers(f.info, lit.Body)
+}
+
+func alwaysRecovers(info *types.Info, body *ast.BlockStmt) bool {
+	for _, st := range body.List {
+		switch s := st.(type) {
+		case *ast.ExprStmt:
+			if call, ok := ast.Unparen(s.X).(*ast.CallExpr); ok {
+				if b, ok := typeutil.Callee(info, call).(*types.Builtin); ok && b.Name() == "recover" {
+					return true
+				}
+			}
+		case *ast.AssignStmt:
+			for _, r := range s.Rhs {
+				if call, ok := ast.Unparen(r).(*ast.CallExpr); ok {
+					if b, ok := typeutil.Callee(info, call).(*types.Builtin); ok && b.Name() == "recover" {
+						return true
+					}
+				}
+			}
+		case *ast.ReturnStmt:
+			return false
+		}
 	}
 	return false
 }
 
 // mayPanic checks the path on which the operation at pos panics.
 func (f *fn) mayPanic(pos token.Pos, why string) {
+	f.mayPanicKind(pos, why, true)
+}
+
+func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable bool) {
 	if f.st.dead() {
 		return
 	}
@@ -1608,15 +2009,22 @@ func (f *fn) mayPanic(pos token.Pos, why string) {
 	f.st = st.clone()
 	for lvl := len(f.frames) - 1; lvl >= 0; lvl-- {
 		f.frames = frames[:lvl+1]
-		stop := slices.ContainsFunc(f.st.defers[lvl], func(d deferred) bool { return f.mayRecover(d.call) })
+		mayRec := recoverable && slices.ContainsFunc(f.st.defers[lvl], func(d deferred) bool {
+			if d.when != (Atom{}) && f.st.entails(d.when.not()) {
+				return false
+			}
+			return f.mayRecover(d.call)
+		})
+		mustRec := recoverable && slices.ContainsFunc(f.st.defers[lvl], f.mustRecover)
 		f.runDefers(lvl)
-		if stop {
+		if mayRec {
+			saved := f.st.clone()
 			fr := f.frame()
 			f.finish(make([]term, fr.sig.Results().Len()), pos)
-			if fr.lit != nil {
+			if mustRec {
 				return
 			}
-			return
+			f.st = saved
 		}
 		if lvl > 0 {
 			f.st.defers = f.st.defers[:lvl]
@@ -1676,13 +2084,18 @@ func (f *fn) inline(lit *ast.FuncLit, args []term) []term {
 		return make([]term, sig.Results().Len())
 	}
 	at := fmt.Sprintf("x%d", lit.Pos())
-	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(*state, tok) {}}
+	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(s *state, t tok) {
+		old := f.st
+		f.st = s
+		f.report(lit.Pos(), "%s is still held when its value goes out of reach here", f.tokStr(t))
+		f.st = old
+	}}
 	if len(exits) == 1 {
 		f.st = exits[0]
 	} else {
 		f.st = j.join(exits)
 	}
-	for _, id := range ids(f.st.key()) {
+	for _, id := range f.st.allIDs() {
 		if strings.HasPrefix(id, idOpen+"φ"+at+".") {
 			for _, o := range outer {
 				o.g.site[id] = o.block
@@ -1711,7 +2124,7 @@ func (f *fn) results(lit *ast.FuncLit, sig *types.Signature) []*types.Var {
 
 // closure checks a literal that will run at some other time. It knows the
 // facts true now, and holds only the asserts in given.
-func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, name string) {
+func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term, name string) {
 	if !f.reporting {
 		return
 	}
@@ -1733,7 +2146,8 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, name string
 		}
 	}
 	maps.Copy(in.names, f.names)
-	in.start(lit.Body, given)
+	maps.Copy(in.intKinds, f.intKinds)
+	in.start(lit.Body, given, args)
 }
 
 // relevant reports whether anything in root could involve a contract. If not,

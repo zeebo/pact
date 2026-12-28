@@ -1,6 +1,7 @@
 package check
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,23 +79,44 @@ func (a Atom) not() Atom {
 	return le(a.B, a.A, -a.K-1)
 }
 
+func replaceInTerm(t, old, new string) string {
+	if isConst(t) {
+		return t
+	}
+	return strings.ReplaceAll(t, old, new)
+}
+
 func (a Atom) replace(old, new string) Atom {
-	a.A, a.B = strings.ReplaceAll(a.A, old, new), strings.ReplaceAll(a.B, old, new)
+	a.A, a.B = replaceInTerm(a.A, old, new), replaceInTerm(a.B, old, new)
 	if a.Op != "le" && a.B < a.A {
 		a.A, a.B = a.B, a.A
 	}
 	return a
 }
 
-func (a Atom) mentions(s string) bool { return strings.Contains(a.A, s) || strings.Contains(a.B, s) }
+func (a Atom) mentions(s string) bool {
+	return !isConst(a.A) && strings.Contains(a.A, s) || !isConst(a.B) && strings.Contains(a.B, s)
+}
+
+const distInf = int64(1) << 50
+
+type diffEdge struct {
+	u, v int
+	w    int64
+}
 
 // A theory is a set of known atoms, in a form that answers questions quickly.
 type theory struct {
-	ids  map[string]term // rewrite an id to a term
-	sub  [][2]term       // rewrite a field, where no id could be rewritten
-	ne   []Atom
-	le   []Atom
-	dead bool // the atoms contradict each other, so this path can't happen
+	ids   map[string]term // rewrite an id to a term
+	sub   [][2]term       // rewrite a field, where no id could be rewritten
+	ne    []Atom
+	le    []Atom
+	dead  bool // the atoms contradict each other, so this path can't happen
+	idx   map[term]int
+	n     int
+	apsp  []int64
+	edges []diffEdge
+	sssp  map[int][]int64
 }
 
 func newTheory(atoms map[Atom]bool) *theory {
@@ -144,16 +166,94 @@ func newTheory(atoms map[Atom]bool) *theory {
 		}
 	}
 	if !th.dead && len(th.le) > 0 {
-		for _, a := range th.le {
-			if d, ok := th.dist(a.A, a.B); ok && a.A == a.B && a.K < 0 || ok && d < 0 && a.A == a.B {
-				th.dead = true
-			}
-			if d, ok := th.dist(a.B, a.A); ok && d+a.K < 0 {
-				th.dead = true
-			}
-		}
+		th.buildGraph()
 	}
 	return th
+}
+
+func (th *theory) buildGraph() {
+	idx := map[term]int{zero: 0}
+	addNode := func(t term) int {
+		if i, ok := idx[t]; ok {
+			return i
+		}
+		i := len(idx)
+		idx[t] = i
+		return i
+	}
+	edges := make([]diffEdge, 0, len(th.le)*2)
+	for _, e := range th.le {
+		u, v := addNode(e.A), addNode(e.B)
+		edges = append(edges, diffEdge{u, v, e.K})
+	}
+	for t, i := range idx {
+		if c, ok := intConst(t); ok && t != zero {
+			edges = append(edges, diffEdge{i, 0, c}, diffEdge{0, i, -c})
+		}
+		if strings.HasPrefix(t, "len(") {
+			edges = append(edges, diffEdge{0, i, 0})
+		}
+	}
+	n := len(idx)
+	th.idx = idx
+	th.n = n
+	if n <= 128 {
+		d := make([]int64, n*n)
+		for i := range d {
+			d[i] = distInf
+		}
+		for i := range n {
+			d[i*n+i] = 0
+		}
+		for _, e := range edges {
+			if e.w < d[e.u*n+e.v] {
+				d[e.u*n+e.v] = e.w
+			}
+		}
+		for k := range n {
+			kn := k * n
+			for i := range n {
+				in := i * n
+				dik := d[in+k]
+				if dik >= distInf {
+					continue
+				}
+				for j := range n {
+					dkj := d[kn+j]
+					if dkj >= distInf {
+						continue
+					}
+					if s := dik + dkj; s < d[in+j] {
+						d[in+j] = s
+					}
+				}
+				if d[in+i] < 0 {
+					th.dead = true
+					return
+				}
+			}
+		}
+		th.apsp = d
+		return
+	}
+	th.edges = edges
+	pot := make([]int64, n)
+	for iter := range n {
+		changed := false
+		for _, e := range edges {
+			if pot[e.u]+e.w < pot[e.v] {
+				pot[e.v] = pot[e.u] + e.w
+				changed = true
+				if iter == n-1 {
+					th.dead = true
+					return
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 }
 
 func cmpAtom(a, b Atom) int {
@@ -166,16 +266,19 @@ func cmpAtom(a, b Atom) int {
 	if c := strings.Compare(a.Op, b.Op); c != 0 {
 		return c
 	}
-	return int(a.K - b.K)
+	return cmp.Compare(a.K, b.K)
 }
 
 func (th *theory) norm(t term) term {
+	if isConst(t) {
+		return t
+	}
 	for range 100 {
 		u := t
 		if len(th.ids) > 0 {
 			for _, id := range ids(u) {
 				if r, ok := th.ids[id]; ok {
-					u = strings.ReplaceAll(u, id, r)
+					u = replaceInTerm(u, id, r)
 				}
 			}
 		}
@@ -184,7 +287,8 @@ func (th *theory) norm(t term) term {
 				u = replaceTerm(u, s[0], s[1])
 			}
 		}
-		if u == t {
+		if u == t || isConst(u) {
+			t = u
 			break
 		}
 		t = u
@@ -194,6 +298,9 @@ func (th *theory) norm(t term) term {
 
 // replaceTerm replaces old in t where old is a whole subterm.
 func replaceTerm(t, old, new term) term {
+	if isConst(t) {
+		return t
+	}
 	if t == old {
 		return new
 	}
@@ -209,40 +316,90 @@ func replaceTerm(t, old, new term) term {
 	return t
 }
 
-// dist returns the least d proven such that a <= b + d.
-func (th *theory) dist(a, b term) (int64, bool) {
-	type node = term
-	best := map[node]int64{a: 0}
-	edges := th.le
-	nodes := map[term]bool{a: true, b: true, zero: true}
-	for _, e := range edges {
-		nodes[e.A], nodes[e.B] = true, true
+func (th *theory) distIdx(u, v int) (int64, bool) {
+	if u == v {
+		return 0, true
 	}
-	edges = slices.Clone(edges)
-	for n := range nodes {
-		if c, ok := intConst(n); ok && n != zero {
-			edges = append(edges, le(n, zero, c), le(zero, n, -c))
+	if th.apsp != nil {
+		d := th.apsp[u*th.n+v]
+		if d >= distInf {
+			return 0, false
 		}
-		if strings.HasPrefix(n, "len(") {
-			edges = append(edges, le(zero, n, 0))
-		}
+		return d, true
 	}
-	for range len(nodes) {
-		changed := false
-		for _, e := range edges {
-			if d, ok := best[e.A]; ok {
-				if old, ok := best[e.B]; !ok || d+e.K < old {
-					best[e.B] = d + e.K
+	if th.sssp == nil {
+		th.sssp = map[int][]int64{}
+	}
+	best, ok := th.sssp[u]
+	if !ok {
+		best = make([]int64, th.n)
+		for i := range best {
+			best[i] = distInf
+		}
+		best[u] = 0
+		for range th.n {
+			changed := false
+			for _, e := range th.edges {
+				if best[e.u] < distInf && best[e.u]+e.w < best[e.v] {
+					best[e.v] = best[e.u] + e.w
 					changed = true
 				}
 			}
+			if !changed {
+				break
+			}
 		}
-		if !changed {
-			break
+		th.sssp[u] = best
+	}
+	if best[v] >= distInf {
+		return 0, false
+	}
+	return best[v], true
+}
+
+// dist returns the least d proven such that a <= b + d.
+func (th *theory) dist(a, b term) (int64, bool) {
+	if a == b {
+		return 0, true
+	}
+	if th.idx == nil {
+		ca, okA := intConst(a)
+		if !okA {
+			return 0, false
+		}
+		if cb, okB := intConst(b); okB {
+			return ca - cb, true
+		}
+		if strings.HasPrefix(b, "len(") {
+			return ca, true
+		}
+		return 0, false
+	}
+	u, okU := th.idx[a]
+	var offA int64
+	if !okU {
+		ca, ok := intConst(a)
+		if !ok {
+			return 0, false
+		}
+		u, offA = 0, ca
+	}
+	v, okV := th.idx[b]
+	var offB int64
+	if !okV {
+		if cb, ok := intConst(b); ok {
+			v, offB = 0, -cb
+		} else if strings.HasPrefix(b, "len(") {
+			v, offB = 0, 0
+		} else {
+			return 0, false
 		}
 	}
-	d, ok := best[b]
-	return d, ok
+	d, ok := th.distIdx(u, v)
+	if !ok {
+		return 0, false
+	}
+	return offA + d + offB, true
 }
 
 func (th *theory) entails(g Atom) bool {

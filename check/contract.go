@@ -1,13 +1,14 @@
 package check
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"go/types"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,11 +30,57 @@ const Own = preludePath + ".Own"
 
 const readPrefix = "read " // marks the read-only version of a permit
 
+const (
+	maskNil uint8 = 1 << iota
+	maskInt
+	maskFloat
+	maskComplex
+	maskString
+	maskBool
+)
+
+func typeMask(t types.Type) uint8 {
+	if t == nil {
+		return 0
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature, *types.Interface:
+		return maskNil
+	case *types.Basic:
+		var m uint8
+		if u.Info()&types.IsInteger != 0 {
+			m |= maskInt
+		}
+		if u.Info()&types.IsFloat != 0 {
+			m |= maskFloat
+		}
+		if u.Info()&types.IsComplex != 0 {
+			m |= maskComplex
+		}
+		if u.Info()&types.IsString != 0 {
+			m |= maskString
+		}
+		if u.Info()&types.IsBoolean != 0 {
+			m |= maskBool
+		}
+		if u.Kind() == types.UntypedNil {
+			m |= maskNil
+		}
+		return m
+	}
+	return 0
+}
+
+func canonType(t types.Type) string {
+	return types.TypeString(types.Unalias(t), (*types.Package).Path)
+}
+
 type TokenDecl struct {
 	Key    string // pkgpath.Name
 	Kind   string
 	Params []string // their types
 	Loose  []bool   // the parameter has interface type, so accept anything
+	Masks  []uint8
 	Def    []Assert // for a predicate, what it stands for, over ‹p0›, ‹p1›...
 }
 
@@ -60,9 +107,158 @@ type Clause struct {
 	From    string // the package that wrote it
 }
 
+func assertEqual(a, b Assert) bool {
+	return a.Token == b.Token && a.Place == b.Place &&
+		slices.Equal(a.Args, b.Args) &&
+		slices.Equal(a.Cmp, b.Cmp) &&
+		slices.EqualFunc(a.Or, b.Or, assertEqual)
+}
+
+func writeAssertKey(b *strings.Builder, a Assert) {
+	b.WriteString("A(")
+	b.WriteString(strconv.Quote(a.Token))
+	b.WriteByte(',')
+	b.WriteString(strconv.Quote(a.Place))
+	b.WriteString(",[")
+	for i, arg := range a.Args {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Quote(arg))
+	}
+	b.WriteString("],[")
+	for i, c := range a.Cmp {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAtomKey(b, c)
+	}
+	b.WriteString("],[")
+	for i, o := range a.Or {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAssertKey(b, o)
+	}
+	b.WriteString("])")
+}
+
+func writeAtomKey(b *strings.Builder, a Atom) {
+	b.WriteString(a.Op)
+	b.WriteByte('(')
+	b.WriteString(strconv.Quote(a.A))
+	b.WriteByte(',')
+	b.WriteString(strconv.Quote(a.B))
+	b.WriteByte(',')
+	b.WriteString(strconv.FormatInt(a.K, 10))
+	b.WriteByte(')')
+}
+
+func assertCondKey(a Assert, cond []Atom) string {
+	var b strings.Builder
+	writeAssertKey(&b, a)
+	b.WriteString("|[")
+	for i, c := range cond {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAtomKey(&b, c)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func clauseKey(cl Clause) string {
+	var b strings.Builder
+	b.WriteString(strconv.Quote(cl.From))
+	b.WriteByte('|')
+	b.WriteString(cl.Verb)
+	b.WriteByte('|')
+	b.WriteString(cl.Op)
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(cl.Param))
+	b.WriteString("|[")
+	for i, a := range cl.A {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAssertKey(&b, a)
+	}
+	b.WriteString("]|[")
+	for i, c := range cl.If {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAtomKey(&b, c)
+	}
+	b.WriteByte(']')
+	if cl.Assumed {
+		b.WriteString("|1")
+	}
+	return b.String()
+}
+
 func (cl Clause) same(o Clause) bool {
-	cl.From, o.From, cl.Assumed, o.Assumed = "", "", false, false
-	return fmt.Sprint(cl) == fmt.Sprint(o)
+	return cl.Verb == o.Verb && cl.Op == o.Op && cl.Param == o.Param &&
+		slices.EqualFunc(cl.A, o.A, assertEqual) &&
+		slices.Equal(cl.If, o.If)
+}
+
+func clauseEqual(a, b Clause) bool {
+	return a.same(b) && a.Assumed == b.Assumed && a.From == b.From
+}
+
+func tokenDeclEqual(a, b TokenDecl) bool {
+	return a.Key == b.Key && a.Kind == b.Kind &&
+		slices.Equal(a.Params, b.Params) &&
+		slices.Equal(a.Loose, b.Loose) &&
+		slices.Equal(a.Masks, b.Masks) &&
+		slices.EqualFunc(a.Def, b.Def, assertEqual)
+}
+
+func defEqual(a, b Def) bool {
+	return a.Token == b.Token && a.Field == b.Field && slices.EqualFunc(a.A, b.A, assertEqual)
+}
+
+func typeOpEqual(a, b TypeOp) bool {
+	return a.Never == b.Never && slices.EqualFunc(a.Clauses, b.Clauses, clauseEqual)
+}
+
+func ruleEqual(a, b Rule) bool {
+	return a.Becomes == b.Becomes && assertEqual(a.Then, b.Then) && slices.EqualFunc(a.If, b.If, assertEqual)
+}
+
+func clauseMentions(cl Clause, s string) bool {
+	for _, a := range cl.A {
+		if assertMentions(a, s) {
+			return true
+		}
+	}
+	for _, c := range cl.If {
+		if c.mentions(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertMentions(a Assert, s string) bool {
+	for _, arg := range a.Args {
+		if !isConst(arg) && strings.Contains(arg, s) {
+			return true
+		}
+	}
+	for _, c := range a.Cmp {
+		if c.mentions(s) {
+			return true
+		}
+	}
+	for _, o := range a.Or {
+		if assertMentions(o, s) {
+			return true
+		}
+	}
+	return false
 }
 
 type Contract struct {
@@ -89,30 +285,38 @@ func (c *Contract) never(param int, op string) bool {
 // different packages can't contradict each other, because a package may only
 // speak about its own tokens.
 func (c *Contract) merge(o *Contract) *Contract {
-	if c == nil {
-		return o
+	if c == nil && o == nil {
+		return nil
 	}
-	if o == nil {
-		return c
-	}
-	out := &Contract{Clauses: slices.Clone(c.Clauses)}
-	for _, cl := range o.Clauses {
-		if i := slices.IndexFunc(out.Clauses, cl.same); i < 0 {
-			out.Clauses = append(out.Clauses, cl)
-		} else if out.Clauses[i].Assumed && !cl.Assumed {
-			out.Clauses[i] = cl // a contract asks more than an assumption
+	out := &Contract{}
+	add := func(src *Contract) {
+		if src == nil {
+			return
+		}
+		for _, cl := range src.Clauses {
+			if i := slices.IndexFunc(out.Clauses, cl.same); i < 0 {
+				out.Clauses = append(out.Clauses, cl)
+			} else if out.Clauses[i].Assumed && !cl.Assumed {
+				out.Clauses[i] = cl // a contract asks more than an assumption
+			}
+		}
+		for _, f := range src.Fns {
+			if have := out.fn(f.Param); have != nil {
+				*have = *have.merge(&f.C[0])
+			} else {
+				m := (&Contract{}).merge(&f.C[0])
+				out.Fns = append(out.Fns, FnSpec{f.Param, []Contract{*m}})
+			}
 		}
 	}
+	add(c)
+	add(o)
 	slices.SortStableFunc(out.Clauses, func(a, b Clause) int {
-		return strings.Compare(a.From+a.Verb+fmt.Sprint(a), b.From+b.Verb+fmt.Sprint(b))
+		return strings.Compare(clauseKey(a), clauseKey(b))
 	})
-	for _, f := range append(slices.Clone(c.Fns), o.Fns...) {
-		if have := out.fn(f.Param); have != nil {
-			*have = *have.merge(&f.C[0])
-		} else {
-			out.Fns = append(out.Fns, FnSpec{f.Param, []Contract{f.C[0]}})
-		}
-	}
+	slices.SortStableFunc(out.Fns, func(a, b FnSpec) int {
+		return cmp.Compare(a.Param, b.Param)
+	})
 	return out
 }
 
@@ -136,7 +340,7 @@ func (c *Contract) fn(i int) *Contract {
 func (a Assert) replace(old, new string) Assert {
 	b := Assert{Token: a.Token, Place: a.Place}
 	for _, x := range a.Args {
-		b.Args = append(b.Args, strings.ReplaceAll(x, old, new))
+		b.Args = append(b.Args, replaceInTerm(x, old, new))
 	}
 	for _, x := range a.Cmp {
 		b.Cmp = append(b.Cmp, x.replace(old, new))
@@ -150,19 +354,61 @@ func (a Assert) replace(old, new string) Assert {
 // A binding maps placeholders to terms.
 type binding [][2]string
 
-func (b binding) assert(a Assert) Assert {
+func (b binding) replacer() *strings.Replacer {
+	if len(b) == 0 {
+		return nil
+	}
+	pairs := make([]string, 0, len(b)*2)
 	for _, p := range b {
-		a = a.replace(p[0], p[1])
+		pairs = append(pairs, p[0], p[1])
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func (b binding) term(t term, r *strings.Replacer) term {
+	if r == nil || isConst(t) {
+		return t
+	}
+	return r.Replace(t)
+}
+
+func (b binding) applyAtom(a Atom, r *strings.Replacer) Atom {
+	if r == nil {
+		return a
+	}
+	a.A, a.B = b.term(a.A, r), b.term(a.B, r)
+	if a.Op != "le" && a.B < a.A {
+		a.A, a.B = a.B, a.A
 	}
 	return a
 }
 
+func (b binding) applyAssert(a Assert, r *strings.Replacer) Assert {
+	if r == nil {
+		return a
+	}
+	out := Assert{Token: a.Token, Place: a.Place}
+	for _, x := range a.Args {
+		out.Args = append(out.Args, b.term(x, r))
+	}
+	for _, x := range a.Cmp {
+		out.Cmp = append(out.Cmp, b.applyAtom(x, r))
+	}
+	for _, x := range a.Or {
+		out.Or = append(out.Or, b.applyAssert(x, r))
+	}
+	return out
+}
+
+func (b binding) assert(a Assert) Assert {
+	return b.applyAssert(a, b.replacer())
+}
+
 func (b binding) atoms(as []Atom) []Atom {
+	r := b.replacer()
 	out := slices.Clone(as)
-	for _, p := range b {
-		for i := range out {
-			out[i] = out[i].replace(p[0], p[1])
-		}
+	for i := range out {
+		out[i] = b.applyAtom(out[i], r)
 	}
 	return out
 }
@@ -192,7 +438,7 @@ type compiler struct {
 // declared function and "a" for the contract of a function parameter.
 func sigLookup(sig *types.Signature, pre, res string) func(string) (symbol, bool) {
 	return func(name string) (symbol, bool) {
-		if r := sig.Recv(); r != nil && (name == "recv" || name == r.Name()) {
+		if r := sig.Recv(); r != nil && (name == "recv" || name != "" && name != "_" && name == r.Name()) {
 			return symbol{t: recvPH, typ: r.Type()}, true
 		}
 		for _, g := range []struct {
@@ -201,7 +447,7 @@ func sigLookup(sig *types.Signature, pre, res string) func(string) (symbol, bool
 		}{{sig.Params(), pre, "arg"}, {sig.Results(), res, "result"}} {
 			for i := range g.t.Len() {
 				v := g.t.At(i)
-				if v.Name() == name && name != "_" || name == g.auto+strconv.Itoa(i) {
+				if name != "" && name != "_" && v.Name() == name || name == g.auto+strconv.Itoa(i) {
 					return symbol{t: ph(g.pre, i), typ: v.Type()}, true
 				}
 			}
@@ -212,13 +458,36 @@ func sigLookup(sig *types.Signature, pre, res string) func(string) (symbol, bool
 
 func (k *compiler) constant(name string) (symbol, bool) {
 	switch name {
-	case "nil", "true", "false":
-		return symbol{t: name}, true
+	case "nil":
+		return symbol{t: name, typ: types.Typ[types.UntypedNil]}, true
+	case "true", "false":
+		return symbol{t: name, typ: types.Typ[types.UntypedBool]}, true
 	}
 	if c, ok := k.c.pkg.Scope().Lookup(name).(*types.Const); ok {
 		return symbol{t: constTerm(c.Val()), typ: c.Type()}, true
 	}
+	for _, p := range k.dotImports() {
+		if c, ok := p.Scope().Lookup(name).(*types.Const); ok {
+			return symbol{t: constTerm(c.Val()), typ: c.Type()}, true
+		}
+	}
 	return symbol{}, false
+}
+
+func litType(kind token.Token) types.Type {
+	switch kind {
+	case token.INT:
+		return types.Typ[types.UntypedInt]
+	case token.FLOAT:
+		return types.Typ[types.UntypedFloat]
+	case token.IMAG:
+		return types.Typ[types.UntypedComplex]
+	case token.CHAR:
+		return types.Typ[types.UntypedRune]
+	case token.STRING:
+		return types.Typ[types.UntypedString]
+	}
+	return nil
 }
 
 func constTerm(v constant.Value) term {
@@ -240,8 +509,25 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 		if id, ok := ast.Unparen(e.X).(*ast.Ident); ok && e.Op == token.AND && k.addr != nil {
 			return k.addr(id.Name)
 		}
+		if e.Op == token.SUB || e.Op == token.ADD {
+			if lit, ok := ast.Unparen(e.X).(*ast.BasicLit); ok && (lit.Kind == token.INT || lit.Kind == token.FLOAT) {
+				v := constant.MakeFromLiteral(lit.Value, lit.Kind, 0)
+				if e.Op == token.SUB {
+					v = constant.UnaryOp(token.SUB, v, 0)
+				}
+				return symbol{t: constTerm(v), typ: litType(lit.Kind)}, nil
+			}
+			if s, err := k.term(e.X); err == nil {
+				if c, ok := intConst(s.t); ok {
+					if e.Op == token.SUB {
+						c = -c
+					}
+					return symbol{t: constTerm(constant.MakeInt64(c)), typ: s.typ}, nil
+				}
+			}
+		}
 	case *ast.BasicLit:
-		return symbol{t: constTerm(constant.MakeFromLiteral(e.Value, e.Kind, 0))}, nil
+		return symbol{t: constTerm(constant.MakeFromLiteral(e.Value, e.Kind, 0)), typ: litType(e.Kind)}, nil
 	case *ast.Ident:
 		if s, err := k.lookup(e.Name); err == nil {
 			return s, nil
@@ -360,7 +646,31 @@ func (k *compiler) pkg(name string) *types.Package {
 	return k.c.side[name] // contracts that apply everywhere need no import
 }
 
+func (k *compiler) dotImports() []*types.Package {
+	var out []*types.Package
+	for _, f := range k.c.files {
+		if f.FileStart > k.pos || k.pos >= f.FileEnd {
+			continue
+		}
+		for _, imp := range f.Imports {
+			if imp.Name == nil || imp.Name.Name != "." {
+				continue
+			}
+			path, _ := strconv.Unquote(imp.Path.Value)
+			for _, p := range k.c.pkg.Imports() {
+				if p.Path() == path {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func (k *compiler) imported(name string) *types.Package {
+	if name == "_" || name == "." {
+		return nil
+	}
 	for _, f := range k.c.files {
 		if f.FileStart > k.pos || k.pos >= f.FileEnd {
 			continue
@@ -431,13 +741,26 @@ func (k *compiler) atom(e ast.Expr) (Atom, error) {
 			if d != 0 {
 				return Atom{}, fmt.Errorf("== and != don't take + or -")
 			}
+			if err := comparableTypes(a.typ, b.typ); err != nil {
+				return Atom{}, err
+			}
 			if e.Op == token.EQL {
 				return eq(a.t, b.t), nil
 			}
 			return ne(a.t, b.t), nil
 		}
-		if a.typ != nil && b.typ != nil && !types.Identical(a.typ, b.typ) {
-			return Atom{}, fmt.Errorf("can't order different types")
+		if a.typ != nil && b.typ != nil {
+			aUntyped := isUntyped(a.typ)
+			bUntyped := isUntyped(b.typ)
+			if !aUntyped && !bUntyped && !types.Identical(a.typ, b.typ) {
+				return Atom{}, fmt.Errorf("can't order different types")
+			}
+			if aUntyped && !bUntyped && !types.AssignableTo(a.typ, b.typ) {
+				return Atom{}, fmt.Errorf("can't order different types")
+			}
+			if bUntyped && !aUntyped && !types.AssignableTo(b.typ, a.typ) {
+				return Atom{}, fmt.Errorf("can't order different types")
+			}
 		}
 		for _, s := range []symbol{a, b} {
 			if s.typ != nil {
@@ -476,18 +799,170 @@ func under(t types.Type) types.Type {
 	return t.Underlying()
 }
 
+func isUntyped(t types.Type) bool {
+	b, ok := t.(*types.Basic)
+	return ok && b.Info()&types.IsUntyped != 0
+}
+
+func comparableTypes(a, b types.Type) error {
+	if a == nil || b == nil {
+		return nil
+	}
+	if a == types.Typ[types.UntypedNil] {
+		if b == types.Typ[types.UntypedNil] || typeMask(b)&maskNil != 0 {
+			return nil
+		}
+		return fmt.Errorf("can't compare %s to nil", b)
+	}
+	if b == types.Typ[types.UntypedNil] {
+		if typeMask(a)&maskNil != 0 {
+			return nil
+		}
+		return fmt.Errorf("can't compare %s to nil", a)
+	}
+	if types.AssignableTo(a, b) || types.AssignableTo(b, a) {
+		return nil
+	}
+	return fmt.Errorf("can't compare %s and %s", a, b)
+}
+
+type lexTok struct {
+	off int
+	end int
+	tok token.Token
+	lit string
+}
+
+func lexDirective(src string) []lexTok {
+	fset := token.NewFileSet()
+	file := fset.AddFile("", fset.Base(), len(src))
+	var s scanner.Scanner
+	s.Init(file, []byte(src), func(token.Position, string) {}, scanner.ScanComments)
+	var toks []lexTok
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		off := file.Offset(pos)
+		end := off + len(lit)
+		if lit == "" {
+			end = off + len(tok.String())
+		}
+		if end > len(src) {
+			end = len(src)
+		}
+		toks = append(toks, lexTok{off: off, end: end, tok: tok, lit: lit})
+	}
+	return toks
+}
+
+func stripLineComment(s string) string {
+	for _, t := range lexDirective(s) {
+		if t.tok == token.COMMENT && strings.HasPrefix(t.lit, "//") {
+			return s[:t.off]
+		}
+	}
+	return s
+}
+
+func cutWord(s string) (string, string) {
+	s = strings.TrimSpace(s)
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
+		return s, ""
+	}
+	return s[:i], strings.TrimSpace(s[i:])
+}
+
+func splitKeyword(s, kw string, last bool) (string, string, bool) {
+	toks := lexDirective(s)
+	depth := 0
+	found := -1
+	for i, t := range toks {
+		switch t.tok {
+		case token.LPAREN, token.LBRACK, token.LBRACE:
+			depth++
+		case token.RPAREN, token.RBRACK, token.RBRACE:
+			if depth > 0 {
+				depth--
+			}
+		case token.IDENT, token.IF:
+			if depth == 0 && (t.lit == kw || (t.tok == token.IF && kw == "if")) {
+				found = i
+				if !last {
+					return strings.TrimSpace(s[:t.off]), strings.TrimSpace(s[t.end:]), true
+				}
+			}
+		}
+	}
+	if found >= 0 {
+		t := toks[found]
+		return strings.TrimSpace(s[:t.off]), strings.TrimSpace(s[t.end:]), true
+	}
+	return s, "", false
+}
+
+func splitTopCommas(s string) []string {
+	toks := lexDirective(s)
+	depth := 0
+	var out []string
+	start := 0
+	for _, t := range toks {
+		switch t.tok {
+		case token.LPAREN, token.LBRACK, token.LBRACE:
+			depth++
+		case token.RPAREN, token.RBRACK, token.RBRACE:
+			if depth > 0 {
+				depth--
+			}
+		case token.COMMA:
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(s[start:t.off]))
+				start = t.end
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+func rewriteDirectiveExpr(s string) string {
+	toks := lexDirective(s)
+	var b strings.Builder
+	cur := 0
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if t.tok == token.IDENT && t.lit == "or" {
+			b.WriteString(s[cur:t.off])
+			b.WriteString("||")
+			cur = t.end
+			continue
+		}
+		if t.tok == token.IDENT && t.lit == "read" && i+1 < len(toks) && toks[i+1].tok == token.IDENT {
+			j := i + 1
+			for j+2 < len(toks) && toks[j+1].tok == token.PERIOD && toks[j+2].tok == token.IDENT {
+				j += 2
+			}
+			if j+1 < len(toks) && toks[j+1].tok == token.LPAREN {
+				b.WriteString(s[cur:t.off])
+				b.WriteString("ʀ.")
+				cur = toks[i+1].off
+			}
+		}
+	}
+	b.WriteString(s[cur:])
+	return b.String()
+}
+
 // asserts compiles a conjunction.
 func (k *compiler) asserts(text string) ([]Assert, error) {
-	text = strings.ReplaceAll(text, " or ", " || ")
-	e, err := parser.ParseExpr(readWord.ReplaceAllString(text, "ʀ.$1"))
+	e, err := parser.ParseExpr(rewriteDirectiveExpr(text))
 	if err != nil {
 		return nil, fmt.Errorf("can't parse %q", text)
 	}
 	return k.conj(e)
 }
-
-// "read Own(x)" isn't Go syntax, so it is parsed as "ʀ.Own(x)".
-var readWord = regexp.MustCompile(`\bread\s+([\pL_][\pL\pN_.]*\()`)
 
 func cutRead(fun ast.Expr) (ast.Expr, bool) {
 	sel, ok := fun.(*ast.SelectorExpr)
@@ -609,6 +1084,11 @@ func (k *compiler) resolve(fun ast.Expr) *TokenDecl {
 		if d := k.c.tokens[k.c.pkg.Path()+"."+f.Name]; d != nil {
 			return d
 		}
+		for _, p := range k.dotImports() {
+			if d := k.c.tokens[p.Path()+"."+f.Name]; d != nil {
+				return d
+			}
+		}
 		return k.c.tokens[preludePath+"."+f.Name]
 	case *ast.SelectorExpr:
 		if id, ok := f.X.(*ast.Ident); ok {
@@ -629,9 +1109,33 @@ func (c *checker) fits(s symbol, d *TokenDecl, i int, free bool) error {
 		return nil
 	}
 	if d.Loose[i] || s.typ == nil {
-		return nil // anything goes, or an untyped constant
+		return nil // anything goes, or a pattern variable
 	}
-	if want, got := d.Params[i], types.TypeString(s.typ, (*types.Package).Path); got != want {
+	if b, ok := s.typ.(*types.Basic); ok && b.Info()&types.IsUntyped != 0 {
+		if i < len(d.Masks) {
+			m := d.Masks[i]
+			var okMask bool
+			switch b.Kind() {
+			case types.UntypedNil:
+				okMask = m&maskNil != 0
+			case types.UntypedBool:
+				okMask = m&maskBool != 0
+			case types.UntypedInt, types.UntypedRune:
+				okMask = m&(maskInt|maskFloat|maskComplex) != 0
+			case types.UntypedFloat:
+				okMask = m&(maskFloat|maskComplex) != 0
+			case types.UntypedComplex:
+				okMask = m&maskComplex != 0
+			case types.UntypedString:
+				okMask = m&maskString != 0
+			}
+			if !okMask {
+				return fmt.Errorf("has type %s, but the token wants %s", b.Name(), d.Params[i])
+			}
+		}
+		return nil
+	}
+	if want, got := d.Params[i], canonType(s.typ); got != want {
 		return fmt.Errorf("has type %s, but the token wants %s", got, want)
 	}
 	return nil
@@ -674,26 +1178,39 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		ct.Clauses = append(ct.Clauses, Clause{Verb: verb, Assumed: assume, From: from})
 		return nil
 	case "noescape", "never":
+		if strings.TrimSpace(text) == "" {
+			return fmt.Errorf("%s needs something after it", verb)
+		}
 		if verb == "noescape" {
-			for name := range strings.SplitSeq(text, ",") {
-				p := strings.TrimSpace(name)
-				if err := k.clause(ct, "never", "store("+p+"), return("+p+"), go("+p+")", assume, sig); err != nil {
+			for _, name := range splitTopCommas(text) {
+				if name == "" || name == "_" {
+					return fmt.Errorf("no parameter named %q", name)
+				}
+				if err := k.clause(ct, "never", "store("+name+"), return("+name+"), go("+name+")", assume, sig); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
-		for item := range strings.SplitSeq(text, ",") {
-			op, name, ok := strings.Cut(strings.TrimSuffix(strings.TrimSpace(item), ")"), "(")
+		for _, item := range splitTopCommas(text) {
+			if !strings.HasSuffix(item, ")") {
+				return fmt.Errorf("want never op(param), where op is one of %s", strings.Join(neverOps, ", "))
+			}
+			op, name, ok := strings.Cut(strings.TrimSuffix(item, ")"), "(")
+			op, name = strings.TrimSpace(op), strings.TrimSpace(name)
 			if !ok || !slices.Contains(neverOps, op) {
 				return fmt.Errorf("want never op(param), where op is one of %s", strings.Join(neverOps, ", "))
 			}
+			if name == "" || name == "_" {
+				return fmt.Errorf("no parameter named %q", name)
+			}
 			i := noParam
-			if r := sig.Recv(); r != nil && (name == "recv" || name == r.Name()) {
+			if r := sig.Recv(); r != nil && (name == "recv" || r.Name() != "" && r.Name() != "_" && name == r.Name()) {
 				i = -1
 			}
 			for n := range sig.Params().Len() {
-				if sig.Params().At(n).Name() == name || "arg"+strconv.Itoa(n) == name {
+				pn := sig.Params().At(n).Name()
+				if pn != "" && pn != "_" && pn == name || "arg"+strconv.Itoa(n) == name {
 					i = n
 				}
 			}
@@ -704,8 +1221,11 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		}
 		return nil
 	case "fn":
-		name, rest, _ := strings.Cut(text, " ")
-		inner, rest, _ := strings.Cut(strings.TrimSpace(rest), " ")
+		name, rest := cutWord(text)
+		inner, rest := cutWord(rest)
+		if name == "" || name == "_" {
+			return fmt.Errorf("no parameter named %q", name)
+		}
 		for i := range sig.Params().Len() {
 			p := sig.Params().At(i)
 			if p.Name() != name && "arg"+strconv.Itoa(i) != name {
@@ -730,7 +1250,7 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 			if inner == "fn" {
 				return fmt.Errorf("function parameters can't nest")
 			}
-			return k2.clause(spec, inner, strings.TrimSpace(rest), false, fs)
+			return k2.clause(spec, inner, rest, false, fs)
 		}
 		return fmt.Errorf("no parameter named %q", name)
 	case "requires", "provides", "always", "borrows", "reads", "writes":
@@ -742,12 +1262,12 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 	}
 	cl := Clause{Verb: verb, Assumed: assume, From: from}
 	if verb == "reads" || verb == "writes" {
-		for name := range strings.SplitSeq(text, ",") {
+		for _, name := range splitTopCommas(text) {
 			read := ""
 			if verb == "reads" {
 				read = "read "
 			}
-			a, err := k.asserts(read + "Own(" + strings.TrimSpace(name) + ")")
+			a, err := k.asserts(read + "Own(" + name + ")")
 			if err != nil {
 				return err
 			}
@@ -757,11 +1277,11 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		ct.Clauses = append(ct.Clauses, cl)
 		return nil
 	}
-	if i := strings.LastIndex(text, " if "); i >= 0 {
+	if body, cond, ok := splitKeyword(text, "if", true); ok {
 		if verb != "provides" {
 			return fmt.Errorf("only provides can have a condition")
 		}
-		as, err := k.asserts(text[i+4:])
+		as, err := k.asserts(cond)
 		if err != nil {
 			return err
 		}
@@ -771,7 +1291,8 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 			}
 			cl.If = append(cl.If, a.Cmp[0])
 		}
-		text = text[:i]
+		slices.SortFunc(cl.If, cmpAtom)
+		text = body
 	}
 	as, err := k.asserts(text)
 	if err != nil {
@@ -789,7 +1310,7 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 	if verb == "always" && mentionsResult(as) {
 		return fmt.Errorf("always can't mention a result, because a panic returns none")
 	}
-	if verb != "provides" && strings.Contains(fmt.Sprint(as), idOpen+"r") && mentionsResult(as) {
+	if verb != "provides" && mentionsResult(as) {
 		return fmt.Errorf("%s can't mention a result", verb)
 	}
 	ct.Clauses = append(ct.Clauses, cl)
@@ -800,14 +1321,52 @@ var neverOps = []string{"store", "return", "go", "addr", "copy", "write"}
 
 const noParam = -2
 
-func mentionsResult(as []Assert) bool {
-	s := fmt.Sprint(as)
-	for i := range 10 {
-		if strings.Contains(s, ph("r", i)) {
+func isResultPlaceholder(id string) bool {
+	if !strings.HasPrefix(id, idOpen) || !strings.HasSuffix(id, idClose) {
+		return false
+	}
+	inner := id[len(idOpen) : len(id)-len(idClose)]
+	if len(inner) < 2 || inner[0] != 'r' && inner[0] != 'b' {
+		return false
+	}
+	for i := 1; i < len(inner); i++ {
+		if inner[i] < '0' || inner[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func termMentionsResult(t term) bool {
+	for _, id := range ids(t) {
+		if isResultPlaceholder(id) {
 			return true
 		}
 	}
 	return false
+}
+
+func assertMentionsResult(a Assert) bool {
+	for _, arg := range a.Args {
+		if termMentionsResult(arg) {
+			return true
+		}
+	}
+	for _, c := range a.Cmp {
+		if termMentionsResult(c.A) || termMentionsResult(c.B) {
+			return true
+		}
+	}
+	for _, o := range a.Or {
+		if assertMentionsResult(o) {
+			return true
+		}
+	}
+	return false
+}
+
+func mentionsResult(as []Assert) bool {
+	return slices.ContainsFunc(as, assertMentionsResult)
 }
 
 // refines reports why impl can't stand in where spec is promised, or "".
@@ -829,18 +1388,23 @@ func (c *checker) refines(impl, spec *Contract) string {
 		}
 	}
 	type item struct{ verb, s string }
+	type entry struct {
+		a    Assert
+		cond []Atom
+	}
 	believed := map[item]bool{}
-	set := func(ct *Contract) map[item]Assert {
-		m := map[item]Assert{}
+	set := func(ct *Contract) map[item]entry {
+		m := map[item]entry{}
 		for _, cl := range ct.Clauses {
 			if slices.ContainsFunc(cl.A, func(a Assert) bool { return c.abstract(a.Token) }) {
 				continue // says nothing unless a field defines it
 			}
 			for _, a := range cl.A {
 				a.Place = ""
-				m[item{cl.Verb, fmt.Sprint(a, cl.If)}] = a
+				k := item{cl.Verb, assertCondKey(a, cl.If)}
+				m[k] = entry{a, cl.If}
 				if ct == spec && cl.Assumed {
-					believed[item{cl.Verb, fmt.Sprint(a, cl.If)}] = true
+					believed[k] = true
 				}
 			}
 		}
@@ -848,7 +1412,8 @@ func (c *checker) refines(impl, spec *Contract) string {
 	}
 	im, sp := set(impl), set(spec)
 	for _, k := range sortedKeys(im, func(k item) string { return k.verb + k.s }) {
-		a := im[k]
+		e := im[k]
+		a := e.a
 		if _, ok := sp[k]; ok {
 			continue
 		}
@@ -858,14 +1423,19 @@ func (c *checker) refines(impl, spec *Contract) string {
 				return "provides " + c.show(a) + ", which nobody would know to give up"
 			}
 		default:
-			if _, ok := sp[item{k.verb, strings.Replace(k.s, readPrefix, "", 1)}]; ok && strings.HasPrefix(a.Token, readPrefix) {
-				continue // the full permit is more than enough
+			if full, ok := strings.CutPrefix(a.Token, readPrefix); ok {
+				aFull := a
+				aFull.Token = full
+				if _, ok := sp[item{k.verb, assertCondKey(aFull, e.cond)}]; ok {
+					continue // the full permit is more than enough
+				}
 			}
 			return k.verb + " " + c.show(a) + ", which isn't promised here"
 		}
 	}
 	for _, k := range sortedKeys(sp, func(k item) string { return k.verb + k.s }) {
-		a := sp[k]
+		e := sp[k]
+		a := e.a
 		if _, ok := im[k]; ok || believed[k] {
 			continue
 		}
@@ -934,7 +1504,15 @@ func (c *checker) short(key string) string {
 }
 
 func plainTerm(t term) string {
-	r := strings.NewReplacer(idOpen+"p", "arg", idOpen+"r", "result", idOpen+"a", "arg", idOpen+"b", "result", idClose, "", "c:", "", "String", "")
+	if s, ok := strings.CutPrefix(t, "c:"); ok {
+		for _, p := range []string{"String", "Float", "Complex"} {
+			if r, ok := strings.CutPrefix(s, p); ok {
+				return r
+			}
+		}
+		return s
+	}
+	r := strings.NewReplacer(idOpen+"p", "arg", idOpen+"r", "result", idOpen+"a", "arg", idOpen+"b", "result", idClose, "")
 	return r.Replace(strings.ReplaceAll(t, recvPH, "recv"))
 }
 

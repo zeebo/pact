@@ -19,6 +19,8 @@ import (
 	"go/types"
 	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -30,22 +32,98 @@ import (
 // Analyzer checks contracts without any that apply to the whole workspace.
 var Analyzer = New("", nil)
 
-var audit bool
-
 // New returns an analyzer that also applies the contracts in files, which are
 // the Go files of package path, to every package it checks, whether or not the
 // package imports them. These contracts have the last word: they may use any
 // token on any function, and //pact:distrust there rejects what a dependency
 // assumes about a function.
 func New(path string, files fs.FS) *analysis.Analyzer {
+	var audit bool
+	var contractsFlag string
 	a := &analysis.Analyzer{
 		Name:      "pact",
 		Doc:       "check //pact: contracts",
 		FactTypes: []analysis.Fact{new(exports)},
 	}
-	a.Run = func(pass *analysis.Pass) (any, error) { return run(pass, path, files) }
+	a.Run = func(pass *analysis.Pass) (any, error) {
+		wsPath, wsFiles := path, files
+		if wsFiles == nil && contractsFlag != "" {
+			wsPath, wsFiles = resolveWorkspaceFlag(contractsFlag, pass)
+		}
+		return run(pass, wsPath, wsFiles, audit)
+	}
 	a.Flags.BoolVar(&audit, "audit", false, "list everything that is trusted, instead of errors")
+	a.Flags.StringVar(&contractsFlag, "contracts", "", "workspace contracts as dir or importpath=dir")
 	return a
+}
+
+func resolveWorkspaceFlag(spec string, pass *analysis.Pass) (string, fs.FS) {
+	wsPath, dir, hasEq := strings.Cut(spec, "=")
+	if !hasEq {
+		dir = spec
+	}
+	if !filepath.IsAbs(dir) {
+		if _, err := os.Stat(dir); err != nil && len(pass.Files) > 0 {
+			if root := findModRoot(filepath.Dir(pass.Fset.Position(pass.Files[0].Pos()).Filename)); root != "" {
+				if cand := filepath.Join(root, dir); true {
+					if _, err := os.Stat(cand); err == nil {
+						dir = cand
+					}
+				}
+			}
+		}
+	}
+	if !hasEq {
+		wsPath = inferImportPath(dir)
+	}
+	return wsPath, os.DirFS(dir)
+}
+
+func findModRoot(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	cur := abs
+	for {
+		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
+}
+
+func inferImportPath(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Base(dir)
+	}
+	cur := abs
+	for {
+		if b, err := os.ReadFile(filepath.Join(cur, "go.mod")); err == nil {
+			for line := range strings.Lines(string(b)) {
+				line = strings.TrimSpace(line)
+				if mod, ok := strings.CutPrefix(line, "module "); ok {
+					mod = strings.Trim(strings.Fields(mod)[0], "\"`")
+					rel, err := filepath.Rel(cur, abs)
+					if err == nil && rel != "." {
+						return mod + "/" + filepath.ToSlash(rel)
+					}
+					return mod
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return filepath.Base(abs)
 }
 
 //go:embed prelude/prelude.go.txt
@@ -117,17 +195,27 @@ type checker struct {
 	recovers  map[string]bool
 	special   map[string]bool // types with operations or marked fields
 
-	side      map[string]*types.Package // packages whose contracts apply everywhere
-	sidePaths map[string]bool
-	distrust  map[string]bool
-	workspace string
-	reading   string // the side package being read, or ""
+	side       map[string]*types.Package // packages whose contracts apply everywhere
+	sidePaths  map[string]bool
+	sideDefs   map[string]bool
+	sideOps    map[string]bool
+	sideConsts map[string]bool
+	sideOwned  map[string]bool
+	distrust   map[string]bool
+	workspace  string
+	reading    string // the side package being read, or ""
 
-	externs map[ast.Expr]bool
-	body    map[token.Pos]directive // directives inside function bodies
-	used    map[token.Pos]bool
-	seen    map[string]bool
-	addrs   map[*types.Var]*types.Var
+	externs   map[ast.Expr]bool
+	body      map[token.Pos]directive // directives inside function bodies
+	used      map[token.Pos]bool
+	seen      map[errKey]bool
+	addrs     map[*types.Var]*types.Var
+	auditMode bool
+}
+
+type errKey struct {
+	pos token.Pos
+	msg string
 }
 
 type directive struct {
@@ -149,13 +237,13 @@ func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
 			if !ok {
 				continue
 			}
-			rest, _, _ = strings.Cut(rest, "//")
-			verb, text, _ := strings.Cut(strings.TrimSpace(rest), " ")
-			d := directive{pos: c.Pos(), verb: verb, text: strings.TrimSpace(text)}
+			rest = stripLineComment(rest)
+			verb, text := cutWord(rest)
+			d := directive{pos: c.Pos(), verb: verb, text: text}
 			if verb == "assume" {
 				d.assume = true
-				if v, t, _ := strings.Cut(d.text, " "); slices.Contains(contractVerbs, v) {
-					d.verb, d.text = v, strings.TrimSpace(t)
+				if v, t := cutWord(d.text); slices.Contains(contractVerbs, v) {
+					d.verb, d.text = v, t
 				}
 			}
 			ds = append(ds, d)
@@ -164,16 +252,18 @@ func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
 	return ds
 }
 
-func run(pass *analysis.Pass, workspace string, files fs.FS) (any, error) {
+func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (any, error) {
 	if len(pass.Files) == 0 {
 		return nil, nil
 	}
 	c := &checker{
-		pass: pass, pkg: pass.Pkg, info: pass.TypesInfo, files: pass.Files, workspace: workspace,
+		pass: pass, pkg: pass.Pkg, info: pass.TypesInfo, files: pass.Files, workspace: workspace, auditMode: auditMode,
 		contracts: map[string]*Contract{}, tokens: map[string]*TokenDecl{}, defs: map[string]*Def{}, ops: map[string]*TypeOp{}, rules: new([]Rule),
 		consts: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
-		side: map[string]*types.Package{}, sidePaths: map[string]bool{}, distrust: map[string]bool{},
-		externs: map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[string]bool{},
+		side: map[string]*types.Package{}, sidePaths: map[string]bool{},
+		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideOwned: map[string]bool{},
+		distrust: map[string]bool{},
+		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
 		addrs: map[*types.Var]*types.Var{},
 	}
 	at := pass.Files[0].Name.Pos()
@@ -213,9 +303,9 @@ func run(pass *analysis.Pass, workspace string, files fs.FS) (any, error) {
 			k := e.Contracts[i].Key
 			c.contracts[k] = c.contracts[k].merge(&e.Contracts[i].V)
 		}
-		merge(c, at, "declarations", c.tokens, e.Tokens)
-		merge(c, at, "definitions", c.defs, e.Defs)
-		merge(c, at, "type rules", c.ops, e.Ops)
+		merge(c, at, "declarations", c.tokens, e.Tokens, tokenDeclEqual)
+		merge(c, at, "definitions", c.defs, e.Defs, defEqual)
+		merge(c, at, "type rules", c.ops, e.Ops, typeOpEqual)
 		for _, r := range e.Rules {
 			c.addRule(r)
 		}
@@ -250,15 +340,17 @@ func run(pass *analysis.Pass, workspace string, files fs.FS) (any, error) {
 	for k := range c.ops {
 		c.special[k[:strings.Index(k, "#")]] = true
 	}
-	if audit {
+	if c.auditMode {
 		c.audit()
 		return nil, nil
+	}
+	if len(c.contracts) > 0 || len(c.defs) > 0 {
+		c.conversions()
 	}
 	if len(c.special) == 0 && !c.anyDirective() && !c.anyContract() {
 		return nil, nil // nothing here to check
 	}
 
-	c.conversions()
 	for _, file := range pass.Files {
 		for _, d := range file.Decls {
 			switch d := d.(type) {
@@ -315,7 +407,12 @@ func (c *checker) readSide(graph map[string]*types.Package, path string, srcs ma
 	sub.info = &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
 	conf := types.Config{Importer: importMap(graph), Error: func(error) {}, FakeImportC: true, IgnoreFuncBodies: true}
 	sub.pkg, _ = conf.Check(path, c.pass.Fset, sub.files, sub.info)
-	c.side[sub.pkg.Name()] = sub.pkg
+	if sub.pkg == nil {
+		return
+	}
+	if path != preludePath {
+		c.side[sub.pkg.Name()] = sub.pkg
+	}
 	c.sidePaths[path] = true
 	sub.collect()
 }
@@ -323,14 +420,36 @@ func (c *checker) readSide(graph map[string]*types.Package, path string, srcs ma
 // export publishes what importers should see.
 func (c *checker) export() {
 	e := &exports{
-		Consts: slices.Sorted(maps.Keys(c.consts)), Owned: slices.Sorted(maps.Keys(c.owned)), Recovers: slices.Sorted(maps.Keys(c.recovers)),
+		Recovers: slices.Sorted(maps.Keys(c.recovers)),
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.consts)) {
+		if !c.sideConsts[k] {
+			e.Consts = append(e.Consts, k)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.owned)) {
+		if !c.sideOwned[k] {
+			e.Owned = append(e.Owned, k)
+		}
 	}
 	fromSide := func(key string) bool {
 		i := strings.LastIndex(key, ".")
 		return i >= 0 && c.sidePaths[key[:i]]
 	}
+	filterContract := func(ct Contract) Contract {
+		ct.Clauses = slices.DeleteFunc(slices.Clone(ct.Clauses), func(cl Clause) bool { return c.sidePaths[cl.From] })
+		var fns []FnSpec
+		for _, fn := range ct.Fns {
+			sub := slices.DeleteFunc(slices.Clone(fn.C[0].Clauses), func(cl Clause) bool { return c.sidePaths[cl.From] })
+			if len(sub) > 0 {
+				fns = append(fns, FnSpec{fn.Param, []Contract{{Clauses: sub}}})
+			}
+		}
+		ct.Fns = fns
+		return ct
+	}
 	for _, x := range sorted(c.contracts) {
-		x.V.Clauses = slices.DeleteFunc(slices.Clone(x.V.Clauses), func(cl Clause) bool { return c.sidePaths[cl.From] })
+		x.V = filterContract(x.V)
 		if len(x.V.Clauses) > 0 || len(x.V.Fns) > 0 {
 			e.Contracts = append(e.Contracts, x)
 		}
@@ -340,18 +459,30 @@ func (c *checker) export() {
 			e.Tokens = append(e.Tokens, x)
 		}
 	}
-	e.Defs, e.Ops = sorted(c.defs), sorted(c.ops)
+	for _, x := range sorted(c.defs) {
+		if !c.sideDefs[x.Key] {
+			e.Defs = append(e.Defs, x)
+		}
+	}
+	for _, x := range sorted(c.ops) {
+		if !c.sideOps[x.Key] {
+			e.Ops = append(e.Ops, x)
+		}
+	}
 	for _, r := range *c.rules {
 		if !fromSide(strings.TrimPrefix(r.Then.Token, readPrefix)) {
 			e.Rules = append(e.Rules, r)
 		}
 	}
+	if len(e.Contracts) == 0 && len(e.Tokens) == 0 && len(e.Defs) == 0 && len(e.Ops) == 0 &&
+		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 {
+		return
+	}
 	c.pass.ExportPackageFact(e)
 }
 
 func (c *checker) addRule(r Rule) {
-	s := fmt.Sprint(r)
-	if !slices.ContainsFunc(*c.rules, func(o Rule) bool { return fmt.Sprint(o) == s }) {
+	if !slices.ContainsFunc(*c.rules, func(o Rule) bool { return ruleEqual(o, r) }) {
 		*c.rules = append(*c.rules, r)
 	}
 }
@@ -387,10 +518,10 @@ func (c *checker) matters(ct *Contract) bool {
 	return len(ct.Fns) > 0
 }
 
-func merge[T any](c *checker, pos token.Pos, what string, into map[string]*T, from []named[T]) {
+func merge[T any](c *checker, pos token.Pos, what string, into map[string]*T, from []named[T], eq func(T, T) bool) {
 	for i := range from {
 		k := from[i].Key
-		if old := into[k]; old != nil && fmt.Sprint(*old) != fmt.Sprint(from[i].V) {
+		if old := into[k]; old != nil && !eq(*old, from[i].V) {
 			c.errorf(pos, "two imports disagree about the %s of %s", what, k)
 			continue
 		}
@@ -412,7 +543,7 @@ func (c *checker) errorf(pos token.Pos, format string, args ...any) {
 		msg = fmt.Sprintf("%s:%d: %s", p.Filename, p.Line, msg)
 		pos = c.pass.Files[0].Name.Pos()
 	}
-	if key := fmt.Sprint(pos, msg); !c.seen[key] && !audit {
+	if key := (errKey{pos, msg}); !c.seen[key] && !c.auditMode {
 		c.seen[key] = true
 		c.pass.Reportf(pos, "%s", msg)
 	}
@@ -465,20 +596,25 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	}
 	var wheres []fieldMark
 	var ops []typeMark
-	strict := map[string]token.Pos{}
+	type strictMark struct {
+		n   *types.Named
+		pos token.Pos
+	}
+	strict := map[string]strictMark{}
 	var toks, rules []directive
 	for _, file := range c.files {
+		var spans [][2]token.Pos
+		ast.Inspect(file, func(n ast.Node) bool {
+			if b, ok := n.(*ast.BlockStmt); ok {
+				spans = append(spans, [2]token.Pos{b.Pos(), b.End()})
+				return false
+			}
+			return true
+		})
 		inBody := func(p token.Pos) bool {
-			for _, d := range file.Decls {
-				if p >= d.Pos() && p < d.End() {
-					found := false
-					ast.Inspect(d, func(n ast.Node) bool {
-						if b, ok := n.(*ast.BlockStmt); ok && p > b.Pos() && p < b.End() {
-							found = true
-						}
-						return !found
-					})
-					return found
+			for _, sp := range spans {
+				if p > sp[0] && p < sp[1] {
+					return true
 				}
 			}
 			return false
@@ -506,7 +642,11 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 			}
 			for _, spec := range gd.Specs {
 				ts := spec.(*ast.TypeSpec)
-				n, _ := types.Unalias(c.info.Defs[ts.Name].Type()).(*types.Named)
+				obj := c.info.Defs[ts.Name]
+				if obj == nil {
+					continue
+				}
+				n, _ := types.Unalias(obj.Type()).(*types.Named)
 				if n == nil {
 					continue
 				}
@@ -518,6 +658,11 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 					on := func(text string) { ops = append(ops, typeMark{n, directive{pos: d.pos, verb: "on", text: text}}) }
 					switch d.verb {
 					case "owned":
+						k := typeKey(n)
+						c.owned[k] = true
+						if c.reading != "" {
+							c.sideOwned[k] = true
+						}
 						on("new provides Own(v)")
 						on("read borrows read Own(v)")
 						on("write borrows Own(v)")
@@ -527,7 +672,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 					case "on":
 						on(d.text)
 					case "strict":
-						strict[typeKey(n)] = d.pos
+						strict[typeKey(n)] = strictMark{n, d.pos}
 					default:
 						continue
 					}
@@ -545,7 +690,11 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						c.used[d.pos] = true
 						for _, v := range c.fieldVars(n, f) {
 							if d.verb == "const" {
-								c.consts[fieldKey(n, v)] = true
+								fk := fieldKey(n, v)
+								c.consts[fk] = true
+								if c.reading != "" {
+									c.sideConsts[fk] = true
+								}
 							} else {
 								wheres = append(wheres, fieldMark{n, v, d})
 							}
@@ -553,11 +702,6 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 					}
 				}
 			}
-		}
-	}
-	for _, o := range ops {
-		if op, _, _ := strings.Cut(o.d.text, " "); op == "read" || op == "write" {
-			c.owned[typeKey(o.n)] = true
 		}
 	}
 
@@ -586,8 +730,9 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 		}
 		td := &TokenDecl{Key: path + "." + name, Kind: d.verb}
 		for v := range sig.Params().Variables() {
-			td.Params = append(td.Params, types.TypeString(v.Type(), (*types.Package).Path))
+			td.Params = append(td.Params, canonType(v.Type()))
 			td.Loose = append(td.Loose, types.IsInterface(v.Type()) || v.Type() == types.Typ[types.Invalid])
+			td.Masks = append(td.Masks, typeMask(v.Type()))
 		}
 		if c.tokens[td.Key] != nil {
 			c.errorf(d.pos, "%s is declared twice", name)
@@ -608,16 +753,22 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 				as, err := k.asserts(def)
 				if err != nil {
 					c.errorf(d.pos, "%s: %v", name, err)
+					return
 				}
+				bad := false
 				for _, a := range as {
 					if len(a.Or) > 0 {
 						c.errorf(d.pos, "a definition can't offer a choice")
+						bad = true
 					}
 					if a.Token != "" && (td.Kind == Fact && c.kind(a.Token) != Fact || td.Kind == Permit && c.kind(a.Token) == Must) {
 						c.errorf(d.pos, "a %s can't stand for the %s %s", td.Kind, c.kind(a.Token), c.show(a))
+						bad = true
 					}
 				}
-				td.Def = as
+				if !bad {
+					td.Def = as
+				}
 			}
 		}
 	}
@@ -721,7 +872,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						where = "extern"
 					}
 					decls[d] = attach(fn, where, d.Doc)
-					if recv := fn.Signature().Recv(); recv != nil && decls[d] == nil {
+					if recv := fn.Signature().Recv(); recv != nil && decls[d] == nil && c.contract(fn) == nil {
 						if _, ok := strict[typeKey(recv.Type())]; ok {
 							c.errorf(d.Name.Pos(), "%s has no contract, but its type is strict (use //pact:free if it needs none)", d.Name.Name)
 						}
@@ -739,7 +890,9 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						if it, ok := spec.Type.(*ast.InterfaceType); ok {
 							for _, m := range it.Methods.List {
 								if len(m.Names) == 1 {
-									attach(c.info.Defs[m.Names[0]].(*types.Func), "iface", m.Doc)
+									if fn, ok := c.info.Defs[m.Names[0]].(*types.Func); ok {
+										attach(fn, "iface", m.Doc)
+									}
 								}
 							}
 						}
@@ -763,6 +916,18 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						}
 					}
 				}
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(strict)) {
+		sm := strict[k]
+		mset := types.NewMethodSet(types.NewPointer(sm.n))
+		for sel := range mset.Methods() {
+			if len(sel.Index()) <= 1 {
+				continue
+			}
+			if fn, ok := sel.Obj().(*types.Func); ok && c.contract(fn) == nil {
+				c.errorf(sm.pos, "%s has no contract, but its type %s is strict (use //pact:free if it needs none)", fn.Name(), sm.n.Obj().Name())
 			}
 		}
 	}
@@ -808,10 +973,15 @@ func (c *checker) redundant(d directive, fn *types.Func, key string, one *Contra
 // fieldVars returns the fields that one line of a struct declares.
 func (c *checker) fieldVars(n *types.Named, f *ast.Field) (out []*types.Var) {
 	for _, id := range f.Names {
-		out = append(out, c.info.Defs[id].(*types.Var))
+		if v, ok := c.info.Defs[id].(*types.Var); ok {
+			out = append(out, v)
+		}
 	}
 	if len(f.Names) == 0 { // embedded
-		st := n.Underlying().(*types.Struct)
+		st, ok := n.Underlying().(*types.Struct)
+		if !ok {
+			return out
+		}
 		for v := range st.Fields() {
 			if v.Embedded() && v.Pos() >= f.Pos() && v.Pos() < f.End() {
 				out = append(out, v)
@@ -860,18 +1030,27 @@ func (c *checker) where(n *types.Named, v *types.Var, d directive) {
 		c.errorf(d.pos, "%s: %v", d.verb, err)
 		return
 	}
+	bad := false
 	for _, a := range as {
 		if a.Token == "" || c.kind(a.Token) != Permit {
 			c.errorf(d.pos, "a field can only stand for permits, not %s", c.show(a))
+			bad = true
 		}
+	}
+	if bad {
+		c.consts[field] = was
+		return
+	}
+	if c.reading != "" {
+		c.sideConsts[field] = true
+		c.sideDefs[td.Key+"@"+field] = true
 	}
 	c.defs[td.Key+"@"+field] = &Def{td.Key, field, as}
 }
 
 // typeOp parses "op never" or "op verb asserts" for a type.
 func (c *checker) typeOp(n *types.Named, d directive) error {
-	op, rest, _ := strings.Cut(d.text, " ")
-	rest = strings.TrimSpace(rest)
+	op, rest := cutWord(d.text)
 	key := typeKey(n) + "#" + op
 	spec := c.ops[key]
 	if spec == nil {
@@ -902,10 +1081,13 @@ func (c *checker) typeOp(n *types.Named, d directive) error {
 		}
 		spec.Never = true
 		c.ops[key] = spec
+		if c.reading != "" {
+			c.sideOps[key] = true
+		}
 		return nil
 	}
-	verb, text, _ := strings.Cut(rest, " ")
-	if !strings.Contains(verbs, verb) {
+	verb, text := cutWord(rest)
+	if verb == "" || !slices.Contains(strings.Fields(verbs), verb) {
 		return fmt.Errorf("on %s can only say %s", op, strings.ReplaceAll(verbs, " ", " or "))
 	}
 	k := &compiler{c: c, pos: d.pos, lookup: func(name string) (symbol, error) {
@@ -922,7 +1104,7 @@ func (c *checker) typeOp(n *types.Named, d directive) error {
 		return symbol{}, fmt.Errorf("unknown name %s (the value is called v)", name)
 	}}
 	ct := new(Contract)
-	if err := k.clause(ct, verb, strings.TrimSpace(text), false, types.NewSignatureType(nil, nil, nil, nil, nil, false)); err != nil {
+	if err := k.clause(ct, verb, text, false, types.NewSignatureType(nil, nil, nil, nil, nil, false)); err != nil {
 		return err
 	}
 	for _, cl := range ct.Clauses {
@@ -932,6 +1114,9 @@ func (c *checker) typeOp(n *types.Named, d directive) error {
 	}
 	spec.Clauses = append(spec.Clauses, ct.Clauses...)
 	c.ops[key] = spec
+	if c.reading != "" {
+		c.sideOps[key] = true
+	}
 	return nil
 }
 
@@ -942,13 +1127,16 @@ func (c *checker) op(t types.Type, op string) *TypeOp {
 	return c.ops[typeKey(t)+"#"+op]
 }
 
+func (c *checker) hasAccess(t types.Type) bool {
+	return c.op(t, "read") != nil || c.op(t, "write") != nil
+}
+
 // rule parses "A && B gives C" or "A becomes B".
 func (c *checker) rule(d directive, last bool) (Rule, error) {
-	word := " gives "
-	lhs, rhs, ok := strings.Cut(d.text, word)
+	lhs, rhs, ok := splitKeyword(d.text, "gives", false)
 	r := Rule{}
 	if !ok {
-		lhs, rhs, ok = strings.Cut(d.text, " becomes ")
+		lhs, rhs, ok = splitKeyword(d.text, "becomes", false)
 		r.Becomes = true
 	}
 	if !ok {
@@ -979,6 +1167,9 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 	if r.Becomes {
 		if len(as) != 1 || as[0].Token == "" {
 			return r, fmt.Errorf("only one token can become another")
+		}
+		if c.kind(as[0].Token) == Fact && c.kind(r.Then.Token) != Fact && !strings.HasPrefix(r.Then.Token, readPrefix) {
+			return r, fmt.Errorf("a fact can't become the %s %s, because a fact can be used again and again", c.kind(r.Then.Token), c.show(r.Then))
 		}
 		return r, nil
 	}
@@ -1040,6 +1231,14 @@ func (c *checker) audit() {
 					c.pass.Reportf(d.pos, "audit: assume %s", s)
 				} else if d.verb == "use" {
 					c.pass.Reportf(d.pos, "audit: use %s", d.text)
+				} else if d.verb == "distrust" {
+					c.pass.Reportf(d.pos, "audit: distrust")
+				} else if d.verb == "on" {
+					op, rest := cutWord(d.text)
+					verb, _ := cutWord(rest)
+					if op == "new" && verb == "provides" {
+						c.pass.Reportf(d.pos, "audit: on %s", d.text)
+					}
 				}
 			}
 		}
@@ -1053,25 +1252,100 @@ func (c *checker) conversions() {
 		for _, d := range file.Decls {
 			finder := satisfy.Finder{Result: map[satisfy.Constraint]bool{}}
 			finder.Find(c.info, []*ast.File{{Name: file.Name, Decls: []ast.Decl{d}}})
+			cons := make([]satisfy.Constraint, 0, len(finder.Result))
 			for con := range finder.Result {
 				if _, ok := types.Unalias(con.LHS).(*types.TypeParam); !ok {
-					c.convert(d.Pos(), con.RHS, con.LHS)
+					cons = append(cons, con)
 				}
+			}
+			slices.SortFunc(cons, func(a, b satisfy.Constraint) int {
+				if r := strings.Compare(canonType(a.RHS), canonType(b.RHS)); r != 0 {
+					return r
+				}
+				return strings.Compare(canonType(a.LHS), canonType(b.LHS))
+			})
+			for _, con := range cons {
+				c.convert(d.Pos(), con.RHS, con.LHS)
 			}
 		}
 	}
-	for id, inst := range c.info.Instances {
+	instIDs := slices.SortedFunc(maps.Keys(c.info.Instances), func(a, b *ast.Ident) int {
+		return cmp.Compare(a.Pos(), b.Pos())
+	})
+	for _, id := range instIDs {
+		inst := c.info.Instances[id]
 		var tps *types.TypeParamList
 		switch obj := c.info.Uses[id].(type) {
 		case *types.Func:
 			tps = obj.Origin().Signature().TypeParams()
 		case *types.TypeName:
-			if n, ok := types.Unalias(obj.Type()).(*types.Named); ok {
-				tps = n.Origin().TypeParams()
+			switch t := obj.Type().(type) {
+			case *types.Named:
+				tps = t.Origin().TypeParams()
+			case *types.Alias:
+				tps = t.Origin().TypeParams()
 			}
 		}
 		for i := range min(tps.Len(), inst.TypeArgs.Len()) {
 			c.convert(id.Pos(), inst.TypeArgs.At(i), tps.At(i).Constraint())
+		}
+	}
+	for _, file := range c.pass.Files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.TypeAssertExpr:
+				if n.Type != nil {
+					c.assertInterface(n.Pos(), c.info.TypeOf(n.X), c.info.TypeOf(n.Type))
+				}
+			case *ast.TypeSwitchStmt:
+				var srcType types.Type
+				switch a := n.Assign.(type) {
+				case *ast.ExprStmt:
+					if ta, ok := ast.Unparen(a.X).(*ast.TypeAssertExpr); ok {
+						srcType = c.info.TypeOf(ta.X)
+					}
+				case *ast.AssignStmt:
+					if len(a.Rhs) == 1 {
+						if ta, ok := ast.Unparen(a.Rhs[0]).(*ast.TypeAssertExpr); ok {
+							srcType = c.info.TypeOf(ta.X)
+						}
+					}
+				}
+				if srcType != nil {
+					for _, stmt := range n.Body.List {
+						cc := stmt.(*ast.CaseClause)
+						for _, e := range cc.List {
+							c.assertInterface(e.Pos(), srcType, c.info.TypeOf(e))
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+}
+
+func (c *checker) assertInterface(pos token.Pos, from, to types.Type) {
+	if from == nil || to == nil {
+		return
+	}
+	it, ok := to.Underlying().(*types.Interface)
+	if !ok {
+		return
+	}
+	for im := range it.Methods() {
+		spec := c.contract(im)
+		if spec == nil {
+			continue
+		}
+		obj, _, _ := types.LookupFieldOrMethod(from, true, im.Pkg(), im.Name())
+		if cm, ok := obj.(*types.Func); ok {
+			if cm == im || c.refines(c.contract(cm), spec) == "" {
+				continue
+			}
+		}
+		if why := c.refines(nil, spec); why != "" {
+			c.errorf(pos, "asserting %s to %s can't prove method %s %s", c.str(from), c.str(to), im.Name(), why)
 		}
 	}
 }
@@ -1087,11 +1361,16 @@ func (c *checker) convert(pos token.Pos, from, to types.Type) {
 		if !ok || cm == im {
 			continue
 		}
-		if len(idx) > 1 {
-			if field := embedded(from, idx[:len(idx)-1]); len(c.defsOf(field)) > 0 {
+		hidden := false
+		for k := 1; k < len(idx); k++ {
+			if field := embedded(from, idx[:k]); len(c.defsOf(field)) > 0 {
 				c.errorf(pos, "using %s as %s would hide who uses what its field %s stands for", c.str(from), c.str(to), field[strings.LastIndex(field, ".")+1:])
-				return
+				hidden = true
+				break
 			}
+		}
+		if hidden {
+			continue
 		}
 		if why := c.refines(c.contract(cm), c.contract(im)); why != "" {
 			c.errorf(pos, "%s can't be used as %s: method %s %s", c.str(from), c.str(to), im.Name(), why)
@@ -1114,7 +1393,39 @@ func (c *checker) packageVars(d *ast.GenDecl) {
 	}
 	for _, spec := range d.Specs {
 		spec := spec.(*ast.ValueSpec)
-		if len(spec.Values) == 1 && c.externs[spec.Values[0]] || !c.relevant(spec) {
+		if len(spec.Values) == 1 && c.externs[spec.Values[0]] {
+			continue
+		}
+		if len(spec.Values) == 0 {
+			for _, id := range spec.Names {
+				if id.Name == "_" {
+					continue
+				}
+				v, ok := c.info.Defs[id].(*types.Var)
+				if !ok {
+					continue
+				}
+				st, ok := v.Type().Underlying().(*types.Struct)
+				if !ok {
+					continue
+				}
+				if _, field := c.hasDefs(v.Type()); field == "" && c.op(v.Type(), "new") == nil {
+					continue
+				}
+				f := newFn(c, spec, nil, types.NewSignatureType(nil, nil, nil, nil, nil, false), nil, "package initializer")
+				f.reporting = true
+				f.st = newState()
+				t := f.fresh(id.Pos(), addrIndex, "&"+v.Name())
+				f.learn(ne(t, "nil"))
+				f.zeroConstFields(v.Type(), st, t, id.Pos())
+				f.made(v.Type(), t, id.Pos())
+				f.fill(v.Type(), st, t, id.Pos(), true)
+				f.fillNested(v.Type(), st, t, id.Pos())
+				f.leaks(id.Pos(), "in a package initializer")
+			}
+			continue
+		}
+		if !c.relevant(spec) {
 			continue
 		}
 		f := newFn(c, spec, nil, types.NewSignatureType(nil, nil, nil, nil, nil, false), nil, "package initializer")

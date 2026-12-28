@@ -338,3 +338,145 @@ type tally struct {
 func unmade() *tally {
 	return &tally{} // want "puts something inside mu, which needs Counted"
 }
+
+//pact:must Ready(n int)
+
+//pact:assume provides Ready(n) if ok && err == nil
+func prepare2(n int) (ok bool, err error) { return true, nil }
+
+//pact:requires Ready(n)
+func consumeReady(n int) {
+	//pact:use Ready(n)
+}
+
+func conjunctionGuardMissing(n int) {
+	ok, err := prepare2(n)
+	if ok {
+		consumeReady(n) // want "holds only if err == nil"
+	}
+	_ = err
+}
+
+func taggedSwitchMissing(n int) {
+	ok, err := prepare2(n)
+	switch err {
+	case nil:
+		if ok {
+			_ = n
+		}
+	}
+} // want "Ready.n. is still held"
+
+//pact:requires n >= -1
+func needNegLit(n int) {}
+
+func badNegLit() {
+	needNegLit(-2) // want "requires"
+}
+
+//pact:requires Ready(n)
+func loopDefer(n int) {
+	for range 2 {
+		defer consumeReady(n) // want "requires Ready.n., which isn't established here"
+	}
+} // want "Ready.n. is still held"
+
+//pact:assume nopanic
+//pact:requires read Own(s)
+func takeRead(s *state) {}
+
+//pact:borrows read Own(s)
+func dropRead(s *state) {
+	takeRead(s)
+} // want "read Own.s. was only borrowed"
+
+//pact:requires len(s) >= 200
+//pact:nopanic
+func int8Bridge(s []int, i int8) {
+	if i == 127 {
+		j := i + 1
+		if j < 0 {
+			panic("overflow") // want "nopanic, but this call to panic"
+		}
+	}
+}
+
+func selectPrepEval(ch chan int, p *int, n int) {
+	ok, err := prepare2(n)
+	if ok && err == nil {
+		select {
+		case ch <- *p: // want "Ready.n. is still held if p being nil panics" "Ready.n. is still held if sending on a channel"
+			consumeReady(n)
+		default:
+			consumeReady(n)
+		}
+	}
+}
+
+//pact:nopanic
+func nilMutex(m *sync.Mutex) {
+	m.Lock() // want "nopanic, but m.Lock may panic"
+}
+
+func unmadeNew() *tally {
+	return new(tally) // want "puts something inside mu, which needs Counted"
+}
+
+//pact:nopanic
+func unhashableLookup(m map[any]int, k any) bool {
+	_, ok := m[k] // want "nopanic, but hashing an interface key may panic"
+	return ok
+}
+
+//pact:fact BadFact(n int)
+//pact:permit BadPermit(n int)
+//pact:rule BadFact(n) becomes BadPermit(n) // want "a fact can't become"
+
+//pact:requires BadFact("nope") // want "has type untyped string, but the token wants int"
+func badUntypedToken() {}
+
+//pact:requires n == "nope" // want "can't compare int and untyped string"
+func badCmpTypes(n int) {}
+
+var leakSlice [][]byte
+
+//pact:never store(p)
+func badAppendGlobal(p []byte) {
+	_ = append(leakSlice, p) // want "stores it in leakSlice"
+}
+
+type bufHolder struct {
+	buf  []byte
+	flag bool
+}
+
+//pact:never write(buf)
+func (h *bufHolder) badStoredWrite(buf []byte) {
+	*h = bufHolder{buf: buf, flag: true}
+	h.buf[0] = 0     // want "writes to h.buf.0."
+	copy(h.buf, "x") // want "may write to it with copy"
+	q := &h.buf
+	(*q)[0] = 0 // want "writes to .\*q..0."
+}
+
+//pact:never write(p)
+func badStoredPtrWrite(dst **int, p *int) {
+	*dst = p
+	**dst = 1 // want "writes to \*\*dst"
+}
+
+type innerVal struct{ x int }
+type outerPtr struct{ *innerVal }
+
+//pact:never write(in)
+func badEmbeddedWrite(o *outerPtr, in *innerVal) {
+	o.innerVal = in
+	o.x = 1 // want "writes to o.x"
+}
+
+type selfNode struct{ next *selfNode }
+
+//pact:never write(n)
+func badSelfWrite(n *selfNode) {
+	n.next = n // want "writes to n.next"
+}

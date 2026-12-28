@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/types/typeutil"
@@ -63,19 +64,26 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 		case s.Kind() == types.MethodVal:
 			recv = f.expr(x.X)
 			f.method(x, s, recv)
+			valToPtr := false
+			methodPtr := isPtr(s.Obj().(*types.Func).Signature().Recv().Type())
 			if len(s.Index()) > 1 { // promoted: find the embedded value
-				if t, _, err := f.fieldPath(recv, s.Recv(), s.Index()[:len(s.Index())-1]); err == nil && recv != "" {
+				if t, embTyp, err := f.fieldPath(recv, s.Recv(), s.Index()[:len(s.Index())-1]); err == nil && recv != "" {
 					recv = t
+					valToPtr = methodPtr && !isPtr(embTyp)
 				} else {
 					recv = ""
 				}
-			} else if recv == "" && isPtr(s.Obj().(*types.Func).Signature().Recv().Type()) && !isPtr(s.Recv()) {
-				if recv = f.addr(x.X); recv != "" {
-					f.learn(ne(recv, "nil"))
+			} else if methodPtr && !isPtr(s.Recv()) {
+				valToPtr = true
+				if recv == "" {
+					recv = f.addr(x.X)
 				}
 			}
 			if need {
 				recv = f.named(recv, x.X, 0)
+			}
+			if valToPtr && recv != "" {
+				f.learn(ne(recv, "nil"))
 			}
 		case s.Kind() == types.FieldVal:
 			f.expr(x)
@@ -93,7 +101,19 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 		return out
 	}
 	if len(e.Args) == 1 && isTuple(f.info, e.Args[0]) {
+		tup, _ := f.info.TypeOf(e.Args[0]).(*types.Tuple)
 		for i, t := range f.multi(e.Args[0]) {
+			if tup != nil && i < tup.Len() {
+				var to types.Type
+				if n := sig.Params().Len(); sig.Variadic() && i >= n-1 {
+					if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok && !e.Ellipsis.IsValid() {
+						to = s.Elem()
+					}
+				} else if i < n {
+					to = sig.Params().At(i).Type()
+				}
+				t = f.coerceType(t, e.Args[0].Pos(), tup.At(i).Type(), to, nil)
+			}
 			if t == "" {
 				t = f.fresh(e.Args[0].Pos(), 500+i, "")
 			}
@@ -102,9 +122,11 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 		return out
 	}
 	shift := 0
+	var methodSel *types.Selection
 	if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
 		if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
 			shift = 1
+			methodSel = sel
 		}
 	}
 	for i, a := range e.Args {
@@ -127,9 +149,79 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 		out = append(out, t)
 	}
 	if shift == 1 && len(out) > 1 {
+		if methodSel != nil && len(e.Args) > 0 {
+			f.methodExprRecv(e.Args[0], methodSel, out[1])
+		}
 		out = append([]term{out[1]}, out[2:]...)
 	}
 	return out
+}
+
+func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
+	fn, ok := s.Obj().(*types.Func)
+	if !ok {
+		return
+	}
+	recv := fn.Signature().Recv()
+	if recv == nil || types.IsInterface(recv.Type()) {
+		return
+	}
+	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
+	cur := f.info.TypeOf(arg)
+	if cur == nil {
+		return
+	}
+	curTerm := x
+	idx := s.Index()
+	for i, k := range idx[:len(idx)-1] {
+		base := cur
+		p, ptr := cur.Underlying().(*types.Pointer)
+		if ptr {
+			base = p.Elem()
+			if i == 0 {
+				f.deref(arg, curTerm)
+			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
+				f.mayPanic(arg.Pos(), src(arg)+" going through a nil pointer")
+			}
+		}
+		st, ok := base.Underlying().(*types.Struct)
+		if !ok {
+			return
+		}
+		fd := st.Field(k)
+		isConst := f.consts[fieldKey(base, fd)]
+		if ptr && !isConst && f.hasAccess(base) {
+			f.access(arg, curTerm, cur, arg.Pos(), ptrRecv)
+		}
+		if curTerm != "" && (isConst || !ptr) {
+			curTerm += "." + fd.Name()
+		} else {
+			curTerm = ""
+		}
+		cur = fd.Type()
+	}
+	p, ptr := cur.Underlying().(*types.Pointer)
+	if ptr && !ptrRecv {
+		if len(idx) == 1 {
+			f.deref(arg, curTerm)
+		} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
+			f.mayPanic(arg.Pos(), src(arg)+" going through a nil pointer")
+		}
+		if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
+			f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), fn.Name())
+		}
+		f.copiedDefs(arg.Pos(), p.Elem())
+		f.access(arg, curTerm, cur, arg.Pos(), false)
+	} else if !ptr && !ptrRecv {
+		if op := f.op(cur, "copy"); op != nil && op.Never {
+			f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), fn.Name())
+		}
+		f.copiedDefs(arg.Pos(), cur)
+	} else if !ptr && ptrRecv {
+		if op := f.op(cur, "addr"); op != nil && op.Never {
+			f.report(arg.Pos(), "a %s must never have its address taken", f.checker.str(cur))
+		}
+	}
 }
 
 func isLit(e ast.Expr) bool { _, ok := ast.Unparen(e).(*ast.FuncLit); return ok }
@@ -184,6 +276,10 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 		safe = safe || ct.has("nopanic")
 		if fun != nil && types.IsInterface(recvType(fun)) {
 			safe = safe && ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
+		} else if fun != nil && isPtr(recvType(fun)) && slices.ContainsFunc(ct.Clauses, func(cl Clause) bool {
+			return cl.Verb == "nopanic" && cl.From == preludePath
+		}) {
+			safe = safe && ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
 		}
 		f.functionArgs(e, ct, b, name)
 		lent = f.demand(e, ct, b, places, name)
@@ -206,7 +302,8 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				}
 			}
 		}
-		f.mayPanic(e.Pos(), name)
+		recoverable := fun == nil || fun.FullName() != "runtime.Goexit"
+		f.mayPanicKind(e.Pos(), name, recoverable)
 		f.st = st
 	}
 	give()
@@ -355,6 +452,22 @@ func (f *fn) demand(e *ast.CallExpr, ct *Contract, b binding, places map[string]
 	return lent
 }
 
+func rebindFnArgs(base binding, sig *types.Signature) binding {
+	out := append(binding{}, base...)
+	np, nr := 10, 10
+	if sig != nil {
+		np = max(np, sig.Params().Len())
+		nr = max(nr, sig.Results().Len())
+	}
+	for i := range np {
+		out = append(out, [2]string{ph("a", i), ph("p", i)})
+	}
+	for i := range nr {
+		out = append(out, [2]string{ph("b", i), ph("r", i)})
+	}
+	return out
+}
+
 // functionArgs proves the contracts demanded of function arguments.
 func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string) {
 	for _, spec := range ct.Fns {
@@ -362,11 +475,9 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 			continue
 		}
 		arg := ast.Unparen(e.Args[spec.Param])
+		argSig, _ := under(f.info.TypeOf(arg)).(*types.Signature)
 		want := Contract{}
-		toOwn := append(binding{}, b...)
-		for i := range 10 {
-			toOwn = append(toOwn, [2]string{ph("a", i), ph("p", i)}, [2]string{ph("b", i), ph("r", i)})
-		}
+		toOwn := rebindFnArgs(b, argSig)
 		for _, cl := range spec.C[0].Clauses {
 			c2 := cl
 			c2.A, c2.If = nil, toOwn.atoms(cl.If)
@@ -376,7 +487,7 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 			want.Clauses = append(want.Clauses, c2)
 		}
 		if lit, ok := arg.(*ast.FuncLit); ok {
-			f.closure(lit, &want, nil, "the function passed to "+name)
+			f.closure(lit, &want, nil, nil, "the function passed to "+name)
 			continue
 		}
 		if fn := f.funcRef(arg); fn != nil {
@@ -395,10 +506,7 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 				if i := f.paramIndex(v); i >= 0 {
 					have := Contract{}
 					if own := f.contract.fn(i); own != nil {
-						mine := append(binding{}, f.bind...)
-						for i := range 10 {
-							mine = append(mine, [2]string{ph("a", i), ph("p", i)}, [2]string{ph("b", i), ph("r", i)})
-						}
+						mine := rebindFnArgs(f.bind, argSig)
 						for _, cl := range own.Clauses {
 							c2 := cl
 							c2.A, c2.If = nil, mine.atoms(cl.If)
@@ -457,16 +565,58 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		if ops[0] != "" && fixedLen(f.info.TypeOf(e.Args[0])) {
 			return "len(" + ops[0] + ")"
 		}
-	case "append", "cap", "print", "println", "recover", "min", "max", "real", "imag", "complex", "copy", "clear",
+	case "append":
+		for _, a := range e.Args[1:] {
+			if e.Ellipsis.IsValid() {
+				if sl, ok := under(f.info.TypeOf(a)).(*types.Slice); ok {
+					if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
+						f.report(a.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
+					}
+					f.copiedDefs(a.Pos(), sl.Elem())
+				}
+				continue
+			}
+			t := f.info.TypeOf(a)
+			f.copied(a, t)
+			f.copiedExprDefs(a, t)
+		}
+	case "copy":
+		if len(e.Args) >= 2 {
+			if sl, ok := under(f.info.TypeOf(e.Args[0])).(*types.Slice); ok {
+				if ct := f.hasConst(sl.Elem()); ct != nil {
+					f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
+				}
+				if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
+					f.report(e.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
+				}
+				f.copiedDefs(e.Pos(), sl.Elem())
+			}
+		}
+	case "clear":
+		if len(e.Args) >= 1 {
+			if sl, ok := under(f.info.TypeOf(e.Args[0])).(*types.Slice); ok {
+				if ct := f.hasConst(sl.Elem()); ct != nil {
+					f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
+				}
+			}
+		}
+	case "cap", "print", "println", "recover", "min", "max", "real", "imag", "complex",
 		"Sizeof", "Offsetof", "Alignof", "Add", "StringData", "SliceData":
 	case "new":
 		id := f.fresh(e.Pos(), 0, src(e))
 		f.learn(ne(id, "nil"))
 		if t := f.info.TypeOf(e.Args[0]); f.info.Types[e.Args[0]].IsType() {
+			if st, ok := t.Underlying().(*types.Struct); ok {
+				f.zeroConstFields(t, st, id, e.Pos())
+			}
 			f.made(t, id, e.Pos())
 			if st, ok := t.Underlying().(*types.Struct); ok {
-				f.fill(t, st, id, e.Pos(), false)
+				f.fill(t, st, id, e.Pos(), true)
+				f.fillNested(t, st, id, e.Pos())
 			}
+		} else {
+			f.copied(e.Args[0], t)
+			f.copiedExprDefs(e.Args[0], t)
 		}
 		return id
 	case "make":
@@ -507,6 +657,8 @@ func (f *fn) head(lit *ast.FuncLit) (*Contract, []directive) {
 	if len(lit.Body.List) > 0 {
 		first = lit.Body.List[0].Pos()
 	}
+	sig := f.info.TypeOf(lit).(*types.Signature)
+	in := sigLookup(sig, "p", "r")
 	var ct *Contract
 	var ds []directive
 	for _, d := range f.body {
@@ -519,8 +671,14 @@ func (f *fn) head(lit *ast.FuncLit) (*Contract, []directive) {
 			if ct == nil {
 				ct = new(Contract)
 			}
-			k := f.compiler(d.pos)
-			if err := k.clause(ct, d.verb, d.text, d.assume, f.info.TypeOf(lit).(*types.Signature)); err != nil {
+			outer := f.compiler(d.pos)
+			k := &compiler{c: f.checker, pos: d.pos, lookup: func(name string) (symbol, error) {
+				if s, ok := in(name); ok {
+					return s, nil
+				}
+				return outer.lookup(name)
+			}, addr: outer.addr}
+			if err := k.clause(ct, d.verb, d.text, d.assume, sig); err != nil {
 				f.report(d.pos, "%v", err)
 			}
 		}
@@ -576,8 +734,19 @@ func errUnknown(name string) error { return errText("unknown name " + name) }
 func (f *fn) goCall(e *ast.CallExpr) {
 	if lit, ok := ast.Unparen(e.Fun).(*ast.FuncLit); ok {
 		ops := []term{""}
+		sig, _ := under(f.info.TypeOf(lit)).(*types.Signature)
 		for i, a := range e.Args {
-			ops = append(ops, f.named(f.expr(a), a, i))
+			var to types.Type
+			if sig != nil {
+				if n := sig.Params().Len(); sig.Variadic() && i >= n-1 {
+					if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok && !e.Ellipsis.IsValid() {
+						to = s.Elem()
+					}
+				} else if i < n {
+					to = sig.Params().At(i).Type()
+				}
+			}
+			ops = append(ops, f.named(f.coerce(f.expr(a), a, to), a, i))
 		}
 		ct, _ := f.head(lit)
 		var given []Assert
@@ -609,22 +778,45 @@ func (f *fn) goCall(e *ast.CallExpr) {
 			}
 			ct = rest
 		}
-		f.closure(lit, ct, given, "this goroutine")
+		f.closure(lit, ct, given, ops[1:], "this goroutine")
 		return
 	}
 	ops := f.prepare(e)
 	fun, _ := typeutil.Callee(f.info, e).(*types.Func)
 	ct := f.checker.contract(fun)
+	b := binding{{recvPH, ops[0]}}
+	pre := "p"
+	if fun == nil {
+		nonNil := false
+		if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
+			if v, ok := f.info.Uses[id].(*types.Var); ok {
+				if t := f.variable(v); t != "" && f.st.entails(ne(t, "nil")) {
+					nonNil = true
+				}
+				if i := f.paramIndex(v); i >= 0 && f.contract.fn(i) != nil {
+					ct = f.contract.fn(i)
+					pre = "a"
+					b = append(b, f.bind...)
+				}
+			}
+		}
+		if !nonNil {
+			f.mayPanic(e.Pos(), "calling "+src(e.Fun)+" which may be nil")
+		}
+	} else if types.IsInterface(recvType(fun)) {
+		if ops[0] == "" || !f.st.entails(ne(ops[0], "nil")) {
+			f.mayPanic(e.Pos(), "calling "+src(e.Fun)+" on a nil interface")
+		}
+	}
 	if ct == nil {
 		return
 	}
-	b := binding{{recvPH, ops[0]}}
 	for i, t := range ops[1:] {
-		b = append(b, [2]string{ph("p", i), t})
+		b = append(b, [2]string{ph(pre, i), t})
 	}
 	name := src(e.Fun)
 	f.functionArgs(e, ct, b, name)
-	places := f.places(e, "p")
+	places := f.places(e, pre)
 	for _, cl := range ct.Clauses {
 		for _, a := range f.line(e, cl, b, places) {
 			switch cl.Verb {

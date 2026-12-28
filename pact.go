@@ -16,8 +16,8 @@ func AbortOnPanic(fn func()) {
 	returned := false
 	defer func() {
 		if !returned {
+			defer os.Exit(2)
 			fmt.Fprintf(os.Stderr, "pact: function passed to AbortOnPanic did not return: %v\n%s", recover(), debug.Stack())
-			os.Exit(2)
 		}
 	}()
 	fn()

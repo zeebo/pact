@@ -32,12 +32,23 @@ func TestWorkspace(t *testing.T) {
 	vet(t, "./testdata/wscheck", "./testdata/wsuser", "./testdata/contracts", "./testdata/dep")
 }
 
+// TestContractsFlag runs pactvet with -pact.contracts instead of a custom binary.
+func TestContractsFlag(t *testing.T) {
+	vetWithFlags(t, "./cmd/pactvet", []string{"-pact.contracts=testdata/contracts"}, "./testdata/wsuser", "./testdata/contracts", "./testdata/dep")
+}
+
 func vet(t *testing.T, cmd string, dirs ...string) {
+	vetWithFlags(t, cmd, nil, dirs...)
+}
+
+func vetWithFlags(t *testing.T, cmd string, flags []string, dirs ...string) {
 	tool := filepath.Join(t.TempDir(), "tool")
 	if out, err := exec.Command("go", "build", "-o", tool, cmd).CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	out, _ := exec.Command("go", append([]string{"vet", "-vettool=" + tool}, dirs...)...).CombinedOutput()
+	args := append([]string{"vet", "-vettool=" + tool}, flags...)
+	args = append(args, dirs...)
+	out, _ := exec.Command("go", args...).CombinedOutput()
 
 	type key struct {
 		file string
