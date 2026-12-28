@@ -71,7 +71,7 @@ contradicting each other:
 Workspace contracts apply to every package you check, whether or not it imports
 them. They have the last word, so the rules above don't limit them.
 
-Put them in a package of their own, and embed its source:
+Put them in a package of their own:
 
 <!-- not checked -->
 ```go
@@ -95,7 +95,14 @@ var _ = os.Open
 var _ = (*os.File).Close
 ```
 
-Then build a checker that includes them:
+Pass the directory directly to `pactvet` with `-pact.contracts`:
+
+    go vet -vettool=$(which pactvet) -pact.contracts=contracts ./...
+
+If the directory isn't inside the current module (or you want an explicit import
+path), write `-pact.contracts=your.org/mod/contracts=./contracts`.
+
+You can also embed them in a dedicated checker binary (or for `go.vet` below):
 
 <!-- not checked -->
 ```go
@@ -139,8 +146,23 @@ write your own.
 ## With `go test`
 
 Go 1.28 has an experiment, `GOEXPERIMENT=vetfiles`, in which `go test` runs
-analyzers listed in a `go.vet` file. For pact, the file would say:
+analyzers listed in a `go.vet` file. Put this in a `go.vet` file at the root of
+your module:
 
     enable ./... github.com/zeebo/pact/check.Analyzer
 
-This hasn't been tried yet.
+Then record the dependency and run tests with the experiment enabled:
+
+    GOEXPERIMENT=vetfiles go mod tidy
+    GOEXPERIMENT=vetfiles go test ./...
+
+`go.vet` doesn't pass flags like `-pact.contracts` and caches analysis results
+hermetically. To use workspace contracts with `go.vet`, export an analyzer using
+`//go:embed` in your contracts package:
+
+<!-- not checked -->
+```go
+var Analyzer = check.New("your.org/mod/contracts", Files)
+```
+
+and enable `your.org/mod/contracts.Analyzer` in `go.vet` instead.

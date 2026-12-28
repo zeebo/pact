@@ -13,8 +13,8 @@ is right.
 
 ## What it trusts
 
-- Every `assume`, `use` and `rule`. List them with
-  `go vet -vettool=$(which pactvet) -pact.audit ./...`.
+- Every `assume`, `use`, `rule`, `distrust`, and `on new provides`. List them
+  with `go vet -vettool=$(which pactvet) -pact.audit ./...`.
 - The [prelude](../check/prelude/prelude.go.txt).
 
 Pact also can't tell whether your tokens describe the right thing. It checks that
@@ -53,6 +53,8 @@ the code follows your protocol, not that the protocol is correct.
 - Hand-written examples, right and wrong, each with the reports it should get.
 - The code in this documentation.
 - Fuzzing. Random functions are generated and checked, and the accepted ones are
-  run with random branches and panics. This covers permits, facts, defer,
-  closures, bounds, ownership, locks, channels and `never`. It doesn't cover
-  `rule`, abstract tokens other than locks, or contracts across packages.
+  run with random branches and panics. This covers permits, facts, loop and
+  conditional `defer`, `recover`, `select`, closures, narrow-integer and slice
+  bounds, ownership, promoted methods, method expressions, locks, channels and
+  `never`. It doesn't cover `rule`, abstract tokens other than locks, or
+  contracts across packages.

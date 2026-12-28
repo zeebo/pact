@@ -72,7 +72,7 @@ constant added: `m <= n+1`. A boolean can stand alone: `ok`, `!ok`.
 | `x.f` | if `x` is a pointer, `f` must be marked [`const`](#const) |
 | `&x` | the address of a variable, only inside a body |
 | `len(x)` | for slices, strings and arrays |
-| constants, `nil`, `true`, `false` | |
+| constants, `nil`, `true`, `false` | including signed numeric literals such as `-1` |
 
 A parameter means its value when the function was called, even if the body
 reassigns it.
@@ -252,7 +252,8 @@ func example(n int) {
 
 `//pact:rule A becomes B`
 
-One token can be exchanged for another, with [`turn`](#turn).
+One token can be exchanged for another, with [`turn`](#turn). A `fact` can't
+become a `permit` or `must`, because a fact can be reused.
 
 Names in a rule stand for any value. Rules are trusted, and appear in the audit.
 
@@ -303,26 +304,32 @@ func twice(flag int) {
 
 ### `provides`
 
-`//pact:provides A`, `//pact:provides A if err == nil`
+`//pact:provides A`, `//pact:provides A if err == nil`,
+`//pact:provides A if ok && err == nil`
 
 If the call panics, it provides nothing. See [`always`](#always).
 
-With a condition, the caller must establish the condition before using A:
+With a condition (one comparison or several joined by `&&`), the caller must
+establish every part of the condition before using A, via `if` or tagged
+`switch`:
 
 ```go
 //pact:fact Valid(s string)
 
-//pact:assume provides Valid(s) if ok
-func check(s string) (ok bool) { return s != "" }
+//pact:assume provides Valid(s) if ok && err == nil
+func check(s string) (ok bool, err error) { return s != "", nil }
 
 //pact:requires Valid(s)
 func store(s string) {}
 
 func example(s string) {
-	ok := check(s)
-	store(s) // error: which holds only if ok == true
-	if ok {
-		store(s)
+	ok, err := check(s)
+	store(s) // error: which holds only if
+	switch err {
+	case nil:
+		if ok {
+			store(s)
+		}
 	}
 }
 ```
@@ -377,8 +384,10 @@ func bad(p *int) {
 
 These count as possible panics unless pact can rule them out: nil pointers and
 maps, slice and array bounds, division, negative shifts, type assertions,
-comparing interfaces, sending on or closing channels, `make` with a variable
-size, and calls to anything that isn't `nopanic`.
+comparing interfaces or using unhashable map keys, sending on or closing
+channels, `make` with a variable size, `go f()` on a nilable function or
+interface, calling prelude pointer methods such as `(*sync.Mutex).Lock` on a
+possibly-nil pointer, and calls to anything that isn't `nopanic`.
 
 `pact.AbortOnPanic(f)` calls `f` and is always `nopanic`, because it ends the
 process if `f` panics.
@@ -549,12 +558,13 @@ What an operation on the type needs or gives.
 | `write` | writing a field through a pointer | `borrows A` |
 | `send` | `c <- v` | `requires A` |
 | `recv` | `<-c`, and `range c` | `provides A`, usually `if ok` |
-| `copy` | copying an existing value | `never` |
-| `addr` | `&x` | `never` |
+| `copy` | copying an existing value (assignments, returns, sends, `append`, `copy`, `new(x)`, value-receiver methods, type assertions) | `never` |
+| `addr` | taking an address (`&x`, pointer-receiver methods on a value, slicing an array) | `never` |
 
 The value is called `v`. For `new`, `read` and `write`, it is a pointer to the
 struct. For channels, `c` is the channel and `ok` says whether a value arrived.
-Fields marked `const` don't count for `read`.
+Fields marked `const` don't count for `read`. `on new provides ...` is trusted
+and appears in the audit.
 
 ```go
 //pact:permit Writer(j *Journal)
@@ -588,9 +598,9 @@ A channel type with rules must be used by name. Converting it to a plain
 
 `//pact:strict`
 
-Every method of the type, in the package that declares it, needs a contract. Use
-[`free`](#free) for those with nothing to say. This catches a new method that
-forgot to say what it needs.
+Every method of the type (including promoted methods from embedded types), in
+the package that declares it, needs a contract. Use [`free`](#free) for those
+with nothing to say. This catches a new method that forgot to say what it needs.
 
 ```go
 //pact:strict
@@ -709,8 +719,9 @@ something](guide.md#structs-that-hold-something).
 ### In a `go` statement
 
 `requires` and `nopanic` can also stand at the top of a function literal in a
-`go` statement. `requires` moves those permits into the goroutine. See [Handing
-data to another goroutine](guide.md#handing-data-to-another-goroutine).
+`go` statement, naming either outer variables or the literal's own parameters.
+`requires` moves those permits into the goroutine. See [Handing data to another
+goroutine](guide.md#handing-data-to-another-goroutine).
 
 ## Workspace contracts
 
@@ -720,7 +731,7 @@ data to another goroutine](guide.md#handing-data-to-another-goroutine).
 
 Above `var _ = pkg.Func`, in [workspace
 contracts](other-code.md#contracts-for-a-whole-workspace) only. Ignores every
-`assume` that other packages wrote on that function.
+`assume` that other packages wrote on that function. Appears in the audit.
 
 ## Prelude
 
