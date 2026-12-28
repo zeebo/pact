@@ -22,11 +22,13 @@ func TestDocs(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", tool, "./cmd/pactvet").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	root, err := os.MkdirTemp("testdata", "docs")
-	if err != nil {
-		t.Fatal(err)
+	root := t.TempDir()
+	initModule := exec.Command("go", "mod", "init", "pact-docs")
+	initModule.Dir = root
+	initModule.Env = append(initModule.Environ(), "GOWORK=off")
+	if out, err := initModule.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
-	defer os.RemoveAll(root)
 
 	files, _ := filepath.Glob("docs/*.md")
 	files = append(files, "README.md")
@@ -54,7 +56,7 @@ func TestDocs(t *testing.T) {
 				head += fmt.Sprintf("import %q\n", p)
 			}
 			dir := filepath.Join(root, fmt.Sprintf("d%02d", len(dirs)))
-			dirs = append(dirs, "./"+dir)
+			dirs = append(dirs, "./"+filepath.Base(dir))
 			where[filepath.Base(dir)] = file + ": " + heading
 			all := head + code
 			if _, err := format.Source([]byte(all)); err != nil {
@@ -91,7 +93,10 @@ func TestDocs(t *testing.T) {
 		flush()
 	}
 
-	out, _ := exec.Command("go", append([]string{"vet", "-vettool=" + tool}, dirs...)...).CombinedOutput()
+	vet := exec.Command("go", append([]string{"vet", "-vettool=" + tool}, dirs...)...)
+	vet.Dir = root
+	vet.Env = append(vet.Environ(), "GOWORK=off")
+	out, _ := vet.CombinedOutput()
 	diag := regexp.MustCompile(`(d\d\d)/doc\.go:(\d+):\d+: (.*)`)
 	hit := map[string]bool{}
 	for line := range strings.Lines(string(out)) {
