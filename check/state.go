@@ -301,8 +301,12 @@ func (s *state) find(t tok) (tok, bool) {
 		if u.name != t.name {
 			continue
 		}
+		got := u.terms()
+		if len(got) != len(want) {
+			continue
+		}
 		same := true
-		for i, x := range u.terms() {
+		for i, x := range got {
 			if !s.entails(eq(x, want[i])) {
 				same = false
 				break
