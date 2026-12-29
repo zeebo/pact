@@ -287,6 +287,7 @@ method with a matching contract. With `assume`, pact believes that they all do.
 | `provides A` | gets A | must have A when it returns |
 | `always A` | gets A, even if the call panics | must have A on every way out |
 | `borrows A` | must have A, and keeps it | has A at the start, and must still have it on every way out |
+| `clears A` | loses permit A (and `read A`) if held, before `provides` and on panic | nothing required |
 
 ### `requires`
 
@@ -378,6 +379,35 @@ func transfer(from, to int) {}
 //pact:borrows Account(a)
 func toSelf(a int) {
 	transfer(a, a) // error: borrows Account(a)
+}
+```
+
+### `clears`
+
+`//pact:clears A`
+
+`A` must be a permit (not a `must`, `fact`, `read` permit, or comparison),
+without `if`, `or`, or result references. Calling the function removes `A` (and
+`read A`) from the caller's state if held—both on panic and before any
+`provides` clauses take effect—without failing if `A` isn't held. This models
+Go's iterator pattern:
+
+```go
+//pact:permit IterReady(it *Iter)
+
+type Iter struct{}
+
+//pact:clears IterReady(it)
+//pact:assume provides IterReady(it) if ok
+func (it *Iter) Next() (ok bool) { return false }
+
+//pact:borrows read IterReady(it)
+func (it *Iter) Key() string { return "" }
+
+func drain(it *Iter) {
+	for it.Next() {
+		_ = it.Key()
+	}
 }
 ```
 

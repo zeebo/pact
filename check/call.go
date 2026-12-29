@@ -428,6 +428,18 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			f.st.toks[t] = hold{}
 		}
 	}
+	clearToks := func() {
+		if ct == nil {
+			return
+		}
+		for _, cl := range ct.Clauses {
+			if cl.Verb == "clears" {
+				for _, a := range f.line(e, cl, b, places) {
+					f.clearTok(a)
+				}
+			}
+		}
+	}
 	resetMutated := func() {
 		for i, m := range f.callMutates[e] {
 			if m.readOnly || !f.clean(m.v) {
@@ -444,6 +456,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 		st := f.st
 		f.st = st.clone()
 		give()
+		clearToks()
 		resetMutated()
 		if ct != nil {
 			for _, cl := range ct.Clauses {
@@ -459,6 +472,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 		f.st = st
 	}
 	give()
+	clearToks()
 	resetMutated()
 
 	out := make([]term, sig.Results().Len())
@@ -1403,6 +1417,8 @@ func (f *fn) goCall(e *ast.CallExpr) {
 				} else if !strings.HasPrefix(a.Token, readPrefix) || !f.derive(a, 0) {
 					f.report(e.Pos(), "%s borrows %s, but a goroutine never gives anything back; use requires", name, f.str(a))
 				}
+			case "clears":
+				f.clearTok(a)
 			case "provides", "always":
 				if f.hasMust(a) {
 					f.report(e.Pos(), "%s provides %s, which a goroutine would lose", name, f.checker.show(a))

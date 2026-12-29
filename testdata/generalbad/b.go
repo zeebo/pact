@@ -1711,3 +1711,81 @@ func badNewTaggedWrongState() badTaggedOutcome {
 func badPureFloatEq() badTaggedOutcome {
 	return badTaggedOutcome{f: 0} // want "badPureFloatEq provides .*IsZeroFloat.. == true"
 }
+
+// ---- //pact:clears negative tests ----
+
+//pact:permit BadIterReady(it *badIter)
+
+type badIter struct{}
+
+//pact:clears BadIterReady(it)
+//pact:assume provides BadIterReady(it) if ok
+func (it *badIter) Next() (ok bool) { return false }
+
+//pact:borrows read BadIterReady(it)
+func (it *badIter) Key() string { return "" }
+
+func badIterBeforeNext(it *badIter) {
+	_ = it.Key() // want "it.Key borrows read BadIterReady.it., which isn't established here"
+}
+
+func badIterAfterLoop(it *badIter) {
+	for it.Next() {
+		_ = it.Key()
+	}
+	_ = it.Key() // want "it.Key borrows read BadIterReady.it., which isn't established here"
+}
+
+func badIterUncheckedNext(it *badIter) {
+	if it.Next() {
+		_ = it.Key()
+		it.Next()
+		_ = it.Key() // want "it.Key borrows read BadIterReady.it., which"
+	}
+}
+
+func badIterAfterBreak(it *badIter, stop bool) {
+	for it.Next() {
+		if stop {
+			break
+		}
+	}
+	_ = it.Key() // want "it.Key borrows read BadIterReady.it., which"
+}
+
+//pact:borrows BadIterReady(it)
+func badIterBorrowCallsNext(it *badIter) {
+	it.Next()
+} // want "BadIterReady.it. was only borrowed"
+
+func badIterGoClears(it *badIter) {
+	if it.Next() {
+		go it.Next()
+		_ = it.Key() // want "it.Key borrows read BadIterReady.it., which isn't established here"
+	}
+}
+
+//pact:clears Ready(n) // want "clears only applies to permits, not the must Ready"
+func badClearsMust(n int) {}
+
+//pact:clears InvValidRoot(r) // want "clears only applies to permits, not the fact InvValidRoot"
+func badClearsFact(r invRoot) {}
+
+//pact:clears read BadIterReady(it) // want "clears applies to a permit, not a read permit"
+func badClearsRead(it *badIter) {}
+
+//pact:clears n > 0 // want "clears only applies to permits, not comparisons"
+func badClearsCmp(n int) {}
+
+//pact:permit BadStepReady(x any)
+
+type badStepIface interface {
+	Step(x int)
+}
+
+type badStepImpl struct{}
+
+//pact:clears BadStepReady(x)
+func (b *badStepImpl) Step(x int) {}
+
+var _ badStepIface = (*badStepImpl)(nil) // want "badStepImpl can't be used as badStepIface: method Step clears BadStepReady"

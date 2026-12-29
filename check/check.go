@@ -298,7 +298,7 @@ type directive struct {
 	text   string
 }
 
-var contractVerbs = []string{"requires", "provides", "always", "borrows", "reads", "writes", "nopanic", "noreturn", "goexit", "noescape", "never", "fn", "free", "pure"}
+var contractVerbs = []string{"requires", "provides", "always", "borrows", "clears", "reads", "writes", "nopanic", "noreturn", "goexit", "noescape", "never", "fn", "free", "pure"}
 
 func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
 	for _, g := range groups {
@@ -648,7 +648,7 @@ func (c *checker) matters(ct *Contract) bool {
 			continue // void, unless a field of a special type defines it
 		}
 		switch cl.Verb {
-		case "requires", "borrows":
+		case "requires", "borrows", "clears":
 			return true
 		case "provides", "always":
 			if slices.ContainsFunc(cl.A, c.hasMust) {

@@ -881,6 +881,19 @@ func (f *fn) learnContextDone(ch term) {
 	}
 }
 
+// clearTok deletes any held permit (full or read) matching a, without error if absent.
+func (f *fn) clearTok(a Assert) {
+	if a.Token == "" {
+		return
+	}
+	for _, name := range []string{a.Token, readPrefix + a.Token} {
+		t := mkTok(name, a.Args)
+		for u, ok := f.st.find(t); ok; u, ok = f.st.find(t) {
+			delete(f.st.toks, u)
+		}
+	}
+}
+
 func (f *fn) give(a Assert, cond []Atom, pos token.Pos) {
 	var open []Atom
 	for _, c := range cond {
@@ -1414,7 +1427,7 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 	}
 	alts := 0
 	for _, cl := range f.contract.Clauses {
-		if cl.Verb == "provides" || cl.Verb == "always" {
+		if cl.Verb == "provides" || cl.Verb == "always" || cl.Verb == "clears" {
 			continue
 		}
 		cond := f.bind.atoms(cl.If)
@@ -1754,7 +1767,7 @@ func (f *fn) run(g *graph, entry *state) {
 		if len(ss) == 0 {
 			return nil
 		}
-		if len(ss) == 1 && !g.reach[b][b] {
+		if len(ss) == 1 && (b != 0 && len(preds[b]) == 1 || !g.reach[b][b]) {
 			return ss[0].clone()
 		}
 		j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), b), loop: g.reach[b][b]}

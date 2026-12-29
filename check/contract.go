@@ -1478,7 +1478,7 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 			return fmt.Errorf("function parameters can't nest")
 		}
 		return k2.clause(spec, inner, rest, false, fs)
-	case "requires", "provides", "always", "borrows", "reads", "writes":
+	case "requires", "provides", "always", "borrows", "clears", "reads", "writes":
 	default:
 		return fmt.Errorf("unknown directive %q", verb)
 	}
@@ -1536,6 +1536,17 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 			}
 			if a.Token != "" && k.c.kind(a.Token) != Fact {
 				return fmt.Errorf("a conditional requires can only require facts and comparisons, not the %s %s", k.c.kind(a.Token), k.c.show(a))
+			}
+		}
+		if verb == "clears" {
+			if a.Token == "" {
+				return fmt.Errorf("clears only applies to permits, not comparisons")
+			}
+			if strings.HasPrefix(a.Token, readPrefix) {
+				return fmt.Errorf("clears applies to a permit, not a read permit")
+			}
+			if k.c.kind(a.Token) != Permit {
+				return fmt.Errorf("clears only applies to permits, not the %s %s", k.c.kind(a.Token), k.c.show(a))
 			}
 		}
 	}

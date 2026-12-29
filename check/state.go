@@ -579,27 +579,73 @@ func (j *joiner) join(in []*state) *state {
 					continue
 				}
 				if occ[0].ok && occ[0].h.and[0] != (Atom{}) {
-					sameAnd := true
 					var shared []Atom
+					okAnd := true
 					for _, g := range occ[0].h.and {
 						if g == (Atom{}) {
 							break
 						}
-						if bad(g.A) || bad(g.B) {
-							sameAnd = false
+						if !bad(g.A) && !bad(g.B) {
+							shared = append(shared, g)
+							continue
+						}
+						var found Atom
+						for _, x := range alias(pre[0], g.A) {
+							for _, y := range alias(pre[0], g.B) {
+								b := g
+								b.A, b.B = x, y
+								if b.Op != "le" && y < x {
+									b.A, b.B = y, x
+								}
+								if !bad(b.A) && !bad(b.B) && b.A != b.B {
+									found = b
+									break
+								}
+							}
+							if found != (Atom{}) {
+								break
+							}
+						}
+						if found == (Atom{}) {
+							okAnd = false
 							break
 						}
-						shared = append(shared, g)
+						shared = append(shared, found)
 					}
-					for k := 1; sameAnd && k < len(occ); k++ {
-						sameAnd = occ[k].ok && occ[k].h.and == occ[0].h.and
+					for k := 1; okAnd && k < len(occ); k++ {
+						if !occ[k].ok || occ[k].h.and[0] == (Atom{}) {
+							okAnd = false
+							break
+						}
+						th := pre[k].theory()
+						n := 0
+						for _, hg := range occ[k].h.and {
+							if hg == (Atom{}) {
+								break
+							}
+							n++
+							if !slices.ContainsFunc(shared, func(sg Atom) bool { return atomsEquiv(th, hg, sg) }) {
+								okAnd = false
+								break
+							}
+						}
+						if n != len(shared) {
+							okAnd = false
+							break
+						}
+						for _, sg := range shared {
+							if !slices.ContainsFunc(occ[k].h.and[:n], func(hg Atom) bool { return atomsEquiv(th, hg, sg) }) {
+								okAnd = false
+								break
+							}
+						}
 					}
-					if sameAnd && len(shared) > 0 {
+					if okAnd && len(shared) > 0 {
 						out.toks[u] = whenAll(shared)
 						continue
 					}
 				}
-				path, onPath := Atom{}, len(pre) == 2 && occ[0].ok != occ[1].ok && (occ[0].h.certain() || !occ[0].ok) && (occ[1].h.certain() || !occ[1].ok)
+				path, onPath := Atom{}, !j.loop && len(pre) == 2 && occ[0].ok != occ[1].ok && (occ[0].h.certain() || !occ[0].ok) && (occ[1].h.certain() || !occ[1].ok)
 				if onPath {
 					path = eq(prefix+"path"+idClose, fmt.Sprint(occ[0].ok))
 				}
@@ -690,7 +736,7 @@ func (j *joiner) join(in []*state) *state {
 					continue
 				}
 				both := len(pre) == 2 && slices.ContainsFunc(pre[1-i].defers[lvl][n:], func(o deferred) bool { return o.call == d.call && o.args == d.args })
-				if len(pre) == 2 && !both && !d.may && d.when == (Atom{}) {
+				if !j.loop && len(pre) == 2 && !both && !d.may && d.when == (Atom{}) {
 					d.when = eq(prefix+"path"+idClose, fmt.Sprint(i == 0))
 				} else {
 					d.when, d.may = Atom{}, true // its old condition no longer says it all
@@ -793,7 +839,10 @@ func findGuard(pre []*state, occ func(int) (hold, bool), _ map[Atom]bool, bad fu
 			case h.certain():
 				good = s.entails(g)
 			default:
-				good = slices.Contains(h.guard[:], g)
+				th := s.theory()
+				good = slices.ContainsFunc(h.guard[:], func(hg Atom) bool {
+					return hg != (Atom{}) && atomsEquiv(th, hg, g)
+				})
 			}
 			if !good {
 				break
@@ -805,6 +854,18 @@ func findGuard(pre []*state, occ func(int) (hold, bool), _ map[Atom]bool, bad fu
 		}
 	}
 	return out, n > 0
+}
+
+func atomsEquiv(th *theory, a, b Atom) bool {
+	if a.Op != b.Op || a.K != b.K {
+		return false
+	}
+	aA, aB := th.norm(a.A), th.norm(a.B)
+	bA, bB := th.norm(b.A), th.norm(b.B)
+	if aA == bA && aB == bB {
+		return true
+	}
+	return a.Op != "le" && aA == bB && aB == bA
 }
 
 func atomicBool(a Atom) bool { return a.Op != "le" && (isConst(a.A) || isConst(a.B)) }

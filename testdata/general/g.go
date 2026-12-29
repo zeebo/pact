@@ -1852,3 +1852,132 @@ func readBoundedRange(b boundedRange) int {
 	}
 	return b.n
 }
+
+// ---- loop guarded token preservation (Client.Write pattern) ----
+
+type taggedDecOutcome struct {
+	decision dep.DepDecision
+	state    tagState
+}
+
+//pact:pure
+func (o taggedDecOutcome) IsApplied() bool { return o.state == tagApplied }
+
+//pact:pure
+func (o taggedDecOutcome) IsUnknown() bool { return o.state != tagApplied && o.state != tagRejected }
+
+//pact:pure
+//pact:requires o.IsApplied()
+func (o taggedDecOutcome) Applied() dep.DepDecision { return o.decision }
+
+//pact:assume provides dep.DepValidDecision(o.Applied()) if err == nil && o.IsApplied()
+func sendWriteLoopTarget() (o taggedDecOutcome, err error) {
+	return taggedDecOutcome{}, nil
+}
+
+//pact:provides dep.DepValidDecision(o.Applied()) if err == nil && o.IsApplied()
+func clientWriteLoop(flag bool) (o taggedDecOutcome, err error) {
+	for {
+		outcome, err := sendWriteLoopTarget()
+		if err != nil {
+			return outcome, err
+		}
+		if outcome.IsUnknown() {
+			return outcome, nil
+		}
+		if outcome.IsApplied() {
+			return outcome, nil
+		}
+		if flag {
+			return outcome, nil
+		}
+	}
+}
+
+//pact:provides dep.DepValidDecision(o.Applied()) if err == nil && o.IsApplied()
+func clientWriteLoopWithIfMerge(flag bool) (o taggedDecOutcome, err error) {
+	for {
+		outcome, err := sendWriteLoopTarget()
+		if err != nil {
+			return outcome, err
+		}
+		if flag {
+			mayPanicHelper()
+		}
+		if outcome.IsApplied() {
+			return outcome, nil
+		}
+	}
+}
+
+// ---- //pact:clears (iterator pattern) ----
+
+//pact:permit IterReady(it *iter)
+
+type iter struct{}
+
+//pact:clears IterReady(it)
+//pact:assume provides IterReady(it) if ok
+func (it *iter) Next() (ok bool) { return false }
+
+//pact:borrows read IterReady(it)
+func (it *iter) Key() string { return "" }
+
+//pact:borrows read IterReady(it)
+func (it *iter) Value() string { return "" }
+
+func iterDrain(it *iter) {
+	for it.Next() {
+		_ = it.Key()
+		_ = it.Value()
+	}
+}
+
+func iterBreak(it *iter, stop bool) {
+	for it.Next() {
+		if stop {
+			_ = it.Key()
+			break
+		}
+		_ = it.Value()
+	}
+}
+
+func iterManualLoop(it *iter) {
+	for {
+		if !it.Next() {
+			break
+		}
+		_ = it.Key()
+		_ = it.Value()
+	}
+}
+
+func iterRepeatedIf(it *iter) {
+	if it.Next() {
+		_ = it.Key()
+	}
+	if it.Next() {
+		_ = it.Value()
+	}
+}
+
+//pact:permit IfaceIterReady(it ifaceIter)
+
+type ifaceIter interface {
+	//pact:clears IfaceIterReady(recv)
+	//pact:provides IfaceIterReady(recv) if ok
+	Next() (ok bool)
+	//pact:borrows read IfaceIterReady(recv)
+	Key() string
+}
+
+type noopIter struct{}
+
+//pact:provides IfaceIterReady(n) if ok
+func (n *noopIter) Next() (ok bool) { return false }
+
+//pact:borrows read IfaceIterReady(n)
+func (n *noopIter) Key() string { return "" }
+
+var _ ifaceIter = (*noopIter)(nil)
