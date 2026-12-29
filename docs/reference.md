@@ -45,7 +45,8 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 | [`invariant`](#invariant) | field, struct, slice/map type, local var, loop | built in | facts or comparisons that always hold for a field, struct, slice/map elements, local variable, or loop |
 | [`on`](#on) | type | built in | what an operation needs or gives |
 | [`strict`](#strict) | type | built in | every method needs a contract |
-| [`owned`](#owned) | struct type | shorthand | fields need `Own` |
+| [`owned`](#owned) | struct type or anonymous struct field | shorthand | fields need `Own` |
+| [`guarded`](#guarded) | struct type or anonymous struct field | shorthand | lock inside struct guards its fields |
 | [`carries`](#carries) | channel type | shorthand | sending hands permits over |
 | [`assume`](#assume) | body, or before a contract | built in | believe this |
 | [`assert`](#assert) | body | built in | check this |
@@ -904,6 +905,41 @@ Shorthand for:
 
 Only whoever holds `Own(x)` may touch the fields of `x`. See
 [Data with an owner](guide.md#data-with-an-owner).
+
+### `guarded`
+
+`//pact:guarded` or `//pact:guarded field`
+
+Shorthand, on a struct type or an anonymous inline struct field, for marking
+the struct `owned` and having its lock field guard `Own(v)`. If the struct has
+one lock field (any field whose type has a method mentioning `Inside`), the
+field name can be omitted. Helpers that run with the lock held can borrow the
+guard with `//pact:writes s.mu` or `//pact:reads s.mu`.
+
+```go
+type Store struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		count int
+	}
+}
+
+//pact:writes s.mu
+func (s *Store) addLocked() { s.mu.count++ }
+
+func (s *Store) Inc() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addLocked()
+}
+
+func (s *Store) Count() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.count
+}
+```
 
 ### `carries`
 

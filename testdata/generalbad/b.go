@@ -2515,3 +2515,113 @@ func badMultiPromoForgotUnlock() {
 func badMultiPromoNoLock(b *badMultiPromoEmb) int {
 	return b.d.n // want "reading b.d.n needs read Own.b.d."
 }
+
+//pact:guarded
+type badGuardedCounter struct {
+	sync.RWMutex
+	n int
+}
+
+func badGuardedNamedMisuse(c *badGuardedCounter) int {
+	c.RLock()
+	defer c.RUnlock()
+	c.n++ // want "writing c.n needs Own.c."
+	return c.n
+}
+
+func badGuardedNamedNoLock(c *badGuardedCounter) int {
+	return c.n // want "reading c.n needs read Own.c."
+}
+
+type badGuardedAnonStore struct {
+	//pact:guarded
+	mu struct {
+		badWrapRWMutex
+		n int
+		//pact:const
+		id int
+		//pact:invariant pos > 0
+		pos int
+	}
+}
+
+//pact:writes s.mu
+func (s *badGuardedAnonStore) incLocked() { s.mu.n++ }
+
+func badGuardedAnonNoLock(s *badGuardedAnonStore) int {
+	return s.mu.n // want "reading s.mu.n needs read Own.s.mu."
+}
+
+func badGuardedAnonWriteUnderRLock(s *badGuardedAnonStore) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.mu.n++ // want "writing s.mu.n needs Own.s.mu."
+}
+
+func badGuardedAnonHelperUnderRLock(s *badGuardedAnonStore) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.incLocked() // want "incLocked borrows Own.s.mu., which isn't established here"
+}
+
+func badGuardedAnonConstWrite(s *badGuardedAnonStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.id = 2 // want "s.mu.id is const"
+}
+
+func badGuardedAnonAddrEscape(s *badGuardedAnonStore) {
+	p := &s.mu // want "a pointer to s.mu would escape its access rules"
+	p.n = 1
+}
+
+func badGuardedAnonFieldAddrEscape(s *badGuardedAnonStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := &s.mu.n // want "a pointer into the owned .* would escape its owner"
+	*p = 1
+}
+
+func badGuardedAnonValueCopy(s *badGuardedAnonStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.mu // want "can't copy annotated anonymous struct s.mu by value"
+	_ = x
+}
+
+func badGuardedAnonRawInit() *badGuardedAnonStore {
+	var raw struct {
+		badWrapRWMutex
+		n   int
+		id  int
+		pos int
+	}
+	return &badGuardedAnonStore{mu: raw} // want "can't initialize annotated anonymous struct field mu from a value"
+}
+
+func badGuardedAnonZeroInvariant() *badGuardedAnonStore {
+	return &badGuardedAnonStore{} // want "invariant on .*pos requires 0 < 0"
+}
+
+func badGuardedAnonBreakInvariant(s *badGuardedAnonStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.pos = 0 // want "invariant on s.mu.pos requires 0 < 0"
+}
+
+func badGuardedAnonCopyStore(s *badGuardedAnonStore) badGuardedAnonStore {
+	return *s // want "copying a badGuardedAnonStore would copy its field mu.badWrapRWMutex"
+}
+
+type badRawAnonStore struct {
+	mu struct {
+		badWrapRWMutex
+		n   int
+		id  int
+		pos int
+	}
+}
+
+func badGuardedAnonPtrConvert(s *badGuardedAnonStore) *badRawAnonStore {
+	return (*badRawAnonStore)(s) // want "converting .badGuardedAnonStore to .badRawAnonStore would lose track"
+}

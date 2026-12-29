@@ -13,9 +13,9 @@ import (
 	"golang.org/x/tools/go/types/typeutil"
 )
 
-// invariant compiles one //pact:invariant directive on field v of struct n.
-func (c *checker) invariant(n *types.Named, v *types.Var, d directive) {
-	fk := fieldKey(n, v)
+// invariant compiles one //pact:invariant directive on field v of struct stKey.
+func (c *checker) invariant(stKey string, v *types.Var, d directive) {
+	fk := fieldKeyOf(stKey, v)
 	if fk == "" {
 		c.errorf(d.pos, "invariant on field %s needs a package-level struct type", v.Name())
 		return
@@ -1333,15 +1333,32 @@ func (c *checker) computeZeroUnsafeInvariants() {
 				}
 				switch u := n.Underlying().(type) {
 				case *types.Struct:
-					for fd := range u.Fields() {
-						fk := fieldKey(n, fd)
-						for _, inv := range c.invariants[fk] {
-							if !c.zeroSatisfiesInvariant(fd.Type(), inv) {
-								c.zeroUnsafeInv[tk] = true
-								if c.reading != "" {
-									c.sideZeroUnsafeInv[tk] = true
+					var checkStructZero func(st *types.Struct, curKey string) bool
+					checkStructZero = func(st *types.Struct, curKey string) bool {
+						unsafe := false
+						for fd := range st.Fields() {
+							fk := fieldKeyOf(curKey, fd)
+							for _, inv := range c.invariants[fk] {
+								if !c.zeroSatisfiesInvariant(fd.Type(), inv) {
+									c.zeroUnsafeInv[curKey] = true
+									if c.reading != "" {
+										c.sideZeroUnsafeInv[curKey] = true
+									}
+									unsafe = true
 								}
 							}
+							if fst, ok := types.Unalias(fd.Type()).(*types.Struct); ok {
+								if ak := fieldTypeKey(curKey, fd); ak != "" && checkStructZero(fst, ak) {
+									unsafe = true
+								}
+							}
+						}
+						return unsafe
+					}
+					if checkStructZero(u, tk) {
+						c.zeroUnsafeInv[tk] = true
+						if c.reading != "" {
+							c.sideZeroUnsafeInv[tk] = true
 						}
 					}
 					for _, inv := range c.structInvariants[tk] {
@@ -1434,12 +1451,21 @@ func (c *checker) typeHasInvariants(t types.Type) bool {
 	if !ok {
 		return false
 	}
-	if len(c.structInvariants[typeKey(t)]) > 0 {
+	return c.structKeyHasInvariants(st, typeKey(t))
+}
+
+func (c *checker) structKeyHasInvariants(st *types.Struct, tk string) bool {
+	if tk != "" && len(c.structInvariants[tk]) > 0 {
 		return true
 	}
 	for fd := range st.Fields() {
-		if len(c.invariants[fieldKey(t, fd)]) > 0 {
+		if len(c.invariants[fieldKeyOf(tk, fd)]) > 0 {
 			return true
+		}
+		if fst, ok := types.Unalias(fd.Type()).(*types.Struct); ok {
+			if ak := fieldTypeKey(tk, fd); ak != "" && c.structKeyHasInvariants(fst, ak) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1775,6 +1801,10 @@ func (f *fn) hasMapInvariants(t types.Type) bool {
 }
 
 func (f *fn) checkZeroInvariants(t types.Type, pos token.Pos) {
+	f.checkZeroInvariantsKey(typeKey(t), t, pos)
+}
+
+func (f *fn) checkZeroInvariantsKey(tk string, t types.Type, pos token.Pos) {
 	if (len(f.invariants) == 0 && len(f.structInvariants) == 0) || t == nil || isPtr(t) {
 		return
 	}
@@ -1784,7 +1814,7 @@ func (f *fn) checkZeroInvariants(t types.Type, pos token.Pos) {
 	}
 	for i := range st.NumFields() {
 		fd := st.Field(i)
-		fk := fieldKey(t, fd)
+		fk := fieldKeyOf(tk, fd)
 		if len(f.invariants[fk]) == 0 {
 			continue
 		}
@@ -1795,7 +1825,7 @@ func (f *fn) checkZeroInvariants(t types.Type, pos token.Pos) {
 		f.checkFieldInvariants(fk, v, pos, f.checker.str(t)+"."+fd.Name())
 		f.st = saved
 	}
-	if tk := typeKey(t); len(f.structInvariants[tk]) > 0 {
+	if len(f.structInvariants[tk]) > 0 {
 		saved := f.st
 		f.st = saved.clone()
 		v := f.zeroTypeValue(t, pos, 450, f.checker.str(t)+"{}")
@@ -1865,11 +1895,13 @@ func (f *fn) invariantOnPath(e ast.Expr) (invOwner, bool) {
 		if s == nil || s.Kind() != types.FieldVal {
 			return invOwner{}, false
 		}
-		cur := s.Recv()
-		idx := s.Index()
+		baseExpr, recv, idx := f.flattenSelector(x, s)
+		cur := recv
+		curKey := typeKey(recv)
 		for i, k := range idx {
 			if p, ok := cur.Underlying().(*types.Pointer); ok {
 				cur = p.Elem()
+				curKey = typeKey(cur)
 			}
 			st, ok := cur.Underlying().(*types.Struct)
 			if !ok {
@@ -1878,17 +1910,18 @@ func (f *fn) invariantOnPath(e ast.Expr) (invOwner, bool) {
 			fd := st.Field(k)
 			last := i == len(idx)-1
 			_, isInline := fd.Type().Underlying().(*types.Struct)
-			if len(f.invariants[fieldKey(cur, fd)]) > 0 && (last || isInline) {
+			if len(f.invariants[fieldKeyOf(curKey, fd)]) > 0 && (last || isInline) {
 				return invOwner{"invariant", fd.Name(), fd.Name()}, true
 			}
-			if len(f.structInvariants[typeKey(cur)]) > 0 && f.consts[fieldKey(cur, fd)] && (last || isInline) {
+			if len(f.structInvariants[curKey]) > 0 && f.consts[fieldKeyOf(curKey, fd)] && (last || isInline) {
 				sn := f.checker.str(cur)
 				return invOwner{"invariant", sn, sn}, true
 			}
+			curKey = fieldTypeKey(curKey, fd)
 			cur = fd.Type()
 		}
-		if !isPtr(s.Recv()) {
-			return f.invariantOnPath(x.X)
+		if !isPtr(recv) {
+			return f.invariantOnPath(baseExpr)
 		}
 	}
 	return invOwner{}, false

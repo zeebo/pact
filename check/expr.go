@@ -722,15 +722,17 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 			return
 		}
 		f.path(x, s, false, true)
-		if key, base := f.lastField(s); key != "" {
+		if key, baseKey, base, fdKey, fdTyp := f.lastFieldExpr(x, s); key != "" {
 			switch {
 			case len(f.defsOf(key)) > 0:
 				f.report(x.Pos(), "a pointer to %s would hide who uses what it stands for", src(x))
+			case fdKey != "" && fdKey != typeKey(fdTyp) && f.special[fdKey]:
+				f.report(x.Pos(), "a pointer to %s would escape its access rules", src(x))
 			case f.consts[key]:
 				f.report(x.Pos(), "a pointer to the const field %s could change it", src(x))
-			case f.owned[typeKey(base)]:
+			case f.owned[baseKey]:
 				f.report(x.Pos(), "a pointer into the owned %s would escape its owner", f.checker.str(base))
-			case f.hasAccess(base):
+			case f.hasAccessKey(baseKey):
 				f.report(x.Pos(), "a pointer to %s would escape its access rules", src(x))
 			}
 		}
@@ -749,22 +751,65 @@ func (c *checker) defsOf(field string) (out []*Def) {
 	return out
 }
 
-func (f *fn) lastField(s *types.Selection) (key string, base types.Type) {
-	t := s.Recv()
-	for i, k := range s.Index() {
+func (f *fn) lastFieldExpr(e *ast.SelectorExpr, s *types.Selection) (key, baseKey string, base types.Type, fdKey string, fdTyp types.Type) {
+	_, recv, idx := f.flattenSelector(e, s)
+	t := recv
+	curKey := typeKey(recv)
+	for i, k := range idx {
 		if p, ok := t.Underlying().(*types.Pointer); ok {
 			t = p.Elem()
+			curKey = typeKey(t)
 		}
 		st, ok := t.Underlying().(*types.Struct)
 		if !ok {
-			return "", nil
+			return "", "", nil, "", nil
 		}
-		if i == len(s.Index())-1 {
-			return fieldKey(t, st.Field(k)), t
+		fd := st.Field(k)
+		nextKey := fieldTypeKey(curKey, fd)
+		if i == len(idx)-1 {
+			return fieldKeyOf(curKey, fd), curKey, t, nextKey, fd.Type()
 		}
-		t = st.Field(k).Type()
+		curKey = nextKey
+		t = fd.Type()
 	}
-	return "", nil
+	return "", "", nil, "", nil
+}
+
+func (f *fn) exprTypeKey(e ast.Expr) string {
+	x := ast.Unparen(e)
+	if u, ok := x.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		x = ast.Unparen(u.X)
+	}
+	if sel, ok := x.(*ast.SelectorExpr); ok {
+		if s := f.info.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
+			if _, _, _, fdKey, _ := f.lastFieldExpr(sel, s); fdKey != "" {
+				return fdKey
+			}
+		}
+	}
+	return typeKey(f.info.TypeOf(x))
+}
+
+func (f *fn) exprBehindPtr(e ast.Expr) bool {
+	x := ast.Unparen(e)
+	if sel, ok := x.(*ast.SelectorExpr); ok {
+		if s := f.info.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
+			_, recv, idx := f.flattenSelector(sel, s)
+			t := recv
+			for _, k := range idx {
+				if _, ok := t.Underlying().(*types.Pointer); ok {
+					return true
+				}
+				st, ok := t.Underlying().(*types.Struct)
+				if !ok {
+					break
+				}
+				t = st.Field(k).Type()
+			}
+			return false
+		}
+	}
+	return isPtr(f.info.TypeOf(x))
 }
 
 func (f *fn) binary(e *ast.BinaryExpr) term {
@@ -1379,27 +1424,37 @@ func simpleType(t types.Type) bool {
 }
 
 func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
+	return f.compositeWithKey(e, addr, "")
+}
+
+func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 	typ := f.info.TypeOf(e)
 	t := typ.Underlying()
 	if p, ok := t.(*types.Pointer); ok { // elided & in a nested literal
 		typ, t, addr = p.Elem(), p.Elem().Underlying(), true
 	}
+	if tk == "" {
+		tk = typeKey(typ)
+	}
 	st, isStruct := t.(*types.Struct)
 	fields := map[string]term{}
 	fieldPos := map[string]token.Pos{}
+	anonLitInits := map[string]bool{}
 	keyed := false
 	for i, el := range e.Elts {
 		m := f.midExprMut
 		var to types.Type
+		var fd *types.Var
 		name := ""
 		var kvk term
 		if kv, ok := el.(*ast.KeyValueExpr); ok {
 			keyed = true
 			if isStruct {
 				name = kv.Key.(*ast.Ident).Name
-				for fd := range st.Fields() {
-					if fd.Name() == name {
-						to = fd.Type()
+				for sf := range st.Fields() {
+					if sf.Name() == name {
+						to = sf.Type()
+						fd = sf
 					}
 				}
 			} else {
@@ -1410,7 +1465,8 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 			}
 			el = kv.Value
 		} else if isStruct {
-			name, to = st.Field(i).Name(), st.Field(i).Type()
+			fd = st.Field(i)
+			name, to = fd.Name(), fd.Type()
 		}
 		switch t := t.(type) {
 		case *types.Slice:
@@ -1429,7 +1485,22 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 			continue
 		}
 		mVal := f.midExprMut
-		v := f.coerce(f.expr(el), el, to)
+		var v term
+		if isStruct && fd != nil {
+			if fk := fieldTypeKey(tk, fd); fk != "" && fk != typeKey(fd.Type()) && f.special[fk] {
+				if innerLit, ok := ast.Unparen(el).(*ast.CompositeLit); ok {
+					v = f.compositeWithKey(innerLit, true, fk)
+					anonLitInits[name] = true
+				} else {
+					v = f.coerce(f.expr(el), el, to)
+					f.report(el.Pos(), "can't initialize annotated anonymous struct field %s from a value; use a struct literal", fd.Name())
+				}
+			} else {
+				v = f.coerce(f.expr(el), el, to)
+			}
+		} else {
+			v = f.coerce(f.expr(el), el, to)
+		}
 		if f.midExprMut != mVal {
 			kvk = ""
 		}
@@ -1460,7 +1531,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		}
 		for i := range st.NumFields() {
 			fd := st.Field(i)
-			key := fieldKey(typ, fd)
+			key := fieldKeyOf(tk, fd)
 			v, set := fields[fd.Name()]
 			fpos := e.Pos()
 			if set {
@@ -1469,39 +1540,40 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 				v = f.zeroField(e, i, fd)
 				f.learnZeroFacts(fd.Type(), v, e.Pos())
 				if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
-					f.zeroConstFields(fd.Type(), fst, id+"."+fd.Name(), e.Pos())
-					f.made(fd.Type(), id+"."+fd.Name(), e.Pos())
-					f.checkZeroInvariants(fd.Type(), e.Pos())
-					f.fill(fd.Type(), fst, id+"."+fd.Name(), e.Pos(), true)
-					f.fillNested(fd.Type(), fst, id+"."+fd.Name(), e.Pos())
+					fk := fieldTypeKey(tk, fd)
+					f.zeroConstFieldsKey(fk, fst, id+"."+fd.Name(), e.Pos())
+					f.madeKey(fk, fd.Type(), id+"."+fd.Name(), e.Pos())
+					f.checkZeroInvariantsKey(fk, fd.Type(), e.Pos())
+					f.fillKey(fk, fst, id+"."+fd.Name(), e.Pos(), true)
+					f.fillNestedKey(fk, fst, id+"."+fd.Name(), e.Pos())
 				} else if arr, ok := fd.Type().Underlying().(*types.Array); ok && arr.Len() > 0 {
 					f.madeZero(arr.Elem(), e.Pos())
 				}
 			}
-			if f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name()) && (f.consts[key] || !addr) {
+			if !anonLitInits[fd.Name()] && f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name()) && (f.consts[key] || !addr) {
 				f.learn(eq(id+"."+fd.Name(), v))
 			}
 		}
 		if !addr {
 			f.learnPureDefs(typ, id, e.Pos())
 		}
-		if !f.checkStructInvariants(typeKey(typ), id, e.Pos(), f.checker.str(typ)) {
+		if !f.checkStructInvariants(tk, id, e.Pos(), f.checker.str(typ)) {
 			id = f.fresh(e.Lbrace, 1, litName(e))
 			if addr {
 				f.learn(ne(id, "nil"))
 			}
 		}
 		if addr {
-			f.made(typ, id, e.Pos())
+			f.madeKey(tk, typ, id, e.Pos())
 		} else {
 			f.madeReqTop(typ, id, e.Pos())
 		}
 		for i := range st.NumFields() {
-			if !addr && len(f.defsOf(fieldKey(typ, st.Field(i)))) > 0 {
+			if !addr && len(f.defsOf(fieldKeyOf(tk, st.Field(i)))) > 0 {
 				f.report(e.Pos(), "%s has a field that stands for permits, so build it with &", f.checker.str(typ))
 			}
 		}
-		f.fill(typ, st, id, e.Pos(), true)
+		f.fillKey(tk, st, id, e.Pos(), true)
 	default:
 		f.learn(ne(id, "nil"))
 		switch u := u.(type) {
@@ -1524,23 +1596,31 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 }
 
 func (f *fn) zeroConstFields(typ types.Type, st *types.Struct, id term, pos token.Pos) {
+	f.zeroConstFieldsKey(typeKey(typ), st, id, pos)
+}
+
+func (f *fn) zeroConstFieldsKey(tk string, st *types.Struct, id term, pos token.Pos) {
 	for i := range st.NumFields() {
 		fd := st.Field(i)
-		key := fieldKey(typ, fd)
+		key := fieldKeyOf(tk, fd)
 		if f.consts[key] {
 			f.learn(eq(id+"."+fd.Name(), f.zeroFieldPos(pos, i, fd)))
 		}
 		if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
-			f.zeroConstFields(fd.Type(), fst, id+"."+fd.Name(), pos)
+			f.zeroConstFieldsKey(fieldTypeKey(tk, fd), fst, id+"."+fd.Name(), pos)
 		}
 	}
 }
 
 func (f *fn) fill(typ types.Type, st *types.Struct, id term, pos token.Pos, need bool) {
+	f.fillKey(typeKey(typ), st, id, pos, need)
+}
+
+func (f *fn) fillKey(tk string, st *types.Struct, id term, pos token.Pos, need bool) {
 	// What a field stands for starts out inside it, so it must be given up.
 	for i := range st.NumFields() {
 		fd := st.Field(i)
-		for _, d := range f.defsOf(fieldKey(typ, fd)) {
+		for _, d := range f.defsOf(fieldKeyOf(tk, fd)) {
 			for _, a := range d.A {
 				a = a.replace(recvPH, id)
 				if len(a.Args) > 0 && f.st.entails(eq(a.Args[0], "nil")) {
@@ -1556,14 +1636,19 @@ func (f *fn) fill(typ types.Type, st *types.Struct, id term, pos token.Pos, need
 }
 
 func (f *fn) fillNested(typ types.Type, st *types.Struct, id term, pos token.Pos) {
+	f.fillNestedKey(typeKey(typ), st, id, pos)
+}
+
+func (f *fn) fillNestedKey(tk string, st *types.Struct, id term, pos token.Pos) {
 	for i := range st.NumFields() {
 		fd := st.Field(i)
 		if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
+			fk := fieldTypeKey(tk, fd)
 			sub := id + "." + fd.Name()
-			f.made(fd.Type(), sub, pos)
-			f.checkZeroInvariants(fd.Type(), pos)
-			f.fill(fd.Type(), fst, sub, pos, true)
-			f.fillNested(fd.Type(), fst, sub, pos)
+			f.madeKey(fk, fd.Type(), sub, pos)
+			f.checkZeroInvariantsKey(fk, fd.Type(), pos)
+			f.fillKey(fk, fst, sub, pos, true)
+			f.fillNestedKey(fk, fst, sub, pos)
 		} else if arr, ok := fd.Type().Underlying().(*types.Array); ok && arr.Len() > 0 {
 			f.madeZero(arr.Elem(), pos)
 		}
@@ -1571,20 +1656,29 @@ func (f *fn) fillNested(typ types.Type, st *types.Struct, id term, pos token.Pos
 }
 
 func (f *fn) fillNestedProvides(typ types.Type, st *types.Struct, id term, pos token.Pos) {
+	f.fillNestedProvidesKey(typeKey(typ), st, id, pos)
+}
+
+func (f *fn) fillNestedProvidesKey(tk string, st *types.Struct, id term, pos token.Pos) {
 	for i := range st.NumFields() {
 		fd := st.Field(i)
 		if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
+			fk := fieldTypeKey(tk, fd)
 			sub := id + "." + fd.Name()
-			f.madeProvides(fd.Type(), sub, pos)
-			f.fill(fd.Type(), fst, sub, pos, true)
-			f.fillNestedProvides(fd.Type(), fst, sub, pos)
+			f.madeProvidesKey(fk, sub, pos)
+			f.fillKey(fk, fst, sub, pos, true)
+			f.fillNestedProvidesKey(fk, fst, sub, pos)
 		}
 	}
 }
 
 // made applies the rule for new values of a type.
 func (f *fn) made(t types.Type, id term, pos token.Pos) {
-	op := f.op(t, "new")
+	f.madeKey(typeKey(t), t, id, pos)
+}
+
+func (f *fn) madeKey(tk string, t types.Type, id term, pos token.Pos) {
+	op := f.opKey(tk, "new")
 	if op == nil {
 		return
 	}
@@ -1606,7 +1700,11 @@ func (f *fn) made(t types.Type, id term, pos token.Pos) {
 }
 
 func (f *fn) madeProvides(t types.Type, id term, pos token.Pos) {
-	op := f.op(t, "new")
+	f.madeProvidesKey(typeKey(t), id, pos)
+}
+
+func (f *fn) madeProvidesKey(tk string, id term, pos token.Pos) {
+	op := f.opKey(tk, "new")
 	if op == nil {
 		return
 	}
@@ -1754,6 +1852,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 			behindPtr = true
 		}
 	}
+	curKey := typeKey(typ)
 	for i, k := range idx {
 		base := typ
 		p, ptr := typ.Underlying().(*types.Pointer)
@@ -1761,6 +1860,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 			behindPtr = true
 			snap = ""
 			base = p.Elem()
+			curKey = typeKey(base)
 			if i == 0 {
 				f.deref(baseExpr, t)
 			} else if t == "" || !f.st.entails(ne(t, "nil")) {
@@ -1773,13 +1873,13 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 			return ""
 		}
 		fd := st.Field(k)
-		key := fieldKey(base, fd)
+		key := fieldKeyOf(curKey, fd)
 		isConst := f.consts[key]
 		last := i == len(idx)-1
-		if isConst && last && write && (behindPtr || !private || len(f.structInvariants[typeKey(base)]) > 0) {
+		if isConst && last && write && (behindPtr || !private || len(f.structInvariants[curKey]) > 0) {
 			f.report(e.Pos(), "%s is const, so it can only be set when the struct is built", src(e))
 		}
-		if !write && !addrOnly && len(f.structInvariants[typeKey(base)]) > 0 {
+		if !write && !addrOnly && len(f.structInvariants[curKey]) > 0 {
 			baseTerm := t
 			if baseTerm == "" {
 				if snap == "" {
@@ -1789,11 +1889,11 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 				}
 				baseTerm = snap
 			}
-			f.giveInvariants(f.structInvariants[typeKey(base)], baseTerm, e.Pos())
+			f.giveInvariants(f.structInvariants[curKey], baseTerm, e.Pos())
 		}
-		if !isConst && f.hasAccess(base) {
+		if !isConst && f.hasAccessKey(curKey) {
 			if behindPtr {
-				f.access(e, t, types.NewPointer(base), e.Pos(), write)
+				f.accessKey(e, t, curKey, e.Pos(), write)
 			} else if !private {
 				f.report(e.Pos(), "%s is part of an owned %s held by value; use a pointer so its owner can be tracked", src(e), f.checker.str(base))
 			}
@@ -1802,15 +1902,21 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 			private = false
 		}
 		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
+		nextKey := fieldTypeKey(curKey, fd)
 		if !last && write && isInlineStruct && len(f.invariants[key]) > 0 {
 			f.report(e.Pos(), "can't modify a field of %s directly because %s has an invariant; assign %s as a whole", src(e), fd.Name(), fd.Name())
 		}
-		if last && !addrOnly && behindPtr && isInlineStruct && f.hasAccess(fd.Type()) {
-			sub := ""
-			if t != "" {
-				sub = t + "." + fd.Name()
+		if last && !addrOnly && isInlineStruct {
+			if behindPtr && f.hasAccessKey(nextKey) {
+				sub := ""
+				if t != "" {
+					sub = t + "." + fd.Name()
+				}
+				f.accessKey(e, sub, nextKey, e.Pos(), write)
 			}
-			f.access(e, sub, types.NewPointer(fd.Type()), e.Pos(), write)
+			if !write && nextKey != "" && nextKey != typeKey(fd.Type()) && f.special[nextKey] {
+				f.report(e.Pos(), "can't copy annotated anonymous struct %s by value", src(e))
+			}
 		}
 		if t != "" && (isConst || !behindPtr || (isInlineStruct && (!last || addrOnly))) {
 			t += "." + fd.Name()
@@ -1842,7 +1948,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 				f.giveFieldInvariants(key, snap, e.Pos())
 			}
 		}
-		if !write && !addrOnly && last && len(f.structInvariants[typeKey(fd.Type())]) > 0 {
+		if !write && !addrOnly && last && len(f.structInvariants[nextKey]) > 0 {
 			if t == "" {
 				if snap != "" {
 					t = snap
@@ -1854,6 +1960,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 			}
 			f.giveStructInvariants(fd.Type(), t, e.Pos())
 		}
+		curKey = nextKey
 		typ = fd.Type()
 	}
 	if t == "" && snap != "" {
@@ -1875,11 +1982,15 @@ func (f *fn) isPrivate(e ast.Expr) bool {
 
 // access checks that the function may touch *p, if its type has rules.
 func (f *fn) access(e ast.Expr, p term, typ types.Type, pos token.Pos, write bool) {
+	f.accessKey(e, p, typeKey(typ), pos, write)
+}
+
+func (f *fn) accessKey(e ast.Expr, p term, tk string, pos token.Pos, write bool) {
 	name, what := "read", "reading"
 	if write {
 		name, what = "write", "writing"
 	}
-	op := f.op(typ, name)
+	op := f.opKey(tk, name)
 	if op == nil {
 		return
 	}
@@ -1929,8 +2040,9 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 	}
 	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
 	cur := s.Recv()
+	curKey := f.exprTypeKey(e.X)
 	curTerm := x
-	behindPtr := false
+	behindPtr := f.exprBehindPtr(e.X)
 	if !isPtr(cur) && curTerm == "" {
 		if a := f.addr(e.X); a != "" {
 			curTerm = a
@@ -1944,6 +2056,7 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 		if ptr {
 			behindPtr = true
 			base = p.Elem()
+			curKey = typeKey(base)
 			if i == 0 {
 				f.deref(e.X, curTerm)
 			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
@@ -1955,9 +2068,9 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 			return
 		}
 		fd := st.Field(k)
-		isConst := f.consts[fieldKey(base, fd)]
-		if behindPtr && !isConst && f.hasAccess(base) {
-			f.access(e, curTerm, types.NewPointer(base), e.Pos(), ptrRecv)
+		isConst := f.consts[fieldKeyOf(curKey, fd)]
+		if behindPtr && !isConst && f.hasAccessKey(curKey) {
+			f.accessKey(e, curTerm, curKey, e.Pos(), ptrRecv)
 		}
 		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
 		if curTerm != "" && (isConst || !behindPtr || isInlineStruct) {
@@ -1965,6 +2078,7 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 		} else {
 			curTerm = ""
 		}
+		curKey = fieldTypeKey(curKey, fd)
 		cur = fd.Type()
 	}
 	p, ptr := cur.Underlying().(*types.Pointer)

@@ -83,7 +83,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 		case s.Kind() == types.MethodVal:
 			valToPtr := false
 			methodPtr := isPtr(s.Obj().(*types.Func).Signature().Recv().Type())
-			if len(s.Index()) == 1 && methodPtr && !isPtr(s.Recv()) {
+			if methodPtr && !isPtr(s.Recv()) {
 				if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
 					if fs := f.info.Selections[sel]; fs != nil && fs.Kind() == types.FieldVal {
 						recv = f.path(sel, fs, false, true)
@@ -101,7 +101,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 				if !isPtr(s.Recv()) && (recv == "" || (methodPtr && f.root(x.X) != nil)) {
 					recv = f.addr(x.X)
 				}
-				if t, embTyp, err := f.fieldPath(recv, s.Recv(), s.Index()[:len(s.Index())-1], methodPtr); err == nil && recv != "" {
+				if t, embTyp, _, _, err := f.fieldPathWithKey(recv, s.Recv(), f.exprTypeKey(x.X), f.exprBehindPtr(x.X), s.Index()[:len(s.Index())-1], methodPtr); err == nil && recv != "" {
 					if !methodPtr && isPtr(embTyp) {
 						recv = ""
 					} else {
@@ -127,7 +127,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 				recv = f.named(recv, x.X, 0)
 			}
 			if len(s.Index()) > 1 && !methodPtr {
-				if fk := embedded(s.Recv(), s.Index()[:len(s.Index())-1]); fk != "" && len(f.invariants[fk]) > 0 {
+				if fk := embeddedWithKey(s.Recv(), f.exprTypeKey(x.X), s.Index()[:len(s.Index())-1]); fk != "" && len(f.invariants[fk]) > 0 {
 					recv = f.named(recv, x.X, 0)
 					f.giveFieldInvariants(fk, recv, x.Pos())
 				}
@@ -835,7 +835,7 @@ func (f *fn) places(e *ast.CallExpr, pre string) map[string][]placeCand {
 		}
 		if sel, ok := x.(*ast.SelectorExpr); ok {
 			if s := f.info.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
-				key, _ := f.lastField(s)
+				key, _, _, _, _ := f.lastFieldExpr(sel, s)
 				return key
 			}
 		}
@@ -846,9 +846,10 @@ func (f *fn) places(e *ast.CallExpr, pre string) map[string][]placeCand {
 			idx := s.Index()
 			if len(idx) > 1 { // promoted from one or more embedded fields
 				hops := idx[:len(idx)-1]
+				recvKey := f.exprTypeKey(sel.X)
 				var cands []placeCand
 				for k := len(hops); k >= 1; k-- {
-					if key := embedded(s.Recv(), hops[:k]); key != "" {
+					if key := embeddedWithKey(s.Recv(), recvKey, hops[:k]); key != "" {
 						tail := embeddedSuffix(s.Recv(), hops, k)
 						cands = append(cands, placeCand{key: key, tail: tail})
 					}
@@ -892,18 +893,30 @@ func embeddedSuffix(t types.Type, hops []int, from int) string {
 }
 
 func embedded(t types.Type, idx []int) string {
+	return embeddedWithKey(t, "", idx)
+}
+
+func embeddedWithKey(t types.Type, curKey string, idx []int) string {
+	if curKey == "" {
+		curKey = typeKey(t)
+	}
 	for n, i := range idx {
 		if p, ok := t.Underlying().(*types.Pointer); ok {
 			t = p.Elem()
+			if curKey == "" {
+				curKey = typeKey(t)
+			}
 		}
 		st, ok := t.Underlying().(*types.Struct)
 		if !ok {
 			return ""
 		}
+		fd := st.Field(i)
 		if n == len(idx)-1 {
-			return fieldKey(t, st.Field(i))
+			return fieldKeyOf(curKey, fd)
 		}
-		t = st.Field(i).Type()
+		curKey = fieldTypeKey(curKey, fd)
+		t = fd.Type()
 	}
 	return ""
 }

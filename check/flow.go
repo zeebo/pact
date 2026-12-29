@@ -2877,7 +2877,7 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 			}
 			next := f.arithTerms(op, l, tx, ty, opPos)
 			f.pathSteps(l, baseExpr, recv, idx, base, true, false)
-			if key, _ := f.lastField(s); key != "" {
+			if key, _, _, _, _ := f.lastFieldExpr(l, s); key != "" {
 				f.checkFieldInvariants(key, next, l.Pos(), src(l))
 			}
 		} else {
@@ -2950,7 +2950,7 @@ func (f *fn) evalAssignTarget(l ast.Expr, t term) {
 	case *ast.SelectorExpr:
 		if s := f.info.Selections[l]; s != nil {
 			f.path(l, s, true, false)
-			if key, _ := f.lastField(s); key != "" {
+			if key, _, _, _, _ := f.lastFieldExpr(l, s); key != "" {
 				f.checkFieldInvariants(key, t, l.Pos(), src(l))
 			}
 		}
@@ -3028,10 +3028,11 @@ func (c *checker) hasConst(t types.Type) types.Type {
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
-		prefix := typeKey(t) + "."
-		if prefix != "." {
-			for k := range c.consts {
-				if strings.HasPrefix(k, prefix) {
+		if k := typeKey(t); k != "" {
+			prefix := k + "."
+			anonPrefix := k + "$"
+			for ck := range c.consts {
+				if strings.HasPrefix(ck, prefix) || strings.HasPrefix(ck, anonPrefix) {
 					return t
 				}
 			}
@@ -3055,8 +3056,8 @@ func (c *checker) hasDefs(t types.Type) (types.Type, string) {
 	case *types.Struct:
 		if k := typeKey(t); k != "" {
 			for _, d := range c.defs {
-				if strings.HasPrefix(d.Field, k+".") {
-					return t, d.Field[len(k)+1:]
+				if strings.HasPrefix(d.Field, k+".") || strings.HasPrefix(d.Field, k+"$") {
+					return t, strings.ReplaceAll(d.Field[len(k)+1:], "$", ".")
 				}
 			}
 		}

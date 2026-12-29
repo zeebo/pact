@@ -2826,3 +2826,109 @@ func usePreludeMapsCopy(dst, src map[string]int) {
 func usePreludeMapsClone(m map[string]int) map[string]int {
 	return maps.Clone(m)
 }
+
+// //pact:guarded on named struct types and anonymous inline struct fields.
+
+//pact:guarded
+type guardedCounter struct {
+	sync.RWMutex
+	n int
+}
+
+//pact:writes c
+func (c *guardedCounter) incLocked() { c.n++ }
+
+//pact:reads c
+func (c *guardedCounter) getLocked() int { return c.n }
+
+func useGuardedNamed() int {
+	c := &guardedCounter{}
+	c.Lock()
+	c.incLocked()
+	c.Unlock()
+	c.RLock()
+	defer c.RUnlock()
+	return c.getLocked()
+}
+
+//pact:guarded mu
+type guardedExplicitLock struct {
+	mu    sync.Mutex
+	other sync.Mutex
+	n     int
+}
+
+func useGuardedExplicit() {
+	g := &guardedExplicitLock{}
+	g.mu.Lock()
+	g.n++
+	g.mu.Unlock()
+}
+
+type guardedAnonStore struct {
+	//pact:guarded
+	mu struct {
+		wrapRWMutex
+		n int
+		//pact:const
+		id int
+		//pact:invariant pos > 0
+		pos int
+	}
+}
+
+//pact:writes s.mu
+func (s *guardedAnonStore) incLocked() { s.mu.n++ }
+
+//pact:reads s.mu
+func (s *guardedAnonStore) getLocked() int { return s.mu.n }
+
+//pact:nopanic
+func useGuardedAnonStore() int {
+	s := &guardedAnonStore{
+		mu: struct {
+			wrapRWMutex
+			n   int
+			id  int
+			pos int
+		}{id: 7, pos: 3},
+	}
+	id := s.mu.id // const inside anonymous guarded struct needs no lock
+	s.mu.Lock()
+	s.incLocked()
+	s.mu.pos = 5
+	q := 10 / s.mu.pos
+	s.mu.Unlock()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return id + q + s.getLocked()
+}
+
+// Custom lock declared after the guarded struct using it.
+type guardedWithCustomLock struct {
+	//pact:guarded
+	mu struct {
+		lateSpin
+		n int
+	}
+}
+
+type lateSpin struct{}
+
+//pact:assume nopanic
+//pact:assume provides Locked(l) && Inside(l)
+func (l *lateSpin) Acquire() {}
+
+//pact:assume nopanic
+//pact:requires Locked(l) && Inside(l)
+func (l *lateSpin) Release() {
+	//pact:use Locked(l) && Inside(l)
+}
+
+func useGuardedCustomLock() {
+	g := &guardedWithCustomLock{}
+	g.mu.Acquire()
+	g.mu.n++
+	g.mu.Release()
+}

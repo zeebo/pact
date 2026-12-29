@@ -251,3 +251,65 @@ func badAlways() {
 		t.Fatalf("expected single StraightLinePanic diagnostic in caller, got %v", res["caller"].diags)
 	}
 }
+
+func TestCrossPackageGuardedAnonStruct(t *testing.T) {
+	res := runPackages(t, []string{"store", "user"}, map[string]string{
+		"store": `package store
+
+import "sync"
+
+type WrapMu struct {
+	sync.RWMutex
+}
+
+type Store struct {
+	//pact:guarded
+	Mu struct {
+		WrapMu
+		N int
+	}
+}
+
+//pact:writes s.Mu
+func (s *Store) IncLocked() { s.Mu.N++ }
+`,
+		"user": `package user
+
+import "store"
+
+func ok(s *store.Store) int {
+	s.Mu.Lock()
+	s.Mu.N++
+	s.IncLocked()
+	s.Mu.Unlock()
+
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
+	return s.Mu.N
+}
+
+func badNoLock(s *store.Store) int {
+	return s.Mu.N
+}
+
+func badWriteUnderRLock(s *store.Store) {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
+	s.Mu.N++
+}
+`,
+	})
+
+	if len(res["store"].diags) != 0 {
+		t.Fatalf("unexpected store diagnostics: %v", res["store"].diags)
+	}
+	if len(res["user"].diags) != 2 {
+		t.Fatalf("expected 2 diagnostics in user, got %v", res["user"].diags)
+	}
+	if !strings.Contains(res["user"].diags[0].Message, "needs read Own(s.Mu)") {
+		t.Fatalf("unexpected first diagnostic: %v", res["user"].diags[0])
+	}
+	if !strings.Contains(res["user"].diags[1].Message, "needs Own(s.Mu)") {
+		t.Fatalf("unexpected second diagnostic: %v", res["user"].diags[1])
+	}
+}

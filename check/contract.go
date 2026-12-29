@@ -470,9 +470,11 @@ const recvPH = idOpen + "recv" + idClose
 
 // A named value that contracts can mention.
 type symbol struct {
-	t     term
-	typ   types.Type
-	place string // the field it is, if any
+	t         term
+	typ       types.Type
+	place     string // the field it is, if any
+	typeKey   string // synthetic type key for anonymous inline structs, or typeKey(typ)
+	behindPtr bool   // reached through a pointer (fixed address for inline structs)
 }
 
 // A compiler turns the text of a directive into asserts.
@@ -760,11 +762,17 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 		if !ok {
 			return s, fmt.Errorf("no field %s", types.ExprString(e))
 		}
-		t, tt, err := k.c.fieldPath(s.t, s.typ, idx, false)
+		t, tt, tk, behindPtr, err := k.c.fieldPathWithKey(s.t, s.typ, s.typeKey, s.behindPtr, idx, false)
 		if err != nil {
 			return s, err
 		}
-		return symbol{t, tt, k.c.placeOf(s.typ, idx, v)}, nil
+		return symbol{
+			t:         t,
+			typ:       tt,
+			place:     k.c.placeOfWithKey(s.typ, s.typeKey, idx, v),
+			typeKey:   tk,
+			behindPtr: behindPtr,
+		}, nil
 	}
 	return symbol{}, fmt.Errorf("%q isn't a value a contract can name", types.ExprString(e))
 }
@@ -776,43 +784,66 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 // struct for a pointer-receiver method), the leaf inline struct also needs no
 // const mark.
 func (c *checker) fieldPath(t term, typ types.Type, idx []int, addr bool) (term, types.Type, error) {
-	behindPtr := false
+	nt, ntyp, _, _, err := c.fieldPathWithKey(t, typ, "", false, idx, addr)
+	return nt, ntyp, err
+}
+
+func (c *checker) fieldPathWithKey(t term, typ types.Type, curKey string, behindPtr bool, idx []int, addr bool) (term, types.Type, string, bool, error) {
+	if curKey == "" {
+		curKey = typeKey(typ)
+	}
 	for n, i := range idx {
 		base := typ
 		p, ptr := typ.Underlying().(*types.Pointer)
 		if ptr {
 			behindPtr = true
 			base = p.Elem()
+			if curKey == "" {
+				curKey = typeKey(base)
+			}
 		}
 		st, ok := base.Underlying().(*types.Struct)
 		if !ok {
-			return "", nil, fmt.Errorf("not a struct")
+			return "", nil, "", false, fmt.Errorf("not a struct")
 		}
 		f := st.Field(i)
 		_, isInlineStruct := f.Type().Underlying().(*types.Struct)
-		inlineStep := isInlineStruct && (addr || n < len(idx)-1)
-		if behindPtr && !inlineStep && !c.consts[fieldKey(base, f)] {
-			return "", nil, fmt.Errorf("field %s can change; mark it //pact:const to mention it", f.Name())
+		nextKey := fieldTypeKey(curKey, f)
+		inlineStep := isInlineStruct && (addr || n < len(idx)-1 || c.owned[nextKey])
+		if behindPtr && !inlineStep && !c.consts[fieldKeyOf(curKey, f)] {
+			return "", nil, "", false, fmt.Errorf("field %s can change; mark it //pact:const to mention it", f.Name())
 		}
-		t, typ = t+"."+f.Name(), f.Type()
+		t, typ, curKey = t+"."+f.Name(), f.Type(), nextKey
 	}
-	return t, typ, nil
+	return t, typ, curKey, behindPtr, nil
 }
 
 // placeOf returns the key of the field that a path leads to.
 func (c *checker) placeOf(typ types.Type, idx []int, v *types.Var) string {
+	return c.placeOfWithKey(typ, "", idx, v)
+}
+
+func (c *checker) placeOfWithKey(typ types.Type, curKey string, idx []int, v *types.Var) string {
+	if curKey == "" {
+		curKey = typeKey(typ)
+	}
 	for n, i := range idx {
 		if p, ok := typ.Underlying().(*types.Pointer); ok {
 			typ = p.Elem()
+			if curKey == "" {
+				curKey = typeKey(typ)
+			}
 		}
 		if n == len(idx)-1 {
-			return fieldKey(typ, v)
+			return fieldKeyOf(curKey, v)
 		}
 		st, ok := typ.Underlying().(*types.Struct)
 		if !ok {
 			break
 		}
-		typ = st.Field(i).Type()
+		fd := st.Field(i)
+		curKey = fieldTypeKey(curKey, fd)
+		typ = fd.Type()
 	}
 	return ""
 }
@@ -834,8 +865,27 @@ func typeKey(t types.Type) string {
 }
 
 func fieldKey(base types.Type, f *types.Var) string {
-	if k := typeKey(base); k != "" {
-		return k + "." + f.Name()
+	return fieldKeyOf(typeKey(base), f)
+}
+
+func fieldKeyOf(baseKey string, f *types.Var) string {
+	if baseKey != "" {
+		return baseKey + "." + f.Name()
+	}
+	return ""
+}
+
+// fieldTypeKey returns the type key for field f of a struct whose key is
+// parentKey: the named type key if f has a named type, or parentKey+"$"+f.Name()
+// if f is an anonymous inline struct.
+func fieldTypeKey(parentKey string, f *types.Var) string {
+	if k := typeKey(f.Type()); k != "" {
+		return k
+	}
+	if parentKey != "" {
+		if _, ok := types.Unalias(f.Type()).(*types.Struct); ok {
+			return parentKey + "$" + f.Name()
+		}
 	}
 	return ""
 }
@@ -1320,10 +1370,21 @@ func (k *compiler) resolve(fun ast.Expr) *TokenDecl {
 // fits checks the type of a token argument.
 func (c *checker) fits(s symbol, d *TokenDecl, i int, free bool) error {
 	if d.Key == Own && s.typ != nil && !free {
-		if _, ptr := under(s.typ).(*types.Pointer); !ptr || !c.owned[typeKey(s.typ)] {
-			return fmt.Errorf("Own is for a pointer to a type marked //pact:owned")
+		if _, ptr := under(s.typ).(*types.Pointer); ptr && c.owned[typeKey(s.typ)] {
+			return nil
 		}
-		return nil
+		if s.behindPtr {
+			if _, isSt := under(s.typ).(*types.Struct); isSt {
+				tk := s.typeKey
+				if tk == "" {
+					tk = typeKey(s.typ)
+				}
+				if c.owned[tk] {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("Own is for a pointer to a type marked //pact:owned or a guarded struct field")
 	}
 	if d.Loose[i] || s.typ == nil {
 		return nil // anything goes, or a pattern variable

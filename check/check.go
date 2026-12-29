@@ -450,29 +450,35 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 			}
 		}
 	}
-	for k := range c.owned {
+	markSpecial := func(k string) {
 		c.special[k] = true
+		if i := strings.IndexByte(k, '$'); i > 0 {
+			c.special[k[:i]] = true
+		}
+	}
+	for k := range c.owned {
+		markSpecial(k)
 	}
 	for k := range c.consts {
-		c.special[k[:strings.LastIndex(k, ".")]] = true
+		markSpecial(k[:strings.LastIndex(k, ".")])
 	}
 	for k := range c.invariants {
-		c.special[k[:strings.LastIndex(k, ".")]] = true
+		markSpecial(k[:strings.LastIndex(k, ".")])
 	}
 	for k := range c.structInvariants {
-		c.special[k] = true
+		markSpecial(k)
 	}
 	for k := range c.elemInvariants {
-		c.special[k] = true
+		markSpecial(k)
 	}
 	for k := range c.mapInvariants {
-		c.special[k] = true
+		markSpecial(k)
 	}
 	if len(c.zeroUnsafeInv) > 0 {
 		c.hasAnyNewReq = true
 	}
 	for k, op := range c.ops {
-		c.special[k[:strings.Index(k, "#")]] = true
+		markSpecial(k[:strings.Index(k, "#")])
 		if strings.HasSuffix(k, "#new") && hasReqClause(op) {
 			c.hasAnyNewReq = true
 		}
@@ -2000,18 +2006,25 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	noNames := func(name string) (symbol, error) { return symbol{}, fmt.Errorf("unknown name %s", name) }
 
 	type fieldMark struct {
-		st *types.Named
-		f  *types.Var
-		d  directive
+		st    types.Type
+		stKey string
+		f     *types.Var
+		d     directive
 	}
 	type typeMark struct {
 		n *types.Named
 		d directive
 	}
+	type guardedMark struct {
+		st    *types.Struct
+		stKey string
+		d     directive
+	}
 	var wheres []fieldMark
 	var invs []fieldMark
 	var typeInvs []typeMark
 	var ops []typeMark
+	var guardeds []guardedMark
 	type strictMark struct {
 		n   *types.Named
 		pos token.Pos
@@ -2082,6 +2095,19 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						on("new provides Own(v)")
 						on("read borrows read Own(v)")
 						on("write borrows Own(v)")
+					case "guarded":
+						st, ok := n.Underlying().(*types.Struct)
+						if !ok {
+							c.errorf(d.pos, "guarded is for struct types or anonymous struct fields")
+							c.used[d.pos] = true
+							continue
+						}
+						k := typeKey(n)
+						c.owned[k] = true
+						if c.reading != "" {
+							c.sideOwned[k] = true
+						}
+						guardeds = append(guardeds, guardedMark{st, k, d})
 					case "carries":
 						on("send requires " + d.text)
 						on("recv provides " + d.text + " if ok")
@@ -2106,35 +2132,80 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 				if !ok {
 					continue
 				}
-				for _, f := range st.Fields.List {
-					for _, d := range parseDirectives(f.Doc, f.Comment) {
-						if d.verb == "assume" {
-							if v, _ := cutWord(d.text); v == "invariant" {
-								c.used[d.pos] = true
-								c.errorf(d.pos, "invariant can't be assumed")
-							}
-							continue
-						}
-						if d.verb != "const" && d.verb != "guards" && d.verb != "where" && d.verb != "invariant" {
-							continue
-						}
-						c.used[d.pos] = true
-						for _, v := range c.fieldVars(n, f) {
-							switch d.verb {
-							case "const":
-								fk := fieldKey(n, v)
-								c.consts[fk] = true
-								if c.reading != "" {
-									c.sideConsts[fk] = true
+				var scanStructFields func(stTyp types.Type, stKey string, astSt *ast.StructType)
+				scanStructFields = func(stTyp types.Type, stKey string, astSt *ast.StructType) {
+					for _, f := range astSt.Fields.List {
+						anonAST, isAnonAST := f.Type.(*ast.StructType)
+						vars := c.fieldVars(stTyp, f)
+						for _, d := range parseDirectives(f.Doc, f.Comment) {
+							if d.verb == "assume" {
+								if v, _ := cutWord(d.text); v == "invariant" {
+									c.used[d.pos] = true
+									c.errorf(d.pos, "invariant can't be assumed")
 								}
-							case "invariant":
-								invs = append(invs, fieldMark{n, v, d})
-							default:
-								wheres = append(wheres, fieldMark{n, v, d})
+								continue
+							}
+							if d.verb != "const" && d.verb != "guards" && d.verb != "where" && d.verb != "invariant" && d.verb != "guarded" && d.verb != "owned" {
+								continue
+							}
+							c.used[d.pos] = true
+							for _, v := range vars {
+								switch d.verb {
+								case "const":
+									fk := fieldKeyOf(stKey, v)
+									c.consts[fk] = true
+									if c.reading != "" {
+										c.sideConsts[fk] = true
+									}
+								case "invariant":
+									invs = append(invs, fieldMark{stTyp, stKey, v, d})
+								case "guarded":
+									if !isAnonAST {
+										c.errorf(d.pos, "guarded on a field is for an anonymous struct; put //pact:guarded on its type instead")
+										continue
+									}
+									fst, ok := v.Type().Underlying().(*types.Struct)
+									if !ok {
+										continue
+									}
+									ak := fieldTypeKey(stKey, v)
+									c.owned[ak] = true
+									fk := fieldKeyOf(stKey, v)
+									c.consts[fk] = true
+									if c.reading != "" {
+										c.sideOwned[ak] = true
+										c.sideConsts[fk] = true
+									}
+									guardeds = append(guardeds, guardedMark{fst, ak, d})
+								case "owned":
+									if !isAnonAST {
+										c.errorf(d.pos, "owned on a field is for an anonymous struct; put //pact:owned on its type instead")
+										continue
+									}
+									ak := fieldTypeKey(stKey, v)
+									c.owned[ak] = true
+									fk := fieldKeyOf(stKey, v)
+									c.consts[fk] = true
+									if c.reading != "" {
+										c.sideOwned[ak] = true
+										c.sideConsts[fk] = true
+									}
+									c.installOwnedOps(ak)
+								default:
+									wheres = append(wheres, fieldMark{stTyp, stKey, v, d})
+								}
+							}
+						}
+						if isAnonAST {
+							for _, v := range vars {
+								if ak := fieldTypeKey(stKey, v); ak != "" {
+									scanStructFields(v.Type(), ak, anonAST)
+								}
 							}
 						}
 					}
 				}
+				scanStructFields(n, typeKey(n), st)
 			}
 		}
 	}
@@ -2255,13 +2326,13 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	}
 
 	for _, w := range wheres {
-		c.where(w.st, w.f, w.d)
+		c.where(w.st, w.stKey, w.f, w.d)
 	}
 	for _, td := range sortedKeys(defs, func(t *TokenDecl) string { return t.Key }) {
 		defs[td]()
 	}
 	for _, inv := range invs {
-		c.invariant(inv.st, inv.f, inv.d)
+		c.invariant(inv.stKey, inv.f, inv.d)
 	}
 	for _, inv := range typeInvs {
 		c.typeInvariant(inv.n, inv.d)
@@ -2411,6 +2482,9 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 			}
 		}
 	}
+	for _, g := range guardeds {
+		c.applyGuarded(g.st, g.stKey, g.d)
+	}
 	for _, k := range slices.Sorted(maps.Keys(strict)) {
 		sm := strict[k]
 		mset := types.NewMethodSet(types.NewPointer(sm.n))
@@ -2462,15 +2536,114 @@ func (c *checker) redundant(d directive, fn *types.Func, key string, one *Contra
 	}
 }
 
+func (c *checker) installOwnedOps(tk string) {
+	add := func(op, verb, tok string) {
+		key := tk + "#" + op
+		spec := c.ops[key]
+		if spec == nil {
+			spec = &TypeOp{}
+		}
+		spec.Clauses = append(spec.Clauses, Clause{
+			Verb: verb,
+			A:    []Assert{{Token: tok, Args: []term{valuePH}}},
+		})
+		c.ops[key] = spec
+		if c.reading != "" {
+			c.sideOps[key] = true
+		}
+	}
+	add("new", "provides", Own)
+	add("read", "borrows", readPrefix+Own)
+	add("write", "borrows", Own)
+}
+
+func (c *checker) isLockType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	insideKey := preludePath + ".Inside"
+	mset := types.NewMethodSet(types.NewPointer(t))
+	for sel := range mset.Methods() {
+		fn, ok := sel.Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		ct := c.contract(fn)
+		if ct == nil {
+			continue
+		}
+		for _, cl := range ct.Clauses {
+			for _, a := range cl.A {
+				if strings.TrimPrefix(a.Token, readPrefix) == insideKey {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (c *checker) applyGuarded(st *types.Struct, stKey string, d directive) {
+	want := strings.TrimSpace(d.text)
+	var lockFd *types.Var
+	if want != "" {
+		for fd := range st.Fields() {
+			if fd.Name() == want {
+				lockFd = fd
+				break
+			}
+		}
+		if lockFd == nil {
+			c.errorf(d.pos, "guarded: no field named %s", want)
+			return
+		}
+		if !c.isLockType(lockFd.Type()) {
+			c.errorf(d.pos, "guarded: field %s is not a lock type (no method mentions Inside)", want)
+			return
+		}
+	} else {
+		var matches []*types.Var
+		for fd := range st.Fields() {
+			if c.isLockType(fd.Type()) {
+				matches = append(matches, fd)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			c.errorf(d.pos, "guarded struct has no lock field")
+			return
+		case 1:
+			lockFd = matches[0]
+		default:
+			c.errorf(d.pos, "guarded struct has multiple lock fields; write //pact:guarded <field>")
+			return
+		}
+	}
+	c.installOwnedOps(stKey)
+	lockKey := fieldKeyOf(stKey, lockFd)
+	c.consts[lockKey] = true
+	insideKey := preludePath + ".Inside"
+	defKey := insideKey + "@" + lockKey
+	c.defs[defKey] = &Def{
+		Token: insideKey,
+		Field: lockKey,
+		A:     []Assert{{Token: Own, Args: []term{recvPH}}},
+	}
+	if c.reading != "" {
+		c.sideConsts[lockKey] = true
+		c.sideDefs[defKey] = true
+	}
+}
+
 // fieldVars returns the fields that one line of a struct declares.
-func (c *checker) fieldVars(n *types.Named, f *ast.Field) (out []*types.Var) {
+func (c *checker) fieldVars(stTyp types.Type, f *ast.Field) (out []*types.Var) {
 	for _, id := range f.Names {
 		if v, ok := c.info.Defs[id].(*types.Var); ok {
 			out = append(out, v)
 		}
 	}
 	if len(f.Names) == 0 { // embedded
-		st, ok := n.Underlying().(*types.Struct)
+		st, ok := stTyp.Underlying().(*types.Struct)
 		if !ok {
 			return out
 		}
@@ -2484,7 +2657,7 @@ func (c *checker) fieldVars(n *types.Named, f *ast.Field) (out []*types.Var) {
 }
 
 // where records what an abstract token means for one field.
-func (c *checker) where(n *types.Named, v *types.Var, d directive) {
+func (c *checker) where(stTyp types.Type, stKey string, v *types.Var, d directive) {
 	text := d.text
 	if d.verb == "guards" {
 		text = "Inside(" + v.Name() + ") = " + text
@@ -2495,14 +2668,14 @@ func (c *checker) where(n *types.Named, v *types.Var, d directive) {
 		c.errorf(d.pos, "want //pact:where Name(%s) = ...", v.Name())
 		return
 	}
-	ptr := types.NewPointer(n)
+	ptr := types.NewPointer(stTyp)
 	k := &compiler{c: c, pos: d.pos, lookup: func(name string) (symbol, error) {
 		obj, idx, _ := types.LookupFieldOrMethod(ptr, true, c.pkg, name)
 		if _, ok := obj.(*types.Var); !ok {
 			return symbol{}, fmt.Errorf("unknown field %s", name)
 		}
-		t, typ, err := c.fieldPath(recvPH, ptr, idx, false)
-		return symbol{t: t, typ: typ}, err
+		t, typ, tk, behindPtr, err := c.fieldPathWithKey(recvPH, ptr, stKey, false, idx, false)
+		return symbol{t: t, typ: typ, typeKey: tk, behindPtr: behindPtr}, err
 	}}
 	ne, err := parser.ParseExpr(name)
 	var td *TokenDecl
@@ -2513,7 +2686,7 @@ func (c *checker) where(n *types.Named, v *types.Var, d directive) {
 		c.errorf(d.pos, "%s isn't an abstract token", name)
 		return
 	}
-	field := fieldKey(n, v)
+	field := fieldKeyOf(stKey, v)
 	was := c.consts[field]
 	c.consts[field] = true // contracts name the field itself
 	as, err := k.asserts(def)
@@ -2623,7 +2796,14 @@ func (c *checker) op(t types.Type, op string) *TypeOp {
 	if len(c.ops) == 0 || t == nil {
 		return nil
 	}
-	return c.ops[typeKey(t)+"#"+op]
+	return c.opKey(typeKey(t), op)
+}
+
+func (c *checker) opKey(tk, op string) *TypeOp {
+	if len(c.ops) == 0 || tk == "" {
+		return nil
+	}
+	return c.ops[tk+"#"+op]
 }
 
 func hasReqClause(op *TypeOp) bool {
@@ -3278,7 +3458,11 @@ func sliceLitLen(info *types.Info, lit *ast.CompositeLit) (maxLen int64, keyed b
 }
 
 func (c *checker) hasAccess(t types.Type) bool {
-	return c.op(t, "read") != nil || c.op(t, "write") != nil
+	return c.hasAccessKey(typeKey(t))
+}
+
+func (c *checker) hasAccessKey(tk string) bool {
+	return c.opKey(tk, "read") != nil || c.opKey(tk, "write") != nil
 }
 
 // rule parses "[(x T, ...)] A && B gives C" or "A becomes B".
