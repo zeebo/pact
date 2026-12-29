@@ -2850,15 +2850,29 @@ func (c *checker) conversions() {
 			}
 		}
 	}
+	directCallIdent := map[*ast.Ident]bool{}
+	for _, file := range c.pass.Files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && !c.info.Types[call.Fun].IsType() {
+				if id := funcIdent(called(c.info, call)); id != nil {
+					directCallIdent[id] = true
+				}
+			}
+			return true
+		})
+	}
 	instIDs := slices.SortedFunc(maps.Keys(c.info.Instances), func(a, b *ast.Ident) int {
 		return cmp.Compare(a.Pos(), b.Pos())
 	})
 	for _, id := range instIDs {
 		inst := c.info.Instances[id]
 		var tps *types.TypeParamList
+		instFK := ""
 		switch obj := c.info.Uses[id].(type) {
 		case *types.Func:
-			tps = obj.Origin().Signature().TypeParams()
+			orig := obj.Origin()
+			tps = orig.Signature().TypeParams()
+			instFK = funcKey(orig)
 		case *types.TypeName:
 			switch t := obj.Type().(type) {
 			case *types.Named:
@@ -2868,7 +2882,7 @@ func (c *checker) conversions() {
 			}
 		}
 		for i := range min(tps.Len(), inst.TypeArgs.Len()) {
-			c.convert(id.Pos(), inst.TypeArgs.At(i), tps.At(i).Constraint())
+			c.convertInst(id.Pos(), inst.TypeArgs.At(i), tps.At(i).Constraint(), instFK, directCallIdent[id])
 		}
 	}
 	for _, file := range c.pass.Files {
@@ -2931,7 +2945,7 @@ func (c *checker) assertInterface(pos token.Pos, from, to types.Type) {
 	}
 }
 
-func constraintHasChan(it *types.Interface, from types.Type) bool {
+func constraintHasUnderlying(it *types.Interface, from types.Type, match func(types.Type) bool) bool {
 	if it.IsMethodSet() {
 		return false
 	}
@@ -2951,7 +2965,7 @@ func constraintHasChan(it *types.Interface, from types.Type) bool {
 				}
 			}
 		default:
-			if _, ok := u.Underlying().(*types.Chan); ok && typeKey(u) != typeKey(from) {
+			if match(u.Underlying()) && typeKey(u) != typeKey(from) {
 				return true
 			}
 		}
@@ -2960,14 +2974,68 @@ func constraintHasChan(it *types.Interface, from types.Type) bool {
 	return walk(it)
 }
 
+func stdlibSliceInvAllowed(fk string, directCall bool) bool {
+	switch fk {
+	case "slices.Clone", "slices.Clip", "slices.Grow", "slices.Reverse",
+		"slices.Concat", "slices.Repeat",
+		"slices.Sort", "slices.SortFunc", "slices.SortStableFunc",
+		"slices.BinarySearch", "slices.BinarySearchFunc",
+		"slices.Contains", "slices.ContainsFunc",
+		"slices.Index", "slices.IndexFunc",
+		"slices.Equal", "slices.EqualFunc",
+		"slices.Compare", "slices.CompareFunc",
+		"slices.Min", "slices.MinFunc", "slices.Max", "slices.MaxFunc",
+		"slices.IsSorted", "slices.IsSortedFunc",
+		"slices.Values", "slices.All", "slices.Backward", "slices.Chunk":
+		return true
+	case "slices.Insert", "slices.Replace",
+		"slices.Delete", "slices.DeleteFunc", "slices.Compact", "slices.CompactFunc":
+		return directCall
+	}
+	return false
+}
+
+func stdlibMapInvAllowed(fk string, directCall bool) bool {
+	switch fk {
+	case "maps.Clone", "maps.Equal", "maps.EqualFunc",
+		"maps.DeleteFunc", "maps.Keys", "maps.Values", "maps.All":
+		return true
+	case "maps.Copy":
+		return directCall
+	}
+	return false
+}
+
 func (c *checker) convert(pos token.Pos, from, to types.Type) {
+	c.convertInst(pos, from, to, "", false)
+}
+
+func (c *checker) convertInst(pos token.Pos, from, to types.Type, instFK string, directCall bool) {
 	it, ok := to.Underlying().(*types.Interface)
 	if !ok {
 		return
 	}
-	if _, isChan := from.Underlying().(*types.Chan); isChan && constraintHasChan(it, from) {
+	if _, isChan := from.Underlying().(*types.Chan); isChan && constraintHasUnderlying(it, from, func(u types.Type) bool { _, ok := u.(*types.Chan); return ok }) {
 		if c.op(from, "send") != nil || c.op(from, "recv") != nil || c.op(from, "close") != nil {
 			c.errorf(pos, "using %s as %s would lose its channel contract", c.str(from), c.str(to))
+		}
+	}
+	if !isPtr(from) && len(c.elemInvariants) > 0 {
+		if _, isSlice := from.Underlying().(*types.Slice); isSlice && len(c.elemInvariants[typeKey(from)]) > 0 && !stdlibSliceInvAllowed(instFK, directCall) &&
+			constraintHasUnderlying(it, from, func(u types.Type) bool { _, ok := u.(*types.Slice); return ok }) {
+			c.errorf(pos, "using %s as %s could break its slice element invariant", c.str(from), c.str(to))
+		}
+	}
+	if !isPtr(from) && len(c.mapInvariants) > 0 {
+		if _, isMap := from.Underlying().(*types.Map); isMap && len(c.mapInvariants[typeKey(from)]) > 0 && !stdlibMapInvAllowed(instFK, directCall) &&
+			constraintHasUnderlying(it, from, func(u types.Type) bool { _, ok := u.(*types.Map); return ok }) {
+			c.errorf(pos, "using %s as %s could break its map invariant", c.str(from), c.str(to))
+		}
+	}
+	if !isPtr(from) {
+		if _, isStruct := from.Underlying().(*types.Struct); isStruct && (c.typeHasInvariants(from) || c.hasConst(from) != nil) &&
+			constraintHasUnderlying(it, from, func(u types.Type) bool { _, ok := u.(*types.Struct); return ok }) {
+			c.errorf(pos, "using %s as %s could break its struct contract", c.str(from), c.str(to))
 		}
 	}
 	for im := range it.Methods() {

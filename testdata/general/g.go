@@ -2688,3 +2688,50 @@ func useExprFreshNoCollision(m *Spin, s []int) {
 		_ = sub
 	}
 }
+
+// ---- soundness audit positive regressions ----
+
+//pact:invariant v > 0
+type auditPosSlice []int
+
+func useAuditStdlibSafeOps(s auditPosSlice) {
+	if len(s) >= 2 {
+		_ = slices.Delete(s, 0, 0)
+		_ = slices.Replace(s, 0, 1, 5)
+	}
+}
+
+//pact:requires x >= 0
+func useAuditLoopInvFirstStmt(x, n int) {
+	//pact:invariant x >= 0
+	for x < n {
+		if x < 100 {
+			x++
+		} else {
+			break
+		}
+	}
+	//pact:assert x >= 0
+}
+
+//pact:nopanic
+func useAuditTupleAssignIndexOrder(s []int) {
+	if len(s) == 0 {
+		return
+	}
+	i := 0
+	i, s[i] = 100, 1
+}
+
+func useAuditAlwaysRecoversIfInit(n *Node) {
+	n.mu.Acquire()
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				_ = r
+			}
+		}()
+		panic("caught")
+	}()
+	n.mu.Release()
+}

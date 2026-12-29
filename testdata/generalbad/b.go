@@ -2230,3 +2230,245 @@ func badStringConvEqFreshNoCollision(b []byte, x int) {
 		freshConsume(x) // want "freshConsume requires FreshPerm.x., which isn't established here"
 	}
 }
+
+// ---- soundness audit regressions ----
+
+//pact:nopanic
+func twoIntsAudit() (int, int) { return 1, 2 }
+
+func badCoerceTupleCollision(x int) {
+	var a, b any
+	a, b = twoIntsAudit()
+	if a != b {
+		freshConsume(x) // want "freshConsume requires FreshPerm.x., which isn't established here"
+	}
+}
+
+//pact:nopanic
+func badHeadroomCrossWidth(a int64, b int8) {
+	a2 := a / 2
+	if int64(b) == a2 {
+		y := b + 1
+		if y < 0 {
+			panic("boom") // want "badHeadroomCrossWidth is nopanic, but this call to panic may panic"
+		}
+	}
+}
+
+type badAuditPosBox struct {
+	//pact:invariant x > 0
+	x int
+}
+
+type badAuditRawBox struct {
+	x int
+}
+
+type badAuditConstBox struct {
+	//pact:const
+	x int
+}
+
+//pact:nopanic
+func badCompositeFieldInvStillAlive() {
+	s := badAuditPosBox{x: -1} // want "invariant on badAuditPosBox.x requires"
+	_ = s.x
+	panic("boom") // want "badCompositeFieldInvStillAlive is nopanic, but this call to panic may panic"
+}
+
+func badAuditPtrConvInv(p *badAuditPosBox) {
+	if p == nil {
+		return
+	}
+	raw := (*badAuditRawBox)(p) // want "converting .*badAuditPosBox to .*badAuditRawBox would lose track of the invariant"
+	raw.x = -5
+}
+
+func badAuditPtrConvConst(p *badAuditConstBox) {
+	if p == nil {
+		return
+	}
+	raw := (*badAuditRawBox)(p) // want "converting .*badAuditConstBox to .*badAuditRawBox would lose track of const fields"
+	raw.x = 42
+}
+
+type badRefinesSpec interface {
+	//pact:provides r > 0
+	Get(x int) (r int)
+}
+
+type badRefinesImpl struct{}
+
+//pact:requires x > 0
+//pact:provides r > 0
+func (badRefinesImpl) Get(x int) (r int) { return x }
+
+func badAuditRefines() badRefinesSpec { // want "badRefinesImpl can't be used as badRefinesSpec: method Get"
+	return badRefinesImpl{}
+}
+
+func badAuditCorruptSlice[S ~[]int](s S) {
+	if len(s) > 0 {
+		s[0] = 0
+	}
+}
+
+type badAuditSliceBox[S ~[]int] struct {
+	s S
+}
+
+func badAuditCorruptMap[M ~map[string]int](m M) {
+	m["k"] = 0
+}
+
+func badAuditCorruptStruct[T ~struct{ x int }](p *T) {
+	_ = p
+}
+
+func badAuditGenericStructural(s badStdPosSlice, m badPosMap, b *badAuditPosBox) {
+	badAuditCorruptSlice(s)              // want "could break its slice element invariant"
+	_ = badAuditSliceBox[badStdPosSlice]{s: s} // want "could break its slice element invariant"
+	badAuditCorruptMap(m)                // want "could break its map invariant"
+	badAuditCorruptStruct(b)             // want "could break its struct contract"
+	_ = slices.Insert[badStdPosSlice, int] // want "could break its slice element invariant"
+}
+
+//pact:on copy never
+type badAuditNoCopy struct{ x int }
+
+func badAuditStdlibZeroAndCopy(s badStdPosSlice, nc []badAuditNoCopy, ncm map[int]badAuditNoCopy) {
+	if len(s) >= 2 {
+		_ = slices.Delete(s, 0, 1)    // want "slices.Delete zeroes removed backing-array elements"
+		_ = slices.Compact(s)         // want "slices.Compact zeroes removed backing-array elements"
+		_ = slices.Replace(s, 0, 2, 1) // want "slices.Replace may zero removed backing-array elements"
+	}
+	_ = slices.Clone(nc) // want "a badAuditNoCopy must never be copied"
+	_ = maps.Clone(ncm)  // want "a badAuditNoCopy must never be copied"
+	if len(nc) >= 2 {
+		_ = [2]badAuditNoCopy(nc) // want "a badAuditNoCopy must never be copied"
+	}
+}
+
+func badAuditTupleSliceZero() (badStdPosSlice, int)            { return nil, 0 }
+func badAuditTupleSliceRaw() (badStdPosSlice, []int)           { return nil, nil }
+func badAuditTupleSliceInsert() (badStdPosSlice, int, int)     { return nil, 0, 0 }
+func badAuditTupleMapRaw() (badPosMap, map[string]int)         { return nil, nil }
+
+func badAuditTupleCalls() {
+	_ = append(badAuditTupleSliceZero()) // want "element invariant on badStdPosSlice requires"
+	_ = copy(badAuditTupleSliceRaw())    // want "copying ..int into badStdPosSlice would bypass the element invariant"
+	_ = slices.Insert(badAuditTupleSliceInsert()) // want "element invariant on badStdPosSlice requires"
+	maps.Copy(badAuditTupleMapRaw())              // want "copying map.string.int into badPosMap would bypass the map invariant"
+}
+
+//pact:requires x >= 0
+func badAuditLoopInvFirstStmt(x, n int) {
+	//pact:invariant x >= 0 // want "loop invariant after loop iteration requires"
+	for x < n {
+		x = -1
+	}
+}
+
+func badAuditAlwaysRecoversCond(n *Node, cond bool) {
+	n.mu.Acquire()
+	func() {
+		defer func() {
+			if cond {
+				return
+			}
+			recover()
+		}()
+		panic("boom") // want "Locked.n.mu. is still held if this call to panic panics"
+	}()
+	n.mu.Release()
+}
+
+//pact:noescape p
+//pact:nopanic
+func badAuditSet100(p *int) int {
+	if p == nil {
+		return 1
+	}
+	*p = 100
+	return 1
+}
+
+//pact:nopanic
+func badAuditEvalOrderCompound() {
+	x := 1
+	x += func() int { x = 100; return 1 }()
+	if x != 2 {
+		panic("boom") // want "badAuditEvalOrderCompound is nopanic, but this call to panic may panic"
+	}
+}
+
+//pact:nopanic
+func badAuditEvalOrderAdd() {
+	x := 1
+	z := x + func() int { x = 100; return 1 }()
+	if z != 2 {
+		panic("boom") // want "badAuditEvalOrderAdd is nopanic, but this call to panic may panic"
+	}
+}
+
+//pact:nopanic
+func badAuditEvalOrderEq() {
+	x := 1
+	if x != func() int { x = 100; return 1 }() {
+		panic("boom") // want "badAuditEvalOrderEq is nopanic, but this call to panic may panic"
+	}
+}
+
+//pact:nopanic
+func badAuditEvalOrderNoEscape() {
+	x := 1
+	if x != badAuditSet100(&x) {
+		panic("boom") // want "badAuditEvalOrderNoEscape is nopanic, but this call to panic may panic"
+	}
+}
+
+//pact:nopanic
+func badAuditEvalOrderAssignAll() {
+	a, b := 0, 0
+	x := 1
+	a, b = x, func() int { x = 100; return 1 }()
+	_ = b
+	if a != 1 {
+		panic("boom") // want "badAuditEvalOrderAssignAll is nopanic, but this call to panic may panic"
+	}
+}
+
+//pact:nopanic
+func badAuditTupleAssignIndexOrder(s []int) {
+	if len(s) == 0 {
+		return
+	}
+	i := 100
+	i, s[i] = 0, 1 // want "badAuditTupleAssignIndexOrder is nopanic, but indexing s.i. may panic"
+}
+
+//pact:nopanic
+func badAuditTupleAssignDerefOrder() {
+	var p *int
+	x := 1
+	p, *p = &x, 2 // want "badAuditTupleAssignDerefOrder is nopanic, but p being nil may panic"
+}
+
+//pact:nopanic
+func badAuditRangeUint64OverwritesKind(n uint64, x int) {
+	for range n {
+		if x >= 0 && uint64(x) < n {
+			y := x + 1
+			if y < 0 {
+				panic("boom") // want "badAuditRangeUint64OverwritesKind is nopanic, but this call to panic may panic"
+			}
+		}
+	}
+}
+
+func badAuditRangeNoCopyIntoAny(nc []badAuditNoCopy) {
+	var a any
+	for _, a = range nc { // want "a badAuditNoCopy must never be copied"
+		_ = a
+	}
+}

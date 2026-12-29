@@ -1646,8 +1646,8 @@ func (f *fn) giveBoundInvariants(invs []Invariant, b binding, guard []Atom, pos 
 	}
 }
 
-func (f *fn) checkFieldInvariants(fk string, val term, pos token.Pos, label string) {
-	f.checkInvariants(f.invariants[fk], val, pos, "invariant", label)
+func (f *fn) checkFieldInvariants(fk string, val term, pos token.Pos, label string) bool {
+	return f.checkInvariants(f.invariants[fk], val, pos, "invariant", label)
 }
 
 func (f *fn) checkStructInvariants(tk string, val term, pos token.Pos, label string) bool {
@@ -1664,10 +1664,10 @@ func (f *fn) checkMapInvariants(tk string, key, val term, pos token.Pos, label s
 		return
 	}
 	if key == "" {
-		key = f.fresh(pos, 601, label+" key")
+		key = f.fresh(pos, 611, label+" key")
 	}
 	if val == "" {
-		val = f.fresh(pos, 600, label)
+		val = f.fresh(pos, 610, label)
 	}
 	f.checkBoundInvariants(invs, binding{{keyPH, key}, {valuePH, val}}, pos, "map invariant", label)
 }
@@ -1681,7 +1681,7 @@ func (f *fn) checkInvariants(invs []Invariant, val term, pos token.Pos, kind, la
 		return true
 	}
 	if val == "" {
-		val = f.fresh(pos, 600, label)
+		val = f.fresh(pos, 610, label)
 	}
 	return f.checkBoundInvariants(invs, binding{{valuePH, val}}, pos, kind, label)
 }

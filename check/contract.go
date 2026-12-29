@@ -1794,7 +1794,11 @@ func (c *checker) refines(impl, spec *Contract) string {
 						combined = append(combined, cl)
 					}
 				}
-				combined = append(combined, impl.Clauses...)
+				for _, cl := range impl.Clauses {
+					if slices.Contains(verbs, cl.Verb) {
+						combined = append(combined, cl)
+					}
+				}
 				st := stateWith(e.cond, combined, append(verbs, "requires", "borrows")...)
 				if entailsAssert(st, a) {
 					continue

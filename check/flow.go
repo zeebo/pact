@@ -52,7 +52,8 @@ type fn struct {
 	loopInvReported map[token.Pos]bool
 	reporting       bool
 	tooBig          bool
-	quiet           bool            // evaluating something whose value is unreachable
+	quiet           bool // evaluating something whose value is unreachable
+	midExprMut      int  // incremented when a call or inlined closure mutates a clean local var
 	probe           bool            // inferring nopanic; suppress reports and record panics
 	panicked        bool            // set during probe when a panic or error is possible
 	probeNonNil     uint64          // receiver/parameter non-nil assumptions during probe
@@ -633,7 +634,9 @@ func (f *fn) recordKind(t term, typ types.Type) {
 		f.termTypes[t] = typ
 	}
 	if b, ok := under(typ).(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
-		f.intKinds[t] = b.Kind()
+		if _, exists := f.intKinds[t]; !exists {
+			f.intKinds[t] = b.Kind()
+		}
 	}
 }
 
@@ -751,10 +754,23 @@ func (f *fn) fresh(pos token.Pos, i int, text string) term {
 				delete(f.st.atoms, a)
 			}
 		}
+		hasOldMust := false
 		for t := range f.st.toks {
-			if strings.Contains(t.args, old) && f.kind(t.name) != Must {
-				delete(f.st.toks, t)
+			if strings.Contains(t.args, old) {
+				if f.kind(t.name) != Must {
+					delete(f.st.toks, t)
+				} else {
+					hasOldMust = true
+				}
 			}
+		}
+		if hasOldMust {
+			// Preserve previously unreachable Must tokens so renaming id -> old cannot overwrite them.
+			prev := "‹old_" + strings.TrimPrefix(old, "‹old")
+			for f.st.mentions(prev) {
+				prev = "‹old_" + strings.TrimPrefix(prev, "‹old")
+			}
+			f.st.rename(old, prev)
 		}
 		f.st.rename(id, old)
 	}
@@ -1999,26 +2015,29 @@ func (f *fn) run(g *graph, entry *state) {
 	}
 	prev := make([]*state, len(g.Blocks))
 	in := func(b int, report bool) *state {
+		type incoming struct {
+			s        *state
+			backEdge bool
+		}
 		var ss []*state
-		var edges []edge
+		var incomings []incoming
+		lp := f.loopHeaderStmt(g.Blocks[b])
 		if b == 0 {
 			ss = append(ss, entry)
+			incomings = append(incomings, incoming{s: entry, backEdge: false})
 		}
 		for _, e := range preds[b] {
 			if s := outs[e]; s != nil {
 				ss = append(ss, s)
-				edges = append(edges, e)
+				incomings = append(incomings, incoming{s: s, backEdge: lp != nil && isLoopBackEdge(g, lp, b, e.from)})
 			}
 		}
 		if len(ss) == 0 {
 			return nil
 		}
-		lp := f.loopHeaderStmt(g.Blocks[b])
 		if lp != nil && report {
-			for i, s := range ss {
-				if i < len(edges) {
-					f.checkLoopInvs(lp, s, isLoopBackEdge(g, lp, b, edges[i].from))
-				}
+			for _, inc := range incomings {
+				f.checkLoopInvs(lp, inc.s, inc.backEdge)
 			}
 		}
 		var out *state
@@ -2303,7 +2322,7 @@ func (f *fn) rangeOperand(e ast.Expr, b *cfg.Block) {
 		t := f.named(f.expr(e), e, 0)
 		v := f.rangeVars[r]
 		if v == nil {
-			v = types.NewVar(r.Pos(), f.pkg, "‹range›", types.Typ[types.Int])
+			v = types.NewVar(r.Pos(), f.pkg, "‹range›", f.info.TypeOf(e))
 			f.rangeVars[r] = v
 		}
 		f.st.env[v] = t
@@ -2406,8 +2425,10 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 			}
 		}
 	}
+	var srcKeyTyp, srcValTyp types.Type
 	switch t := typ.Underlying().(type) {
 	case *types.Slice:
+		srcKeyTyp, srcValTyp = types.Typ[types.Int], t.Elem()
 		if x != "" {
 			stepIdx("len("+x+")", true)
 		}
@@ -2420,6 +2441,7 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 			f.giveStructInvariants(t.Elem(), value, s.Pos())
 		}
 	case *types.Array:
+		srcKeyTyp, srcValTyp = types.Typ[types.Int], t.Elem()
 		n := constTerm(constant.MakeInt64(t.Len()))
 		stepIdx(n, true)
 		if x != "" && key != "" {
@@ -2433,6 +2455,7 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 			f.giveStructInvariants(t.Elem(), value, s.Pos())
 		}
 	case *types.Map:
+		srcKeyTyp, srcValTyp = t.Key(), t.Elem()
 		needMap := f.hasMapInvariants(typ)
 		if needMap || (s.Key != nil && !isBlank(s.Key) && len(f.structInvariants[typeKey(t.Key())]) > 0) {
 			key = f.fresh(s.Pos(), 1, "")
@@ -2453,15 +2476,21 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 		}
 	case *types.Basic:
 		if t.Info()&types.IsInteger != 0 {
+			srcKeyTyp = typ
 			stepIdx(x, true)
 		} else if x != "" {
+			srcKeyTyp, srcValTyp = types.Typ[types.Int], types.Typ[types.Rune]
 			stepIdx("len("+x+")", false)
 		}
 	case *types.Pointer:
+		if arr, ok := under(t.Elem()).(*types.Array); ok {
+			srcKeyTyp, srcValTyp = types.Typ[types.Int], arr.Elem()
+		}
 		if s.Value != nil {
 			f.mayPanic(s.X.Pos(), "ranging over an array pointer that may be nil")
 		}
 	case *types.Chan:
+		srcKeyTyp = t.Elem()
 		key = f.fresh(s.Pos(), 1, "")
 		f.receive(typ, x, key, "true", s.Pos())
 	case *types.Signature, *types.Interface:
@@ -2471,11 +2500,22 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 		}
 	}
 	if s.Key != nil {
+		if !isBlank(s.Key) && srcKeyTyp != nil {
+			key = f.coerceType(key, s.Key.Pos(), 0, srcKeyTyp, f.info.TypeOf(s.Key), nil)
+		}
 		f.assign(s.Key, key, nil, s.Key.Pos())
 	}
 	if s.Value != nil {
-		if op := f.op(f.info.TypeOf(s.Value), "copy"); op != nil && op.Never && !isPtr(f.info.TypeOf(s.Value)) {
-			f.report(s.Value.Pos(), "a %s must never be copied", f.checker.str(f.info.TypeOf(s.Value)))
+		valCopyTyp := srcValTyp
+		if valCopyTyp == nil {
+			valCopyTyp = f.info.TypeOf(s.Value)
+		}
+		if op := f.op(valCopyTyp, "copy"); op != nil && op.Never && !isPtr(valCopyTyp) {
+			f.report(s.Value.Pos(), "a %s must never be copied", f.checker.str(valCopyTyp))
+		}
+		f.copiedDefs(s.Value.Pos(), valCopyTyp)
+		if !isBlank(s.Value) && srcValTyp != nil {
+			value = f.coerceType(value, s.Value.Pos(), 1, srcValTyp, f.info.TypeOf(s.Value), nil)
 		}
 		f.assign(s.Value, value, nil, s.Value.Pos())
 	}
@@ -2614,8 +2654,26 @@ func isBlank(e ast.Expr) bool {
 func (f *fn) selectVar(st ast.Stmt) [2]*types.Var {
 	vs := f.selectVars[st]
 	if vs[0] == nil {
-		vs[0] = types.NewVar(st.Pos(), f.pkg, "‹selch›", types.Typ[types.Int])
-		vs[1] = types.NewVar(st.Pos()+1, f.pkg, "‹selval›", types.Typ[types.Int])
+		var chTyp, valTyp types.Type
+		switch s := st.(type) {
+		case *ast.SendStmt:
+			chTyp = f.info.TypeOf(s.Chan)
+			valTyp = elemOf(chTyp)
+		case *ast.AssignStmt:
+			if len(s.Rhs) == 1 {
+				if u, ok := ast.Unparen(s.Rhs[0]).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+					chTyp = f.info.TypeOf(u.X)
+					valTyp = elemOf(chTyp)
+				}
+			}
+		case *ast.ExprStmt:
+			if u, ok := ast.Unparen(s.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+				chTyp = f.info.TypeOf(u.X)
+				valTyp = elemOf(chTyp)
+			}
+		}
+		vs[0] = types.NewVar(st.Pos(), f.pkg, "‹selch›", chTyp)
+		vs[1] = types.NewVar(st.Pos()+1, f.pkg, "‹selval›", valTyp)
 		f.selectVars[st] = vs
 	}
 	return vs
@@ -2677,10 +2735,10 @@ func (f *fn) selectCase(st ast.Stmt) {
 					f.receive(ct, ch, v, okTerm, u.Pos())
 					vals := []term{v, okTerm}
 					if !isBlank(s.Lhs[0]) {
-						vals[0] = f.coerceType(vals[0], u.Pos(), elemOf(ct), f.info.TypeOf(s.Lhs[0]), nil)
+						vals[0] = f.coerceType(vals[0], u.Pos(), 0, elemOf(ct), f.info.TypeOf(s.Lhs[0]), nil)
 					}
 					if !isBlank(s.Lhs[1]) {
-						vals[1] = f.coerceType(vals[1], u.Pos(), types.Typ[types.Bool], f.info.TypeOf(s.Lhs[1]), nil)
+						vals[1] = f.coerceType(vals[1], u.Pos(), 1, types.Typ[types.Bool], f.info.TypeOf(s.Lhs[1]), nil)
 					}
 					for i, l := range s.Lhs {
 						f.assign(l, vals[i], nil, s.Pos())
@@ -2688,7 +2746,7 @@ func (f *fn) selectCase(st ast.Stmt) {
 				} else {
 					v := f.recvUnary(u, ch, isBlank(s.Lhs[0]))
 					if !isBlank(s.Lhs[0]) {
-						v = f.coerceType(v, u.Pos(), elemOf(ct), f.info.TypeOf(s.Lhs[0]), nil)
+						v = f.coerceType(v, u.Pos(), 0, elemOf(ct), f.info.TypeOf(s.Lhs[0]), nil)
 					}
 					f.assign(s.Lhs[0], v, nil, s.Pos())
 				}
@@ -2712,6 +2770,15 @@ func (f *fn) selectCase(st ast.Stmt) {
 	}
 }
 
+func (f *fn) noteVarMutated(v *types.Var) {
+	if v == nil || len(f.frames) <= 1 {
+		return
+	}
+	if lit := f.frame().lit; lit != nil && (v.Pos() < lit.Pos() || v.Pos() >= lit.End()) {
+		f.midExprMut++
+	}
+}
+
 func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 	var vals []term
 	var from []ast.Expr
@@ -2721,13 +2788,23 @@ func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 		if tup, ok := f.info.TypeOf(rhs[0]).(*types.Tuple); ok {
 			for i := range min(len(lhs), tup.Len()) {
 				if !isBlank(lhs[i]) {
-					vals[i] = f.coerceType(vals[i], rhs[0].Pos(), tup.At(i).Type(), f.info.TypeOf(lhs[i]), nil)
+					vals[i] = f.coerceType(vals[i], rhs[0].Pos(), i, tup.At(i).Type(), f.info.TypeOf(lhs[i]), nil)
 				}
 			}
 		}
 	} else {
+		raw := make([]term, len(rhs))
 		for i, r := range rhs {
-			t := f.expr(r)
+			m := f.midExprMut
+			raw[i] = f.expr(r)
+			if f.midExprMut != m {
+				for j := range i {
+					raw[j] = ""
+				}
+			}
+		}
+		for i, r := range rhs {
+			t := raw[i]
 			if isBlank(lhs[i]) {
 				f.copied(r, f.info.TypeOf(r))
 				f.copiedDefs(r.Pos(), f.info.TypeOf(r))
@@ -2737,6 +2814,30 @@ func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 			vals = append(vals, t)
 		}
 		from = rhs
+	}
+	if len(lhs) > 1 {
+		// Go evaluates all LHS index/indirection operands before committing any assignments.
+		for i, l := range lhs {
+			if isBlank(l) {
+				continue
+			}
+			ul := ast.Unparen(l)
+			if _, ok := ul.(*ast.Ident); !ok {
+				f.evalAssignTarget(ul, vals[i])
+			}
+		}
+		for i, l := range lhs {
+			if isBlank(l) {
+				continue
+			}
+			ul := ast.Unparen(l)
+			if _, ok := ul.(*ast.Ident); ok {
+				f.assign(ul, vals[i], from[i], pos)
+			} else {
+				f.commitAssignTarget(ul, pos)
+			}
+		}
+		return
 	}
 	for i, l := range lhs {
 		f.assign(l, vals[i], from[i], pos)
@@ -2755,7 +2856,11 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	}
 	if _, ok := l.(*ast.Ident); ok {
 		tx := f.expr(l)
+		m := f.midExprMut
 		ty := evalRHS()
+		if f.midExprMut != m {
+			tx = ""
+		}
 		f.assign(l, f.arithTerms(op, l, tx, ty, opPos), nil, pos)
 		return
 	}
@@ -2765,7 +2870,11 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 			baseExpr, recv, idx := f.flattenSelector(l, s)
 			base := f.expr(baseExpr)
 			tx := f.pathSteps(l, baseExpr, recv, idx, base, false, false)
+			m := f.midExprMut
 			ty := evalRHS()
+			if f.midExprMut != m {
+				tx = ""
+			}
 			next := f.arithTerms(op, l, tx, ty, opPos)
 			f.pathSteps(l, baseExpr, recv, idx, base, true, false)
 			if key, _ := f.lastField(s); key != "" {
@@ -2773,11 +2882,20 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 			}
 		} else {
 			tx := f.expr(l)
+			m := f.midExprMut
 			ty := evalRHS()
+			if f.midExprMut != m {
+				tx = ""
+			}
 			f.arithTerms(op, l, tx, ty, opPos)
 		}
 	case *ast.IndexExpr:
-		x, i := f.expr(l.X), f.expr(l.Index)
+		x := f.expr(l.X)
+		mi := f.midExprMut
+		i := f.expr(l.Index)
+		if f.midExprMut != mi {
+			x = ""
+		}
 		f.indexPanics(l, x, i, true)
 		xt := f.info.TypeOf(l.X)
 		if m, ok := under(xt).(*types.Map); ok {
@@ -2796,7 +2914,11 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 			f.learnPureDefs(sl.Elem(), tx, l.Pos())
 			f.giveElemInvariants(typeKey(xt), tx, l.Pos())
 		}
+		mr := f.midExprMut
 		ty := evalRHS()
+		if f.midExprMut != mr {
+			i = ""
+		}
 		next := f.arithTerms(op, l, tx, ty, opPos)
 		if f.hasElemInvariants(xt) {
 			f.checkElemInvariants(typeKey(xt), next, l.Pos(), src(l))
@@ -2813,10 +2935,58 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 		f.access(l.X, x, f.info.TypeOf(l.X), l.Pos(), true)
 	default:
 		tx := f.expr(l)
+		m := f.midExprMut
 		ty := evalRHS()
+		if f.midExprMut != m {
+			tx = ""
+		}
 		f.arithTerms(op, l, tx, ty, opPos)
 	}
-	if v := f.root(l); f.clean(v) {
+	f.commitAssignTarget(l, pos)
+}
+
+func (f *fn) evalAssignTarget(l ast.Expr, t term) {
+	switch l := l.(type) {
+	case *ast.SelectorExpr:
+		if s := f.info.Selections[l]; s != nil {
+			f.path(l, s, true, false)
+			if key, _ := f.lastField(s); key != "" {
+				f.checkFieldInvariants(key, t, l.Pos(), src(l))
+			}
+		}
+	case *ast.IndexExpr:
+		x := f.expr(l.X)
+		mi := f.midExprMut
+		i := f.expr(l.Index)
+		if f.midExprMut != mi {
+			x = ""
+		}
+		f.indexPanics(l, x, i, true)
+		xt := f.info.TypeOf(l.X)
+		if m, ok := under(xt).(*types.Map); ok {
+			f.implicitNew(l.Index, m.Key(), i)
+		}
+		if _, isArr := under(xt).(*types.Array); isArr {
+			if o, ok := f.invariantOnPath(l.X); ok {
+				f.report(l.Pos(), "can't modify an element of %s directly because %s has an %s; assign %s as a whole", src(l.X), o.name, o.kind, o.whole)
+			}
+		}
+		if f.hasElemInvariants(xt) {
+			f.checkElemInvariants(typeKey(xt), t, l.Pos(), src(l))
+		}
+		if f.hasMapInvariants(xt) {
+			f.checkMapInvariants(typeKey(xt), i, t, l.Pos(), src(l))
+		}
+	case *ast.StarExpr:
+		x := f.expr(l.X)
+		f.deref(l.X, x)
+		f.access(l.X, x, f.info.TypeOf(l.X), l.Pos(), true)
+	}
+}
+
+func (f *fn) commitAssignTarget(l ast.Expr, pos token.Pos) {
+	if v := f.root(l); f.clean(v) { // part of a local variable
+		f.noteVarMutated(v)
 		delete(f.st.env, v)
 		f.st.env[v] = f.fresh(exprPos(l), 700, v.Name())
 		return
@@ -2839,6 +3009,7 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 			f.overwrite(l, pos)
 			return
 		}
+		f.noteVarMutated(v)
 		if t == "" {
 			delete(f.st.env, v)
 			t = f.fresh(id.Pos(), 0, id.Name)
@@ -2847,43 +3018,8 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 		f.st.env[v] = t
 		return
 	}
-	switch l := l.(type) {
-	case *ast.SelectorExpr:
-		if s := f.info.Selections[l]; s != nil {
-			f.path(l, s, true, false)
-			if key, _ := f.lastField(s); key != "" {
-				f.checkFieldInvariants(key, t, l.Pos(), src(l))
-			}
-		}
-	case *ast.IndexExpr:
-		x, i := f.expr(l.X), f.expr(l.Index)
-		f.indexPanics(l, x, i, true)
-		xt := f.info.TypeOf(l.X)
-		if m, ok := under(xt).(*types.Map); ok {
-			f.implicitNew(l.Index, m.Key(), i)
-		}
-		if _, isArr := under(xt).(*types.Array); isArr {
-			if o, ok := f.invariantOnPath(l.X); ok {
-				f.report(l.Pos(), "can't modify an element of %s directly because %s has an %s; assign %s as a whole", src(l.X), o.name, o.kind, o.whole)
-			}
-		}
-		if f.hasElemInvariants(xt) {
-			f.checkElemInvariants(typeKey(xt), t, l.Pos(), src(l))
-		}
-		if f.hasMapInvariants(xt) {
-			f.checkMapInvariants(typeKey(xt), i, t, l.Pos(), src(l))
-		}
-	case *ast.StarExpr:
-		x := f.expr(l.X)
-		f.deref(l.X, x)
-		f.access(l.X, x, f.info.TypeOf(l.X), l.Pos(), true)
-	}
-	if v := f.root(l); f.clean(v) { // part of a local variable
-		delete(f.st.env, v)
-		f.st.env[v] = f.fresh(exprPos(l), 700, v.Name())
-		return
-	}
-	f.overwrite(l, pos)
+	f.evalAssignTarget(l, t)
+	f.commitAssignTarget(l, pos)
 }
 
 func (c *checker) hasConst(t types.Type) types.Type {
@@ -2969,7 +3105,7 @@ func (f *fn) ret(n *ast.ReturnStmt) {
 		vals = f.tuple(n.Results[0], res.Len(), false)
 		if tup, ok := f.info.TypeOf(n.Results[0]).(*types.Tuple); ok {
 			for i := range min(res.Len(), tup.Len()) {
-				vals[i] = f.coerceType(vals[i], n.Results[0].Pos(), tup.At(i).Type(), res.At(i).Type(), nil)
+				vals[i] = f.coerceType(vals[i], n.Results[0].Pos(), i, tup.At(i).Type(), res.At(i).Type(), nil)
 			}
 		}
 	default:
@@ -3066,6 +3202,7 @@ func (f *fn) settle(todo []Clause, b binding, pos token.Pos, splits *int) {
 		}
 		if *splits <= 0 {
 			f.tooBig = true
+			f.report(pos, "%s is too complicated for the analysis to settle", f.name)
 			return
 		}
 		*splits--
@@ -3241,25 +3378,44 @@ func (f *fn) mustRecover(d deferred) bool {
 	return alwaysRecovers(f.info, lit.Body)
 }
 
+func isDirectRecoverCall(info *types.Info, e ast.Expr) bool {
+	call, ok := ast.Unparen(e).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	b, ok := typeutil.Callee(info, call).(*types.Builtin)
+	return ok && b.Name() == "recover"
+}
+
 func alwaysRecovers(info *types.Info, body *ast.BlockStmt) bool {
-	for _, st := range body.List {
-		switch s := st.(type) {
-		case *ast.ExprStmt:
-			if call, ok := ast.Unparen(s.X).(*ast.CallExpr); ok {
-				if b, ok := typeutil.Callee(info, call).(*types.Builtin); ok && b.Name() == "recover" {
-					return true
+	if len(body.List) == 0 {
+		return false
+	}
+	switch s := body.List[0].(type) {
+	case *ast.ExprStmt:
+		return isDirectRecoverCall(info, s.X)
+	case *ast.AssignStmt:
+		if len(s.Lhs) == 1 && len(s.Rhs) == 1 {
+			if _, ok := ast.Unparen(s.Lhs[0]).(*ast.Ident); ok {
+				return isDirectRecoverCall(info, s.Rhs[0])
+			}
+		}
+	case *ast.IfStmt:
+		if s.Init != nil {
+			if as, ok := s.Init.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+				if _, ok := ast.Unparen(as.Lhs[0]).(*ast.Ident); ok {
+					return isDirectRecoverCall(info, as.Rhs[0])
 				}
 			}
-		case *ast.AssignStmt:
-			for _, r := range s.Rhs {
-				if call, ok := ast.Unparen(r).(*ast.CallExpr); ok {
-					if b, ok := typeutil.Callee(info, call).(*types.Builtin); ok && b.Name() == "recover" {
-						return true
-					}
-				}
-			}
-		case *ast.ReturnStmt:
 			return false
+		}
+		if b, ok := ast.Unparen(s.Cond).(*ast.BinaryExpr); ok && (b.Op == token.EQL || b.Op == token.NEQ) {
+			if isDirectRecoverCall(info, b.X) && info.Types[b.Y].IsNil() {
+				return true
+			}
+			if isDirectRecoverCall(info, b.Y) && info.Types[b.X].IsNil() {
+				return true
+			}
 		}
 	}
 	return false
@@ -3372,11 +3528,13 @@ func (f *fn) inline(lit *ast.FuncLit, args []term) []term {
 		s.defers = s.defers[:depth]
 		exits = append(exits, s)
 	}
-	if len(exits) == 0 { // never returns
+	if len(exits) == 0 { // never returns (unless analysis gave up)
 		f.st = entry
 		f.st.defers = f.st.defers[:depth]
-		f.st.atoms = map[Atom]bool{eq("true", "false"): true}
-		f.st.th = nil
+		if !f.tooBig {
+			f.st.atoms = map[Atom]bool{eq("true", "false"): true}
+			f.st.th = nil
+		}
 		return make([]term, sig.Results().Len())
 	}
 	at := fmt.Sprintf("x%d", lit.Pos())

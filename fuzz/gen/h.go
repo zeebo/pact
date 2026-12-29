@@ -277,3 +277,20 @@ func checkRGen(b invBox) {
 		panic("bad invBox")
 	}
 }
+
+type rawBox struct {
+	x int
+}
+
+//pact:nopanic
+func fuzzTwoInts() (int, int) { return 1, 2 }
+
+//pact:noescape p
+//pact:nopanic
+func fuzzSet100(p *int) int {
+	if p == nil {
+		return 1
+	}
+	*p = 100
+	return 1
+}

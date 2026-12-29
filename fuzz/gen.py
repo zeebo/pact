@@ -112,9 +112,10 @@ def stmt(d,loop,l,sc):
     elif not own and r<.95:return ['if b() {','\tpanic(1)','}'],False
     elif r<.98:
         k=R.random()
-        if k<.3:return ['func() {','\tdefer func() { recover() }()','\trisky()','}()'],False
-        if k<.55:return ['func() {','\trc := func() { recover() }','\tdefer rc()','\trisky()','}()'],False
-        if k<.8:return ['func() {','\tdefer func() { if false { recover() } }()','\trisky()','}()'],False
+        if k<.25:return ['func() {','\tdefer func() { recover() }()','\trisky()','}()'],False
+        if k<.45:return ['func() {','\trc := func() { recover() }','\tdefer rc()','\trisky()','}()'],False
+        if k<.65:return ['func() {','\tdefer func() { if false { recover() } }()','\trisky()','}()'],False
+        if k<.85:return ['func() {','\tdefer func() { if b() { return }; recover() }()','\trisky()','}()'],False
         return ['func() {','\tdefer func() { if b() { recover() } }()','\trisky()','}()'],False
     elif r<1.0:
         return ['{','\trc := func() { recover() }','\tdefer rc()','}'],False
@@ -152,7 +153,7 @@ def bnd(d,fatal):
         elif r<.74:o+=[f'_ = s[{R.choice(["i","0","1","j"])}:{R.choice(["n","j","","len(s)"])}]']
         elif r<.76:o+=[f't += 10 / {R.choice("ijn")}' if R.random()<.5 else f't %= 7']
         elif r<.92:
-            k=R.randrange(21)
+            k=R.randrange(22)
             if k==0:
                 o+=R.choice([
                     ['{','\tvar x8 int8 = 127','\tif len(s) >= 128 {','\t\ty8 := x8 + 1','\t\tif y8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
@@ -337,6 +338,20 @@ def bnd(d,fatal):
                     ['{','\tif len(s) > 1 {','\t\tsub := slices.Clone(s)[1:]','\t\tt += 10 / i','\t\t_ = sub','\t}','}'],
                     ['{','\tvar dst map[string]int','\tsrc := map[string]int{"a": 1}','\tmaps.Copy(dst, src)','}'],
                     ['{','\tdst := map[string]int{}','\tsrc := map[string]int{"a": 1}','\tmaps.Copy(dst, src)','}'],
+                ])
+            elif k==20:
+                o+=R.choice([
+                    ['{','\tvar a, c any','\ta, c = fuzzTwoInts()','\tif a != c {','\t\tpanic(1)','\t}','}'],
+                    ['{','\ta2 := int64(254) / 2','\tvar b8 int8 = 127','\tif int64(b8) == a2 {','\t\ty8 := b8 + 1','\t\tif y8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tx := 1','\tx += func() int { x = 100; return 1 }()','\tif x != 2 {','\t\tpanic(1)','\t}','}'],
+                    ['{','\tx := 1','\tif x != fuzzSet100(&x) {','\t\tpanic(1)','\t}','}'],
+                    ['{','\ta, c := 0, 0','\tx := 1','\ta, c = x, func() int { x = 100; return 1 }()','\t_ = c','\tif a != 1 {','\t\tpanic(1)','\t}','}'],
+                    ['{','\tif len(s) > 0 {','\t\tk := 100','\t\tk, s[k] = 0, 1','\t}','}'],
+                    ['{','\tif len(s) > 0 {','\t\tk := 0','\t\tk, s[k] = 100, 1','\t}','}'],
+                    ['{','\tvar p *int','\tv := 1','\tp, *p = &v, 2','}'],
+                    ['{','\tn64 := uint64(1) << 63','\tx := int(^uint(0) >> 1)','\tfor range n64 {','\t\tif x >= 0 && uint64(x) < n64 {','\t\t\ty := x + 1','\t\t\tif y < 0 {','\t\t\t\tpanic(1)','\t\t\t}','\t\t}','\t\tbreak','\t}','}'],
+                    ['{','\tbx := &invBox{x: 3}','\traw := (*rawBox)(bx)','\traw.x = 0','\tt += 10 / bx.x','}'],
+                    ['{','\tps := invSlice{1, 2}','\talias := ps','\t_ = slices.Delete(ps, 0, 1)','\tt += 10 / alias[1]','}'],
                 ])
             else:
                 h=R.randrange(20)

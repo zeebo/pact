@@ -86,16 +86,17 @@ func (f *fn) coerce(t term, e ast.Expr, to types.Type) term {
 	if f.info.Types[e].IsNil() {
 		return t
 	}
-	return f.coerceType(t, e.Pos(), from, to, e)
+	return f.coerceType(t, e.Pos(), 0, from, to, e)
 }
 
-func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) term {
+func (f *fn) coerceType(t term, pos token.Pos, idx int, from, to types.Type, e ast.Expr) term {
 	if to == nil || from == nil {
 		return t
 	}
 	f.channelType(pos, from, to)
 	f.sliceType(pos, from, to)
 	f.mapType(pos, from, to)
+	f.structPtrType(pos, from, to, t)
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, pos)
 	}
@@ -115,7 +116,7 @@ func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) 
 		label = src(e)
 		fpos = exprPos(e)
 	}
-	id := f.fresh(fpos, 300, label)
+	id := f.fresh(fpos, 300+idx, label)
 	f.learn(ne(id, "nil")) // even a nil pointer makes a non-nil interface
 	return id
 }
@@ -252,6 +253,35 @@ func (f *fn) mapType(pos token.Pos, from, to types.Type) {
 	_, toMap := under(to).(*types.Map)
 	if fromMap && toMap && f.hasMapInvariants(from) {
 		f.report(pos, "converting %s to %s would lose track of the map invariant", f.checker.str(from), f.checker.str(to))
+	}
+}
+
+// structPtrType reports pointer-to-struct conversions that would bypass struct
+// invariants, const fields, or field defs through an alias of a different type.
+func (f *fn) structPtrType(pos token.Pos, from, to types.Type, t term) {
+	if from == nil || to == nil || from == types.Typ[types.UntypedNil] {
+		return
+	}
+	if t != "" && f.st.entails(eq(t, "nil")) {
+		return
+	}
+	pFrom, ok1 := under(from).(*types.Pointer)
+	pTo, ok2 := under(to).(*types.Pointer)
+	if !ok1 || !ok2 {
+		return
+	}
+	if typeKey(pFrom.Elem()) == typeKey(pTo.Elem()) {
+		return
+	}
+	if f.typeHasInvariants(pFrom.Elem()) {
+		f.report(pos, "converting %s to %s would lose track of the invariant on %s", f.checker.str(from), f.checker.str(to), f.checker.str(pFrom.Elem()))
+	} else if ct := f.hasConst(pFrom.Elem()); ct != nil {
+		f.report(pos, "converting %s to %s would lose track of const fields on %s", f.checker.str(from), f.checker.str(to), f.checker.str(ct))
+	} else if dt, _ := f.hasDefs(pFrom.Elem()); dt != nil {
+		f.report(pos, "converting %s to %s would lose track of what %s stands for", f.checker.str(from), f.checker.str(to), f.checker.str(dt))
+	}
+	if f.typeHasInvariants(pTo.Elem()) {
+		f.checkConvertedInvariants(pTo.Elem(), "", pos)
 	}
 }
 
@@ -447,7 +477,12 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.checkZeroTypeParams(fn, funcIdent(e.X), e.Pos())
 			return ""
 		}
-		x, i := f.expr(e.X), f.expr(e.Index)
+		x := f.expr(e.X)
+		m := f.midExprMut
+		i := f.expr(e.Index)
+		if f.midExprMut != m {
+			x = ""
+		}
 		f.indexPanics(e, x, i, false)
 		if m, ok := under(f.info.TypeOf(e.X)).(*types.Map); ok {
 			f.implicitNew(e.Index, m.Key(), i)
@@ -744,8 +779,9 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 			f.st = t
 			return "true"
 		}
-		id := f.fresh(e.OpPos, 0, src(e))
 		merged := f.merge(e, t, fl)
+		f.st = merged
+		id := f.fresh(e.OpPos, 0, src(e))
 		addBranch := func(branch, other *state, val term) {
 			n := 0
 			for _, a := range slices.SortedFunc(maps.Keys(branch.atoms), cmpAtom) {
@@ -760,10 +796,14 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 		}
 		addBranch(t, fl, "true")
 		addBranch(fl, t, "false")
-		f.st = merged
 		return id
 	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
-		x, y := f.expr(e.X), f.expr(e.Y)
+		x := f.expr(e.X)
+		m := f.midExprMut
+		y := f.expr(e.Y)
+		if f.midExprMut != m {
+			x = ""
+		}
 		if e.Op == token.EQL || e.Op == token.NEQ {
 			f.comparePanics(e.X, e.Y)
 		}
@@ -877,7 +917,11 @@ func (f *fn) arith(op token.Token, x, y ast.Expr, pos token.Pos) term {
 	tx := f.expr(x)
 	ty := "c:1"
 	if y != nil {
+		m := f.midExprMut
 		ty = f.expr(y)
+		if f.midExprMut != m {
+			tx = ""
+		}
 		f.arithPanics(op, x, y, ty)
 	}
 	return f.arithTerms(op, x, tx, ty, pos)
@@ -1088,9 +1132,12 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 	if k, ok := intConst(ty); ok && tx != "" && k >= 0 {
 		th := f.st.theory()
 		safe := false
-		headroom := f.intHeadroom[tx]
-		if nh := f.intHeadroom[th.norm(tx)]; nh > headroom {
-			headroom = nh
+		var headroom int64
+		if f.intKinds[tx] == b.Kind() {
+			headroom = f.intHeadroom[tx]
+		}
+		if ntx := th.norm(tx); f.intKinds[ntx] == b.Kind() && f.intHeadroom[ntx] > headroom {
+			headroom = f.intHeadroom[ntx]
 		}
 		if op == token.SUB {
 			d, ok := th.dist(zero, th.norm(tx))
@@ -1242,7 +1289,12 @@ func (f *fn) cond(e ast.Expr) (yes, no *state) {
 			t2, f2 := f.cond(e.Y)
 			return f.merge(e, t1, t2), f2
 		case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
-			x, y := f.expr(e.X), f.expr(e.Y)
+			x := f.expr(e.X)
+			m := f.midExprMut
+			y := f.expr(e.Y)
+			if f.midExprMut != m {
+				x = ""
+			}
 			if e.Op == token.EQL || e.Op == token.NEQ {
 				f.comparePanics(e.X, e.Y)
 			}
@@ -1337,6 +1389,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 	fieldPos := map[string]token.Pos{}
 	keyed := false
 	for i, el := range e.Elts {
+		m := f.midExprMut
 		var to types.Type
 		name := ""
 		var kvk term
@@ -1375,7 +1428,16 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 			f.quiet = was
 			continue
 		}
+		mVal := f.midExprMut
 		v := f.coerce(f.expr(el), el, to)
+		if f.midExprMut != mVal {
+			kvk = ""
+		}
+		if f.midExprMut != m {
+			for k := range fields {
+				fields[k] = ""
+			}
+		}
 		if f.hasElemInvariants(typ) {
 			f.checkElemInvariants(typeKey(typ), v, el.Pos(), f.checker.str(typ))
 		}
@@ -1416,8 +1478,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 					f.madeZero(arr.Elem(), e.Pos())
 				}
 			}
-			f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name())
-			if f.consts[key] || !addr {
+			if f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name()) && (f.consts[key] || !addr) {
 				f.learn(eq(id+"."+fd.Name(), v))
 			}
 		}
@@ -1426,6 +1487,9 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		}
 		if !f.checkStructInvariants(typeKey(typ), id, e.Pos(), f.checker.str(typ)) {
 			id = f.fresh(e.Lbrace, 1, litName(e))
+			if addr {
+				f.learn(ne(id, "nil"))
+			}
 		}
 		if addr {
 			f.made(typ, id, e.Pos())
@@ -2019,17 +2083,29 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 	}
 	lo, hi, mx := zero, "", ""
 	if e.Low != nil {
+		m := f.midExprMut
 		lo = f.expr(e.Low)
+		if f.midExprMut != m {
+			x = ""
+		}
 	}
 	if e.High != nil {
+		m := f.midExprMut
 		hi = f.expr(e.High)
+		if f.midExprMut != m {
+			x, lo = "", ""
+		}
 	} else if arrLen != "" {
 		hi = arrLen
 	} else if x != "" {
 		hi = "len(" + x + ")"
 	}
 	if e.Max != nil {
+		m := f.midExprMut
 		mx = f.expr(e.Max)
+		if f.midExprMut != m {
+			x, lo, hi = "", "", ""
+		}
 	}
 	if ptr && (x == "" || !f.st.entails(ne(x, "nil"))) {
 		f.mayPanic(e.Pos(), "slicing "+src(e.X))

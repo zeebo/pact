@@ -171,7 +171,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 				} else if i < n {
 					to = sig.Params().At(i).Type()
 				}
-				t = f.coerceType(t, e.Args[0].Pos(), tup.At(i).Type(), to, nil)
+				t = f.coerceType(t, e.Args[0].Pos(), i, tup.At(i).Type(), to, nil)
 			}
 			if t == "" {
 				t = f.fresh(exprPos(e.Args[0]), 500+i, "")
@@ -203,7 +203,19 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 		} else if i < n {
 			to = sig.Params().At(i).Type()
 		}
+		m := f.midExprMut
 		t := f.coerce(f.expr(a), a, to)
+		if f.midExprMut != m {
+			for j := range out {
+				if out[j] != "" {
+					if need {
+						out[j] = f.fresh(e.Lparen, 550+j, "")
+					} else {
+						out[j] = ""
+					}
+				}
+			}
+		}
 		if need || t == "" && mayName(f.info.TypeOf(a)) && ast.Unparen(e.Fun) != nil && isLit(e.Fun) {
 			t = f.named(t, a, i)
 		}
@@ -471,6 +483,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			if m.readOnly || !f.clean(m.v) {
 				continue
 			}
+			f.midExprMut++
 			delete(f.st.env, m.v)
 			nt := f.fresh(e.Lparen, 500+i, m.v.Name())
 			f.recordKind(nt, m.v.Type())
@@ -595,33 +608,122 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	return out
 }
 
+func callArgTypes(info *types.Info, e *ast.CallExpr) []types.Type {
+	if len(e.Args) == 1 && isTuple(info, e.Args[0]) {
+		tup := info.TypeOf(e.Args[0]).(*types.Tuple)
+		out := make([]types.Type, tup.Len())
+		for i := range tup.Len() {
+			out[i] = tup.At(i).Type()
+		}
+		return out
+	}
+	out := make([]types.Type, len(e.Args))
+	for i, a := range e.Args {
+		out[i] = info.TypeOf(a)
+	}
+	return out
+}
+
+func callArgPos(e *ast.CallExpr, i int) token.Pos {
+	if i < len(e.Args) {
+		return e.Args[i].Pos()
+	}
+	if len(e.Args) > 0 {
+		return e.Args[0].Pos()
+	}
+	return e.Pos()
+}
+
 func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, safe *bool) {
-	switch funcKey(fun) {
-	case "slices.Clone", "slices.Clip", "maps.Clone":
+	argTypes := callArgTypes(f.info, e)
+	checkSliceCopyType := func(t types.Type) {
+		if sl, ok := under(t).(*types.Slice); ok {
+			if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
+				f.report(e.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
+			}
+			f.copiedDefs(e.Pos(), sl.Elem())
+		}
+	}
+	checkMapCopyType := func(t types.Type) {
+		if m, ok := under(t).(*types.Map); ok {
+			for _, et := range []types.Type{m.Key(), m.Elem()} {
+				if op := f.op(et, "copy"); op != nil && op.Never && !isPtr(et) {
+					f.report(e.Pos(), "a %s must never be copied", f.checker.str(et))
+				}
+				f.copiedDefs(e.Pos(), et)
+			}
+		}
+	}
+	fk := funcKey(fun)
+	switch fk {
+	case "slices.Clone":
 		*safe = true
+		if len(argTypes) >= 1 {
+			checkSliceCopyType(argTypes[0])
+		}
+	case "slices.Clip":
+		*safe = true
+	case "slices.Grow", "slices.Repeat", "slices.Reverse",
+		"slices.Sort", "slices.SortFunc", "slices.SortStableFunc":
+		if len(argTypes) >= 1 {
+			checkSliceCopyType(argTypes[0])
+		}
+	case "slices.Delete", "slices.DeleteFunc", "slices.Compact", "slices.CompactFunc":
+		if len(argTypes) >= 1 {
+			checkSliceCopyType(argTypes[0])
+			sliceTyp := argTypes[0]
+			if f.zeroUnsafeElem[typeKey(sliceTyp)] {
+				if fk == "slices.Delete" && len(ops) >= 4 && ops[2] != "" && ops[3] != "" && f.st.entails(eq(ops[2], ops[3])) {
+					break
+				}
+				f.report(e.Pos(), "%s zeroes removed backing-array elements of %s, which breaks its element invariant", fk, f.checker.str(sliceTyp))
+			}
+		}
+	case "slices.Concat":
+		if len(argTypes) >= 1 {
+			checkSliceCopyType(f.info.TypeOf(e))
+		}
+	case "maps.Clone":
+		*safe = true
+		if len(argTypes) >= 1 {
+			checkMapCopyType(argTypes[0])
+		}
 	case "slices.Insert", "slices.Replace":
 		start := 2
 		if fun.Name() == "Replace" {
 			start = 3
 		}
-		if len(e.Args) >= 1 {
-			sliceTyp := f.info.TypeOf(e.Args[0])
+		if len(argTypes) >= 1 {
+			checkSliceCopyType(argTypes[0])
+			sliceTyp := argTypes[0]
+			if fk == "slices.Replace" && f.zeroUnsafeElem[typeKey(sliceTyp)] {
+				shrinkSafe := len(ops) >= 4 && ops[2] != "" && ops[3] != "" &&
+					(f.st.entails(eq(ops[2], ops[3])) || (!e.Ellipsis.IsValid() && f.st.entails(le(ops[3], ops[2], int64(max(0, len(argTypes)-3))))))
+				if !shrinkSafe {
+					f.report(e.Pos(), "slices.Replace may zero removed backing-array elements of %s, which breaks its element invariant", f.checker.str(sliceTyp))
+				}
+			}
 			if f.hasElemInvariants(sliceTyp) {
-				if e.Ellipsis.IsValid() && len(e.Args) == start+1 {
-					argTyp := f.info.TypeOf(e.Args[start])
+				if e.Ellipsis.IsValid() && len(argTypes) == start+1 {
+					argTyp := argTypes[start]
 					if typeKey(argTyp) != typeKey(sliceTyp) {
-						f.report(e.Args[start].Pos(), "inserting %s into %s would bypass the element invariant", f.checker.str(argTyp), f.checker.str(sliceTyp))
+						f.report(callArgPos(e, start), "inserting %s into %s would bypass the element invariant", f.checker.str(argTyp), f.checker.str(sliceTyp))
 					}
 				} else {
-					for k := start; k < len(e.Args) && k+1 < len(ops); k++ {
-						f.checkElemInvariants(typeKey(sliceTyp), ops[k+1], e.Args[k].Pos(), f.checker.str(sliceTyp))
+					for k := start; k < len(argTypes); k++ {
+						op := term("")
+						if k+1 < len(ops) {
+							op = ops[k+1]
+						}
+						f.checkElemInvariants(typeKey(sliceTyp), op, callArgPos(e, k), f.checker.str(sliceTyp))
 					}
 				}
 			}
 		}
 	case "maps.Copy":
-		if len(e.Args) >= 2 {
-			dstTyp, srcTyp := f.info.TypeOf(e.Args[0]), f.info.TypeOf(e.Args[1])
+		if len(argTypes) >= 2 {
+			checkMapCopyType(argTypes[1])
+			dstTyp, srcTyp := argTypes[0], argTypes[1]
 			if f.hasMapInvariants(dstTyp) && typeKey(srcTyp) != typeKey(dstTyp) {
 				f.report(e.Pos(), "copying %s into %s would bypass the map invariant", f.checker.str(srcTyp), f.checker.str(dstTyp))
 			}
@@ -950,6 +1052,7 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	if !f.info.Types[e.Args[0]].IsNil() {
 		f.sliceType(e.Pos(), from, to)
 		f.mapType(e.Pos(), from, to)
+		f.structPtrType(e.Pos(), from, to, t)
 	}
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, e.Pos())
@@ -960,16 +1063,8 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 			}
 		}
 	}
-	if typeKey(from) != typeKey(to) {
-		if f.typeHasInvariants(to) {
-			f.checkConvertedInvariants(to, t, e.Pos())
-		} else if pTo, ok := under(to).(*types.Pointer); ok && f.typeHasInvariants(pTo.Elem()) {
-			if !f.info.Types[e.Args[0]].IsNil() && (t == "" || !f.st.entails(eq(t, "nil"))) {
-				if pFrom, ok := under(from).(*types.Pointer); !ok || typeKey(pFrom.Elem()) != typeKey(pTo.Elem()) {
-					f.checkConvertedInvariants(pTo.Elem(), "", e.Pos())
-				}
-			}
-		}
+	if typeKey(from) != typeKey(to) && f.typeHasInvariants(to) {
+		f.checkConvertedInvariants(to, t, e.Pos())
 	}
 	_, tp1 := types.Unalias(to).(*types.TypeParam)
 	_, tp2 := types.Unalias(from).(*types.TypeParam)
@@ -1016,6 +1111,12 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 					f.learn(ne(id, "nil"))
 				}
 				return id
+			}
+			if arr.Len() > 0 {
+				if op := f.op(arr.Elem(), "copy"); op != nil && op.Never && !isPtr(arr.Elem()) {
+					f.report(e.Pos(), "a %s must never be copied", f.checker.str(arr.Elem()))
+				}
+				f.copiedDefs(e.Pos(), arr.Elem())
 			}
 			return ""
 		}
@@ -1127,46 +1228,73 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			return "len(" + ops[0] + ")"
 		}
 	case "append":
+		argTypes := callArgTypes(f.info, e)
+		tupleCall := len(e.Args) == 1 && isTuple(f.info, e.Args[0])
 		var elem types.Type
 		var sliceTyp types.Type
-		if len(e.Args) >= 1 {
-			sliceTyp = f.info.TypeOf(e.Args[0])
+		if len(argTypes) >= 1 {
+			sliceTyp = argTypes[0]
 			if sl, ok := under(sliceTyp).(*types.Slice); ok {
 				elem = sl.Elem()
 			}
 		}
 		hasElemInv := f.hasElemInvariants(sliceTyp)
 		sliceTK := typeKey(sliceTyp)
-		for i, a := range e.Args[1:] {
+		for i := 1; i < len(argTypes); i++ {
+			t := argTypes[i]
+			pos := callArgPos(e, i)
 			if e.Ellipsis.IsValid() {
-				if hasElemInv && !f.info.Types[a].IsNil() && typeKey(f.info.TypeOf(a)) != sliceTK {
-					f.report(a.Pos(), "appending %s to %s would bypass the element invariant on %s", f.checker.str(f.info.TypeOf(a)), f.checker.str(sliceTyp), f.checker.str(sliceTyp))
+				isNilArg := !tupleCall && f.info.Types[e.Args[i]].IsNil()
+				if hasElemInv && !isNilArg && typeKey(t) != sliceTK {
+					f.report(pos, "appending %s to %s would bypass the element invariant on %s", f.checker.str(t), f.checker.str(sliceTyp), f.checker.str(sliceTyp))
 				}
-				if sl, ok := under(f.info.TypeOf(a)).(*types.Slice); ok {
+				if sl, ok := under(t).(*types.Slice); ok {
 					if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
-						f.report(a.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
+						f.report(pos, "a %s must never be copied", f.checker.str(sl.Elem()))
 					}
-					f.copiedDefs(a.Pos(), sl.Elem())
+					f.copiedDefs(pos, sl.Elem())
 				}
 				continue
 			}
-			t := f.info.TypeOf(a)
 			var op term
-			if i+1 < len(ops) {
-				op = ops[i+1]
+			if i < len(ops) {
+				op = ops[i]
 			}
 			if hasElemInv {
-				f.checkElemInvariants(sliceTK, op, a.Pos(), f.checker.str(sliceTyp))
+				f.checkElemInvariants(sliceTK, op, pos, f.checker.str(sliceTyp))
 			}
-			f.implicitNew(a, elem, op)
-			f.copied(a, t)
-			f.copiedExprDefs(a, t)
+			if !tupleCall {
+				a := e.Args[i]
+				f.implicitNew(a, elem, op)
+				f.copied(a, t)
+				f.copiedExprDefs(a, t)
+			} else {
+				if elem != nil && t != nil && typeKey(t) != typeKey(elem) {
+					f.channelType(pos, t, elem)
+					f.sliceType(pos, t, elem)
+					f.mapType(pos, t, elem)
+					f.structPtrType(pos, t, elem, op)
+					if f.newReq(elem) != nil {
+						f.madeReqTop(elem, op, pos)
+					}
+					if f.typeHasInvariants(elem) {
+						f.checkConvertedInvariants(elem, op, pos)
+					}
+				}
+				if op := f.op(t, "copy"); op != nil && op.Never && !isPtr(t) {
+					f.report(pos, "a %s must never be copied", f.checker.str(t))
+				}
+				f.copiedDefs(pos, t)
+			}
 		}
 	case "copy":
-		if len(e.Args) >= 2 {
-			dstTyp := f.info.TypeOf(e.Args[0])
-			if f.hasElemInvariants(dstTyp) && !f.info.Types[e.Args[1]].IsNil() && typeKey(f.info.TypeOf(e.Args[1])) != typeKey(dstTyp) {
-				f.report(e.Pos(), "copying %s into %s would bypass the element invariant on %s", f.checker.str(f.info.TypeOf(e.Args[1])), f.checker.str(dstTyp), f.checker.str(dstTyp))
+		argTypes := callArgTypes(f.info, e)
+		tupleCall := len(e.Args) == 1 && isTuple(f.info, e.Args[0])
+		if len(argTypes) >= 2 {
+			dstTyp, srcTyp := argTypes[0], argTypes[1]
+			isNilSrc := !tupleCall && f.info.Types[e.Args[1]].IsNil()
+			if f.hasElemInvariants(dstTyp) && !isNilSrc && typeKey(srcTyp) != typeKey(dstTyp) {
+				f.report(e.Pos(), "copying %s into %s would bypass the element invariant on %s", f.checker.str(srcTyp), f.checker.str(dstTyp), f.checker.str(dstTyp))
 			}
 			if sl, ok := under(dstTyp).(*types.Slice); ok {
 				if ct := f.hasConst(sl.Elem()); ct != nil {
