@@ -483,11 +483,10 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 	}
 	c.inferNeverClosed()
 	c.inferZeroTypeParams()
-	c.inferNoPanic(decls)
-	if len(c.contracts) > 0 || len(c.defs) > 0 || len(c.ops) > 0 {
-		c.conversions()
-	}
-	if len(c.special) == 0 && !c.anyDirective() && !c.anyContract() {
+	needLocalBodies := len(c.special) > 0 || c.anyDirective() || c.anyContract()
+	c.inferNoPanic(decls, needLocalBodies)
+	c.conversions()
+	if !needLocalBodies {
 		return nil, nil // nothing here to check
 	}
 
@@ -557,18 +556,351 @@ func (c *checker) readSide(graph map[string]*types.Package, path string, srcs ma
 	sub.collect()
 }
 
+func stripDots(s string, n int) string {
+	for range n {
+		i := strings.LastIndexByte(s, '.')
+		if i <= 0 {
+			return ""
+		}
+		s = s[:i]
+	}
+	return s
+}
+
+func keyInReach(k string, reach map[string]bool, dots int) bool {
+	if reach == nil || strings.HasPrefix(k, ".") {
+		return true
+	}
+	return reach[stripDots(k, dots)]
+}
+
+func funcKeyInReach(k string, reach map[string]bool) bool {
+	if reach == nil || strings.HasPrefix(k, ".") {
+		return true
+	}
+	return reach[stripDots(k, 1)] || reach[stripDots(k, 2)]
+}
+
+func (c *checker) reachableExportPkgs() map[string]bool {
+	if c.workspace != "" && c.pkg.Path() == c.workspace {
+		return nil // workspace contract packages export everything they annotate
+	}
+	reach := map[string]bool{c.pkg.Path(): true}
+	addPkg := func(p string) bool {
+		if p == "" || c.sidePaths[p] || reach[p] {
+			return false
+		}
+		reach[p] = true
+		return true
+	}
+	seenTypes := map[types.Type]bool{}
+	var walkType func(t types.Type)
+	walkType = func(t types.Type) {
+		if t == nil || seenTypes[t] {
+			return
+		}
+		seenTypes[t] = true
+		switch u := t.(type) {
+		case *types.Alias:
+			if o := u.Obj(); o != nil && o.Pkg() != nil {
+				addPkg(o.Pkg().Path())
+			}
+			for ta := range u.TypeArgs().Types() {
+				walkType(ta)
+			}
+			walkType(u.Rhs())
+		case *types.Named:
+			if o := u.Obj(); o != nil && o.Pkg() != nil {
+				addPkg(o.Pkg().Path())
+			}
+			for ta := range u.TypeArgs().Types() {
+				walkType(ta)
+			}
+			for m := range u.Methods() {
+				walkType(m.Type())
+			}
+			walkType(u.Underlying())
+		case *types.Pointer:
+			walkType(u.Elem())
+		case *types.Slice:
+			walkType(u.Elem())
+		case *types.Array:
+			walkType(u.Elem())
+		case *types.Map:
+			walkType(u.Key())
+			walkType(u.Elem())
+		case *types.Chan:
+			walkType(u.Elem())
+		case *types.Struct:
+			for f := range u.Fields() {
+				walkType(f.Type())
+			}
+		case *types.Interface:
+			for m := range u.Methods() {
+				walkType(m.Type())
+			}
+			for e := range u.EmbeddedTypes() {
+				walkType(e)
+			}
+		case *types.Signature:
+			if u.Recv() != nil {
+				walkType(u.Recv().Type())
+			}
+			for tp := range u.TypeParams().TypeParams() {
+				walkType(tp.Constraint())
+			}
+			for p := range u.Params().Variables() {
+				walkType(p.Type())
+			}
+			for r := range u.Results().Variables() {
+				walkType(r.Type())
+			}
+		case *types.Tuple:
+			for v := range u.Variables() {
+				walkType(v.Type())
+			}
+		case *types.Union:
+			for term := range u.Terms() {
+				walkType(term.Type())
+			}
+		case *types.TypeParam:
+			walkType(u.Constraint())
+		}
+	}
+	scope := c.pkg.Scope()
+	for _, name := range scope.Names() {
+		obj := scope.Lookup(name)
+		if obj != nil && obj.Exported() {
+			walkType(obj.Type())
+		}
+	}
+
+	addCanonTypePkgs := func(ct string) bool {
+		changed := false
+		start := -1
+		flush := func(end int) {
+			if start < 0 {
+				return
+			}
+			tok := ct[start:end]
+			start = -1
+			if !strings.HasPrefix(tok, ".") && strings.ContainsRune(tok, '.') {
+				if addPkg(stripDots(tok, 1)) {
+					changed = true
+				}
+			}
+		}
+		for i := 0; i < len(ct); i++ {
+			switch ct[i] {
+			case ' ', '\t', '*', '[', ']', '(', ')', ',', ';', '{', '}', '<', '-':
+				flush(i)
+			default:
+				if start < 0 {
+					start = i
+				}
+			}
+		}
+		flush(len(ct))
+		return changed
+	}
+	var addAssertPkgs func(a Assert) bool
+	addAssertPkgs = func(a Assert) bool {
+		changed := false
+		if a.Token != "" {
+			if addPkg(stripDots(strings.TrimPrefix(a.Token, readPrefix), 1)) {
+				changed = true
+			}
+		}
+		if a.Place != "" {
+			if addPkg(stripDots(a.Place, 2)) {
+				changed = true
+			}
+		}
+		for _, o := range a.Or {
+			if addAssertPkgs(o) {
+				changed = true
+			}
+		}
+		return changed
+	}
+	addClausesPkgs := func(cls []Clause) bool {
+		changed := false
+		for _, cl := range cls {
+			if c.sidePaths[cl.From] {
+				continue
+			}
+			for _, a := range cl.A {
+				if addAssertPkgs(a) {
+					changed = true
+				}
+			}
+		}
+		return changed
+	}
+	canonTypeInReach := func(ct string) bool {
+		start := -1
+		check := func(end int) bool {
+			if start < 0 {
+				return false
+			}
+			tok := ct[start:end]
+			start = -1
+			return !strings.HasPrefix(tok, ".") && strings.ContainsRune(tok, '.') && reach[stripDots(tok, 1)]
+		}
+		for i := 0; i < len(ct); i++ {
+			switch ct[i] {
+			case ' ', '\t', '*', '[', ']', '(', ')', ',', ';', '{', '}', '<', '-':
+				if check(i) {
+					return true
+				}
+			default:
+				if start < 0 {
+					start = i
+				}
+			}
+		}
+		return check(len(ct))
+	}
+	ruleInReach := func(r Rule) bool {
+		if r.Then.Token != "" && reach[stripDots(strings.TrimPrefix(r.Then.Token, readPrefix), 1)] {
+			return true
+		}
+		for _, v := range r.Vars {
+			if v[1] != "" && canonTypeInReach(v[1]) {
+				return true
+			}
+		}
+		for _, a := range r.If {
+			if a.Token != "" && reach[stripDots(strings.TrimPrefix(a.Token, readPrefix), 1)] {
+				return true
+			}
+		}
+		return false
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for k, ct := range c.contracts {
+			local := slices.ContainsFunc(ct.Clauses, func(cl Clause) bool { return cl.From == c.pkg.Path() })
+			if !local && !funcKeyInReach(k, reach) {
+				continue
+			}
+			if addClausesPkgs(ct.Clauses) {
+				changed = true
+			}
+			for _, fn := range ct.Fns {
+				if addClausesPkgs(fn.C[0].Clauses) {
+					changed = true
+				}
+			}
+		}
+		for k, td := range c.tokens {
+			if !keyInReach(k, reach, 1) {
+				continue
+			}
+			for _, p := range td.Params {
+				if addCanonTypePkgs(p) {
+					changed = true
+				}
+			}
+		}
+		for k, d := range c.defs {
+			if c.sideDefs[k] || !keyInReach(d.Field, reach, 2) {
+				continue
+			}
+			if addPkg(stripDots(strings.TrimPrefix(d.Token, readPrefix), 1)) {
+				changed = true
+			}
+			for _, a := range d.A {
+				if addAssertPkgs(a) {
+					changed = true
+				}
+			}
+		}
+		for k, op := range c.ops {
+			if c.sideOps[k] {
+				continue
+			}
+			tk := k[:strings.IndexByte(k, '#')]
+			if !keyInReach(tk, reach, 1) {
+				continue
+			}
+			if addClausesPkgs(op.Clauses) {
+				changed = true
+			}
+		}
+		for k, invs := range c.invariants {
+			if c.sideInvariants[k] || !keyInReach(k, reach, 2) {
+				continue
+			}
+			for _, inv := range invs {
+				for _, a := range inv.A {
+					if addAssertPkgs(a) {
+						changed = true
+					}
+				}
+			}
+		}
+		for _, m := range []struct {
+			invs map[string][]Invariant
+			side map[string]bool
+		}{
+			{c.structInvariants, c.sideStructInvariants},
+			{c.elemInvariants, c.sideElemInvariants},
+			{c.mapInvariants, c.sideMapInvariants},
+		} {
+			for k, invs := range m.invs {
+				if m.side[k] || !keyInReach(k, reach, 1) {
+					continue
+				}
+				for _, inv := range invs {
+					for _, a := range inv.A {
+						if addAssertPkgs(a) {
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		for _, r := range *c.rules {
+			if !ruleInReach(r) {
+				continue
+			}
+			if addAssertPkgs(r.Then) {
+				changed = true
+			}
+			for _, a := range r.If {
+				if addAssertPkgs(a) {
+					changed = true
+				}
+			}
+			for _, v := range r.Vars {
+				if v[1] != "" && addCanonTypePkgs(v[1]) {
+					changed = true
+				}
+			}
+		}
+	}
+	return reach
+}
+
 // export publishes what importers should see.
 func (c *checker) export() {
-	e := &exports{
-		Recovers: slices.Sorted(maps.Keys(c.recovers)),
+	reach := c.reachableExportPkgs()
+	e := &exports{}
+	for _, k := range slices.Sorted(maps.Keys(c.recovers)) {
+		if funcKeyInReach(k, reach) {
+			e.Recovers = append(e.Recovers, k)
+		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.consts)) {
-		if !c.sideConsts[k] {
+		if !c.sideConsts[k] && keyInReach(k, reach, 2) {
 			e.Consts = append(e.Consts, k)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.owned)) {
-		if !c.sideOwned[k] {
+		if !c.sideOwned[k] && keyInReach(k, reach, 1) {
 			e.Owned = append(e.Owned, k)
 		}
 	}
@@ -590,27 +922,32 @@ func (c *checker) export() {
 	}
 	for _, x := range sorted(c.contracts) {
 		x.V = filterContract(x.V)
-		if len(x.V.Clauses) > 0 || len(x.V.Fns) > 0 {
+		if len(x.V.Clauses) == 0 && len(x.V.Fns) == 0 {
+			continue
+		}
+		local := slices.ContainsFunc(x.V.Clauses, func(cl Clause) bool { return cl.From == c.pkg.Path() })
+		if local || funcKeyInReach(x.Key, reach) {
 			e.Contracts = append(e.Contracts, x)
 		}
 	}
 	for _, x := range sorted(c.tokens) {
-		if !fromSide(x.Key) {
+		if !fromSide(x.Key) && keyInReach(x.Key, reach, 1) {
 			e.Tokens = append(e.Tokens, x)
 		}
 	}
 	for _, x := range sorted(c.defs) {
-		if !c.sideDefs[x.Key] {
+		if !c.sideDefs[x.Key] && keyInReach(x.V.Field, reach, 2) {
 			e.Defs = append(e.Defs, x)
 		}
 	}
 	for _, x := range sorted(c.ops) {
-		if !c.sideOps[x.Key] {
+		tk := x.Key[:strings.IndexByte(x.Key, '#')]
+		if !c.sideOps[x.Key] && keyInReach(tk, reach, 1) {
 			e.Ops = append(e.Ops, x)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.invariants)) {
-		if c.sideInvariants[k] {
+		if c.sideInvariants[k] || !keyInReach(k, reach, 2) {
 			continue
 		}
 		invs := slices.Clone(c.invariants[k])
@@ -620,7 +957,7 @@ func (c *checker) export() {
 		e.Invariants = append(e.Invariants, invs...)
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.structInvariants)) {
-		if c.sideStructInvariants[k] {
+		if c.sideStructInvariants[k] || !keyInReach(k, reach, 1) {
 			continue
 		}
 		invs := slices.Clone(c.structInvariants[k])
@@ -630,12 +967,12 @@ func (c *checker) export() {
 		e.StructInvariants = append(e.StructInvariants, invs...)
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.zeroUnsafeInv)) {
-		if !c.sideZeroUnsafeInv[k] {
+		if !c.sideZeroUnsafeInv[k] && keyInReach(k, reach, 1) {
 			e.ZeroUnsafeInv = append(e.ZeroUnsafeInv, k)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.elemInvariants)) {
-		if c.sideElemInvariants[k] {
+		if c.sideElemInvariants[k] || !keyInReach(k, reach, 1) {
 			continue
 		}
 		invs := slices.Clone(c.elemInvariants[k])
@@ -645,12 +982,12 @@ func (c *checker) export() {
 		e.ElemInvariants = append(e.ElemInvariants, invs...)
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.zeroUnsafeElem)) {
-		if !c.sideZeroUnsafeElem[k] {
+		if !c.sideZeroUnsafeElem[k] && keyInReach(k, reach, 1) {
 			e.ZeroUnsafeElem = append(e.ZeroUnsafeElem, k)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.mapInvariants)) {
-		if c.sideMapInvariants[k] {
+		if c.sideMapInvariants[k] || !keyInReach(k, reach, 1) {
 			continue
 		}
 		invs := slices.Clone(c.mapInvariants[k])
@@ -660,10 +997,51 @@ func (c *checker) export() {
 		e.MapInvariants = append(e.MapInvariants, invs...)
 	}
 	for _, k := range slices.Sorted(maps.Keys(c.pureZero)) {
-		e.PureZero = append(e.PureZero, named[string]{Key: k, V: c.pureZero[k]})
+		if keyInReach(k, reach, 2) {
+			e.PureZero = append(e.PureZero, named[string]{Key: k, V: c.pureZero[k]})
+		}
+	}
+	ruleInReach := func(r Rule) bool {
+		if reach == nil {
+			return true
+		}
+		if r.Then.Token != "" && reach[stripDots(strings.TrimPrefix(r.Then.Token, readPrefix), 1)] {
+			return true
+		}
+		for _, v := range r.Vars {
+			if v[1] != "" {
+				start := -1
+				for i := 0; i <= len(v[1]); i++ {
+					delim := i == len(v[1])
+					if !delim {
+						switch v[1][i] {
+						case ' ', '\t', '*', '[', ']', '(', ')', ',', ';', '{', '}', '<', '-':
+							delim = true
+						}
+					}
+					if delim {
+						if start >= 0 {
+							tok := v[1][start:i]
+							start = -1
+							if !strings.HasPrefix(tok, ".") && strings.ContainsRune(tok, '.') && reach[stripDots(tok, 1)] {
+								return true
+							}
+						}
+					} else if start < 0 {
+						start = i
+					}
+				}
+			}
+		}
+		for _, a := range r.If {
+			if a.Token != "" && reach[stripDots(strings.TrimPrefix(a.Token, readPrefix), 1)] {
+				return true
+			}
+		}
+		return false
 	}
 	for _, r := range *c.rules {
-		if !fromSide(strings.TrimPrefix(r.Then.Token, readPrefix)) {
+		if !fromSide(strings.TrimPrefix(r.Then.Token, readPrefix)) && ruleInReach(r) {
 			e.Rules = append(e.Rules, r)
 		}
 	}
@@ -717,6 +1095,30 @@ func (c *checker) addRule(r Rule) {
 	}
 }
 
+// hasSpecObligation reports whether ct, if attached to an interface method,
+// imposes a non-assumed obligation that refines(nil, ct) could reject.
+func (c *checker) hasSpecObligation(ct *Contract) bool {
+	if ct == nil {
+		return false
+	}
+	for _, cl := range ct.Clauses {
+		if cl.Assumed {
+			continue
+		}
+		if slices.ContainsFunc(cl.A, func(a Assert) bool { return c.abstract(a.Token) }) {
+			continue
+		}
+		switch cl.Verb {
+		case "nopanic", "goexit", "never", "provides", "always":
+			return true
+		case "requires":
+			if slices.ContainsFunc(cl.A, c.hasMust) {
+				return true
+			}
+		}
+	}
+	return false
+}
 func (c *checker) anyContract() bool {
 	for _, ct := range c.contracts {
 		if c.matters(ct) {
@@ -1152,7 +1554,7 @@ func (c *checker) inferNeverClosed() {
 // and selected slice/string slots have minimum lengths), using a greatest
 // fixpoint over intra-package calls, and exports a noPanicFact for each
 // proven function or method.
-func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract) {
+func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract, needLocalBodies bool) {
 	cand := map[*types.Func]*ast.FuncDecl{}
 	explicitNoPanic := map[*types.Func]bool{}
 	var order []*types.Func
@@ -1206,6 +1608,249 @@ func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract) {
 			}
 			return true
 		})
+	}
+
+	if !needLocalBodies {
+		keep := map[*types.Func]bool{}
+		var mark func(*types.Func)
+		mark = func(fn *types.Func) {
+			if keep[fn] {
+				return
+			}
+			keep[fn] = true
+			for _, callee := range callees[fn] {
+				mark(callee)
+			}
+		}
+		for _, fn := range order {
+			if fn.Exported() || fn.Signature().Recv() != nil {
+				mark(fn)
+			}
+		}
+		filtered := order[:0]
+		for _, fn := range order {
+			if keep[fn] {
+				filtered = append(filtered, fn)
+			} else {
+				delete(cand, fn)
+				delete(c.inferredNoPanic, fn)
+			}
+		}
+		order = filtered
+		if len(order) == 0 {
+			return
+		}
+	}
+
+	// Fast straight-line pre-filter: eliminate functions that unconditionally
+	// panic or call a non-nopanic function before any control flow or defer.
+	hasDefer := map[*types.Func]bool{}
+	for _, fn := range order {
+		found := false
+		ast.Inspect(cand[fn].Body, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			switch n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.DeferStmt:
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			hasDefer[fn] = true
+		}
+	}
+	var exprPanics func(e ast.Expr) (panics, stops bool)
+	exprPanics = func(e ast.Expr) (bool, bool) {
+		if e == nil {
+			return false, false
+		}
+		switch x := ast.Unparen(e).(type) {
+		case *ast.FuncLit:
+			return false, false
+		case *ast.BinaryExpr:
+			if p, s := exprPanics(x.X); p || s {
+				return p, s
+			}
+			if x.Op == token.LAND || x.Op == token.LOR {
+				return false, false
+			}
+			return exprPanics(x.Y)
+		case *ast.UnaryExpr:
+			return exprPanics(x.X)
+		case *ast.StarExpr:
+			return exprPanics(x.X)
+		case *ast.SelectorExpr:
+			return exprPanics(x.X)
+		case *ast.IndexExpr:
+			if p, s := exprPanics(x.X); p || s {
+				return p, s
+			}
+			return exprPanics(x.Index)
+		case *ast.SliceExpr:
+			for _, sub := range []ast.Expr{x.X, x.Low, x.High, x.Max} {
+				if p, s := exprPanics(sub); p || s {
+					return p, s
+				}
+			}
+		case *ast.TypeAssertExpr:
+			return exprPanics(x.X)
+		case *ast.CompositeLit:
+			for _, el := range x.Elts {
+				if kv, ok := el.(*ast.KeyValueExpr); ok {
+					if p, s := exprPanics(kv.Key); p || s {
+						return p, s
+					}
+					if p, s := exprPanics(kv.Value); p || s {
+						return p, s
+					}
+				} else if p, s := exprPanics(el); p || s {
+					return p, s
+				}
+			}
+		case *ast.CallExpr:
+			if !c.info.Types[x.Fun].IsType() {
+				if p, s := exprPanics(x.Fun); p || s {
+					return p, s
+				}
+			}
+			for _, a := range x.Args {
+				if p, s := exprPanics(a); p || s {
+					return p, s
+				}
+			}
+			if c.info.Types[x.Fun].IsType() {
+				return false, false
+			}
+			if b, ok := typeutil.Callee(c.info, x).(*types.Builtin); ok {
+				return b.Name() == "panic", false
+			}
+			if callee := calleeFunc(c.info, x); callee != nil {
+				orig := callee.Origin()
+				if _, alive := c.inferredNoPanic[orig]; alive {
+					return false, false
+				}
+				if ct := c.contract(orig); ct != nil {
+					if ct.has("noreturn") {
+						return false, true
+					}
+					if ct.has("nopanic") {
+						return false, false
+					}
+				}
+				if _, ok := c.inferredNoPanicInfo(orig); ok {
+					return false, false
+				}
+				switch funcKey(orig) {
+				case "slices.Clone", "slices.Clip", "maps.Clone", "maps.Copy":
+					return false, false
+				}
+				return true, false
+			}
+		}
+		return false, false
+	}
+	var stmtListPanics func(list []ast.Stmt) bool
+	stmtListPanics = func(list []ast.Stmt) bool {
+		for _, s := range list {
+			switch s := s.(type) {
+			case *ast.EmptyStmt:
+			case *ast.ExprStmt:
+				if p, stop := exprPanics(s.X); p || stop {
+					return p
+				}
+			case *ast.AssignStmt:
+				for _, e := range s.Lhs {
+					if p, stop := exprPanics(e); p || stop {
+						return p
+					}
+				}
+				for _, e := range s.Rhs {
+					if p, stop := exprPanics(e); p || stop {
+						return p
+					}
+				}
+			case *ast.IncDecStmt:
+				if p, stop := exprPanics(s.X); p || stop {
+					return p
+				}
+			case *ast.SendStmt:
+				if p, stop := exprPanics(s.Chan); p || stop {
+					return p
+				}
+				if p, stop := exprPanics(s.Value); p || stop {
+					return p
+				}
+			case *ast.DeclStmt:
+				if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+					for _, sp := range gd.Specs {
+						for _, v := range sp.(*ast.ValueSpec).Values {
+							if p, stop := exprPanics(v); p || stop {
+								return p
+							}
+						}
+					}
+				}
+			case *ast.BlockStmt:
+				if stmtListPanics(s.List) {
+					return true
+				}
+				// A nested block might contain return/goto/break; stop after it.
+				return false
+			case *ast.ReturnStmt:
+				for _, e := range s.Results {
+					if p, stop := exprPanics(e); p || stop {
+						return p
+					}
+				}
+				return false
+			case *ast.IfStmt:
+				if s.Init != nil && stmtListPanics([]ast.Stmt{s.Init}) {
+					return true
+				}
+				p, _ := exprPanics(s.Cond)
+				return p
+			case *ast.SwitchStmt:
+				if s.Init != nil && stmtListPanics([]ast.Stmt{s.Init}) {
+					return true
+				}
+				p, _ := exprPanics(s.Tag)
+				return p
+			case *ast.RangeStmt:
+				p, _ := exprPanics(s.X)
+				return p
+			default:
+				return false
+			}
+		}
+		return false
+	}
+	hasBodyDir := func(fd *ast.FuncDecl) bool {
+		for pos := range c.body {
+			if pos >= fd.Body.Pos() && pos < fd.Body.End() {
+				return true
+			}
+		}
+		return false
+	}
+	for {
+		pruned := false
+		for _, fn := range order {
+			if _, alive := c.inferredNoPanic[fn]; !alive || explicitNoPanic[fn] || hasDefer[fn] || decls[cand[fn]] != nil || hasBodyDir(cand[fn]) {
+				continue
+			}
+			if stmtListPanics(cand[fn].Body.List) {
+				delete(c.inferredNoPanic, fn)
+				pruned = true
+			}
+		}
+		if !pruned {
+			break
+		}
 	}
 
 	postOrder := make([]*types.Func, 0, len(order))
@@ -2829,94 +3474,124 @@ func (c *checker) audit() {
 // conversions checks that contracts survive conversion to an interface, and
 // use as a type argument whose constraint has methods.
 func (c *checker) conversions() {
-	for _, file := range c.pass.Files {
-		for _, d := range file.Decls {
-			finder := satisfy.Finder{Result: map[satisfy.Constraint]bool{}}
-			finder.Find(c.info, []*ast.File{{Name: file.Name, Decls: []ast.Decl{d}}})
-			cons := make([]satisfy.Constraint, 0, len(finder.Result))
-			for con := range finder.Result {
-				if _, ok := types.Unalias(con.LHS).(*types.TypeParam); !ok {
-					cons = append(cons, con)
-				}
-			}
-			slices.SortFunc(cons, func(a, b satisfy.Constraint) int {
-				if r := strings.Compare(canonType(a.RHS), canonType(b.RHS)); r != 0 {
-					return r
-				}
-				return strings.Compare(canonType(a.LHS), canonType(b.LHS))
-			})
-			for _, con := range cons {
-				c.convert(d.Pos(), con.RHS, con.LHS)
-			}
+	needMethodRefines := c.hasAnyNewReq || len(c.defs) > 0
+	needAssertIface := false
+	for _, ct := range c.contracts {
+		if c.hasSpecObligation(ct) {
+			needAssertIface = true
+			needMethodRefines = true
+		} else if !needMethodRefines && c.matters(ct) {
+			needMethodRefines = true
+		}
+		if needMethodRefines && needAssertIface {
+			break
 		}
 	}
-	directCallIdent := map[*ast.Ident]bool{}
-	for _, file := range c.pass.Files {
-		ast.Inspect(file, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok && !c.info.Types[call.Fun].IsType() {
-				if id := funcIdent(called(c.info, call)); id != nil {
-					directCallIdent[id] = true
-				}
-			}
-			return true
-		})
-	}
-	instIDs := slices.SortedFunc(maps.Keys(c.info.Instances), func(a, b *ast.Ident) int {
-		return cmp.Compare(a.Pos(), b.Pos())
-	})
-	for _, id := range instIDs {
-		inst := c.info.Instances[id]
-		var tps *types.TypeParamList
-		instFK := ""
-		switch obj := c.info.Uses[id].(type) {
-		case *types.Func:
-			orig := obj.Origin()
-			tps = orig.Signature().TypeParams()
-			instFK = funcKey(orig)
-		case *types.TypeName:
-			switch t := obj.Type().(type) {
-			case *types.Named:
-				tps = t.Origin().TypeParams()
-			case *types.Alias:
-				tps = t.Origin().TypeParams()
-			}
-		}
-		for i := range min(tps.Len(), inst.TypeArgs.Len()) {
-			c.convertInst(id.Pos(), inst.TypeArgs.At(i), tps.At(i).Constraint(), instFK, directCallIdent[id])
+	hasChanOp := false
+	for k := range c.ops {
+		if strings.HasSuffix(k, "#send") || strings.HasSuffix(k, "#recv") || strings.HasSuffix(k, "#close") {
+			hasChanOp = true
+			break
 		}
 	}
-	for _, file := range c.pass.Files {
-		ast.Inspect(file, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.TypeAssertExpr:
-				if n.Type != nil {
-					c.assertInterface(n.Pos(), c.info.TypeOf(n.X), c.info.TypeOf(n.Type))
-				}
-			case *ast.TypeSwitchStmt:
-				var srcType types.Type
-				switch a := n.Assign.(type) {
-				case *ast.ExprStmt:
-					if ta, ok := ast.Unparen(a.X).(*ast.TypeAssertExpr); ok {
-						srcType = c.info.TypeOf(ta.X)
+	needInstances := needMethodRefines || hasChanOp ||
+		len(c.elemInvariants) > 0 || len(c.mapInvariants) > 0 ||
+		len(c.invariants) > 0 || len(c.structInvariants) > 0 || len(c.consts) > 0
+
+	if needMethodRefines || hasChanOp {
+		for _, file := range c.pass.Files {
+			for _, d := range file.Decls {
+				finder := satisfy.Finder{Result: map[satisfy.Constraint]bool{}}
+				finder.Find(c.info, []*ast.File{{Name: file.Name, Decls: []ast.Decl{d}}})
+				cons := make([]satisfy.Constraint, 0, len(finder.Result))
+				for con := range finder.Result {
+					if _, ok := types.Unalias(con.LHS).(*types.TypeParam); !ok {
+						cons = append(cons, con)
 					}
-				case *ast.AssignStmt:
-					if len(a.Rhs) == 1 {
-						if ta, ok := ast.Unparen(a.Rhs[0]).(*ast.TypeAssertExpr); ok {
+				}
+				slices.SortFunc(cons, func(a, b satisfy.Constraint) int {
+					if r := strings.Compare(canonType(a.RHS), canonType(b.RHS)); r != 0 {
+						return r
+					}
+					return strings.Compare(canonType(a.LHS), canonType(b.LHS))
+				})
+				for _, con := range cons {
+					c.convert(d.Pos(), con.RHS, con.LHS)
+				}
+			}
+		}
+	}
+	if needInstances && len(c.info.Instances) > 0 {
+		directCallIdent := map[*ast.Ident]bool{}
+		for _, file := range c.pass.Files {
+			ast.Inspect(file, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok && !c.info.Types[call.Fun].IsType() {
+					if id := funcIdent(called(c.info, call)); id != nil {
+						directCallIdent[id] = true
+					}
+				}
+				return true
+			})
+		}
+		instIDs := slices.SortedFunc(maps.Keys(c.info.Instances), func(a, b *ast.Ident) int {
+			return cmp.Compare(a.Pos(), b.Pos())
+		})
+		for _, id := range instIDs {
+			inst := c.info.Instances[id]
+			var tps *types.TypeParamList
+			instFK := ""
+			switch obj := c.info.Uses[id].(type) {
+			case *types.Func:
+				orig := obj.Origin()
+				tps = orig.Signature().TypeParams()
+				instFK = funcKey(orig)
+			case *types.TypeName:
+				switch t := obj.Type().(type) {
+				case *types.Named:
+					tps = t.Origin().TypeParams()
+				case *types.Alias:
+					tps = t.Origin().TypeParams()
+				}
+			}
+			for i := range min(tps.Len(), inst.TypeArgs.Len()) {
+				c.convertInst(id.Pos(), inst.TypeArgs.At(i), tps.At(i).Constraint(), instFK, directCallIdent[id])
+			}
+		}
+	}
+	if needAssertIface {
+		for _, file := range c.pass.Files {
+			ast.Inspect(file, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.TypeAssertExpr:
+					if n.Type != nil {
+						c.assertInterface(n.Pos(), c.info.TypeOf(n.X), c.info.TypeOf(n.Type))
+					}
+				case *ast.TypeSwitchStmt:
+					var srcType types.Type
+					switch a := n.Assign.(type) {
+					case *ast.ExprStmt:
+						if ta, ok := ast.Unparen(a.X).(*ast.TypeAssertExpr); ok {
 							srcType = c.info.TypeOf(ta.X)
 						}
+					case *ast.AssignStmt:
+						if len(a.Rhs) == 1 {
+							if ta, ok := ast.Unparen(a.Rhs[0]).(*ast.TypeAssertExpr); ok {
+								srcType = c.info.TypeOf(ta.X)
+							}
+						}
 					}
-				}
-				if srcType != nil {
-					for _, stmt := range n.Body.List {
-						cc := stmt.(*ast.CaseClause)
-						for _, e := range cc.List {
-							c.assertInterface(e.Pos(), srcType, c.info.TypeOf(e))
+					if srcType != nil {
+						for _, stmt := range n.Body.List {
+							cc := stmt.(*ast.CaseClause)
+							for _, e := range cc.List {
+								c.assertInterface(e.Pos(), srcType, c.info.TypeOf(e))
+							}
 						}
 					}
 				}
-			}
-			return true
-		})
+				return true
+			})
+		}
 	}
 }
 

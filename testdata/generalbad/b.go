@@ -2472,3 +2472,46 @@ func badAuditRangeNoCopyIntoAny(nc []badAuditNoCopy) {
 		_ = a
 	}
 }
+
+type badWrapRWMutex struct {
+	sync.RWMutex
+}
+
+//pact:owned
+type badMultiPromoData struct {
+	n int
+}
+
+type badMultiPromoNamed struct {
+	//pact:guards Own(d)
+	mu badWrapRWMutex
+	//pact:const
+	d *badMultiPromoData
+}
+
+type badMultiPromoEmb struct {
+	//pact:guards Own(d)
+	badWrapRWMutex
+	//pact:const
+	d *badMultiPromoData
+}
+
+func badMultiPromoWriteUnderRLock(a *badMultiPromoNamed, b *badMultiPromoEmb) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	a.d.n++ // want "writing a.d.n needs Own.a.d."
+
+	b.RLock()
+	defer b.RUnlock()
+	b.d.n++ // want "writing b.d.n needs Own.b.d."
+}
+
+func badMultiPromoForgotUnlock() {
+	a := &badMultiPromoNamed{d: &badMultiPromoData{}}
+	a.mu.Lock()
+	a.d.n++
+} // want "Locked.a.mu.RWMutex. is still held at this return"
+
+func badMultiPromoNoLock(b *badMultiPromoEmb) int {
+	return b.d.n // want "reading b.d.n needs read Own.b.d."
+}

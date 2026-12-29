@@ -2735,3 +2735,94 @@ func useAuditAlwaysRecoversIfInit(n *Node) {
 	}()
 	n.mu.Release()
 }
+
+// Multi-level promoted mutex wrappers (like syncutil.RWMutex embedding sync.RWMutex).
+type wrapRWMutex struct {
+	sync.RWMutex
+}
+
+type deepWrapMutex struct {
+	wrapRWMutex
+}
+
+//pact:owned
+type multiPromoData struct {
+	n int
+}
+
+type multiPromoNamed struct {
+	//pact:guards Own(d)
+	mu wrapRWMutex
+	//pact:const
+	d *multiPromoData
+}
+
+type multiPromoEmb struct {
+	//pact:guards Own(d)
+	wrapRWMutex
+	//pact:const
+	d *multiPromoData
+}
+
+type multiPromoDeep struct {
+	//pact:guards Own(d)
+	mu deepWrapMutex
+	//pact:const
+	d *multiPromoData
+}
+
+func useMultiPromoLocks() int {
+	a := &multiPromoNamed{d: &multiPromoData{}}
+	a.mu.Lock()
+	a.d.n++
+	a.mu.Unlock()
+	a.mu.RLock()
+	v1 := a.d.n
+	a.mu.RUnlock()
+
+	b := &multiPromoEmb{d: &multiPromoData{}}
+	b.Lock()
+	b.d.n++
+	b.Unlock()
+	b.RLock()
+	v2 := b.d.n
+	b.RUnlock()
+
+	c := &multiPromoDeep{d: &multiPromoData{}}
+	c.mu.Lock()
+	c.d.n++
+	c.mu.Unlock()
+	return v1 + v2
+}
+
+//pact:nopanic
+//pact:noescape m1, m2, s1, s2
+//pact:never write(m1), write(m2), write(s1), write(s2)
+func usePreludeMapsAndSlices(m1, m2 map[string]int, s1, s2 []int) bool {
+	eqM := maps.Equal(m1, m2)
+	eqS := slices.Equal(s1, s2)
+	cmpS := slices.Compare(s1, s2)
+	has := slices.Contains(s1, 1)
+	idx := slices.Index(s1, 1)
+	sorted := slices.IsSorted(s1)
+	_, found := slices.BinarySearch(s1, 1)
+	return eqM && eqS && cmpS == 0 && has && idx >= 0 && sorted && found
+}
+
+//pact:nopanic
+//pact:noescape s
+func usePreludeSliceSort(s []int) {
+	slices.Sort(s)
+}
+
+//pact:noescape dst, src
+//pact:never write(src)
+func usePreludeMapsCopy(dst, src map[string]int) {
+	maps.Copy(dst, src)
+}
+
+//pact:nopanic
+//pact:never store(m), go(m), write(m)
+func usePreludeMapsClone(m map[string]int) map[string]int {
+	return maps.Clone(m)
+}

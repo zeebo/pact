@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -178,6 +179,53 @@ var _ = slices.Clip[[]int]
 //pact:assume nopanic
 //pact:assume noescape s
 var _ = slices.Reverse[[]int]
+
+//pact:assume nopanic
+//pact:assume noescape s1, s2
+//pact:assume never write(s1), write(s2)
+var _ = slices.Equal[[]int, int]
+
+//pact:assume nopanic
+//pact:assume noescape s1, s2
+//pact:assume never write(s1), write(s2)
+var _ = slices.Compare[[]int, int]
+
+//pact:assume nopanic
+//pact:assume noescape s
+//pact:assume never write(s)
+var _ = slices.Contains[[]int, int]
+
+//pact:assume nopanic
+//pact:assume noescape s
+//pact:assume never write(s)
+var _ = slices.Index[[]int, int]
+
+//pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
+var _ = slices.IsSorted[[]int, int]
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = slices.Sort[[]int, int]
+
+//pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
+var _ = slices.BinarySearch[[]int, int]
+
+//pact:assume nopanic
+//pact:assume never store(m), go(m), write(m)
+var _ = maps.Clone[map[int]int]
+
+//pact:assume nopanic
+//pact:assume noescape m1, m2
+//pact:assume never write(m1), write(m2)
+var _ = maps.Equal[map[int]int, map[int]int]
+
+//pact:assume noescape dst, src
+//pact:assume never write(src)
+var _ = maps.Copy[map[int]int, map[int]int]
 
 //pact:assume nopanic
 //pact:assume provides result0 != nil

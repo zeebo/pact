@@ -816,10 +816,15 @@ func recvType(fn *types.Func) types.Type {
 	return types.Typ[types.Int]
 }
 
+type placeCand struct {
+	key  string
+	tail string
+}
+
 // places finds which arguments, and receivers, are fields that something
 // abstract is defined for.
-func (f *fn) places(e *ast.CallExpr, pre string) map[string]string {
-	out := map[string]string{}
+func (f *fn) places(e *ast.CallExpr, pre string) map[string][]placeCand {
+	out := map[string][]placeCand{}
 	if len(f.defs) == 0 {
 		return out
 	}
@@ -838,16 +843,52 @@ func (f *fn) places(e *ast.CallExpr, pre string) map[string]string {
 	}
 	if sel, ok := called(f.info, e).(*ast.SelectorExpr); ok {
 		if s := f.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
-			out[recvPH] = field(sel.X)
-			if idx := s.Index(); len(idx) > 1 { // promoted from an embedded field
-				out[recvPH] = embedded(s.Recv(), idx[:len(idx)-1])
+			idx := s.Index()
+			if len(idx) > 1 { // promoted from one or more embedded fields
+				hops := idx[:len(idx)-1]
+				var cands []placeCand
+				for k := len(hops); k >= 1; k-- {
+					if key := embedded(s.Recv(), hops[:k]); key != "" {
+						tail := embeddedSuffix(s.Recv(), hops, k)
+						cands = append(cands, placeCand{key: key, tail: tail})
+					}
+				}
+				if key := field(sel.X); key != "" {
+					tail := embeddedSuffix(s.Recv(), hops, 0)
+					cands = append(cands, placeCand{key: key, tail: tail})
+				}
+				out[recvPH] = cands
+			} else if key := field(sel.X); key != "" {
+				out[recvPH] = []placeCand{{key: key}}
 			}
 		}
 	}
 	for i, a := range e.Args {
-		out[ph(pre, i)] = field(a)
+		if key := field(a); key != "" {
+			out[ph(pre, i)] = []placeCand{{key: key}}
+		}
 	}
 	return out
+}
+
+func embeddedSuffix(t types.Type, hops []int, from int) string {
+	var b strings.Builder
+	for n, i := range hops {
+		if p, ok := t.Underlying().(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok {
+			return ""
+		}
+		fd := st.Field(i)
+		if n >= from {
+			b.WriteByte('.')
+			b.WriteString(fd.Name())
+		}
+		t = fd.Type()
+	}
+	return b.String()
 }
 
 func embedded(t types.Type, idx []int) string {
@@ -869,13 +910,31 @@ func embedded(t types.Type, idx []int) string {
 
 // line binds one line of a contract to a call. A line that mentions an
 // abstract token says nothing where that token isn't defined.
-func (f *fn) line(e *ast.CallExpr, cl Clause, b binding, places map[string]string) (out []Assert) {
+func (f *fn) line(e *ast.CallExpr, cl Clause, b binding, places map[string][]placeCand) (out []Assert) {
 	for _, a := range cl.A {
+		tail := ""
 		if a.Place == "" && f.abstract(a.Token) {
-			a.Place = places[a.Args[0]]
+			key := strings.TrimPrefix(a.Token, readPrefix)
+			for _, cand := range places[a.Args[0]] {
+				if f.defs[key+"@"+cand.key] != nil {
+					a.Place = cand.key
+					tail = cand.tail
+					break
+				}
+			}
 		}
 		defined := a.Token != "" && f.defs[strings.TrimPrefix(a.Token, readPrefix)+"@"+a.Place] != nil
-		as, ok := f.expand(b.assert(a))
+		bound := b.assert(a)
+		if tail != "" && len(bound.Args) > 0 {
+			if trimmed, ok := strings.CutSuffix(bound.Args[0], tail); ok {
+				bound.Args = slices.Clone(bound.Args)
+				bound.Args[0] = trimmed
+			} else {
+				bound.Args = slices.Clone(bound.Args)
+				bound.Args[0] = ""
+			}
+		}
+		as, ok := f.expand(bound)
 		if !ok {
 			if defined {
 				f.report(e.Pos(), "can't tell which %s this is; put what it belongs to in a local variable first", a.Place[strings.LastIndex(a.Place, ".")+1:])
@@ -899,7 +958,7 @@ func (f *fn) paramIndex(v *types.Var) int {
 }
 
 // demand checks what a contract requires, and returns the permits it borrows.
-func (f *fn) demand(e *ast.CallExpr, ct *Contract, b binding, places map[string]string, name string) (lent []tok) {
+func (f *fn) demand(e *ast.CallExpr, ct *Contract, b binding, places map[string][]placeCand, name string) (lent []tok) {
 	pos := e.Pos()
 	var reads []Assert
 	for _, cl := range ct.Clauses {
