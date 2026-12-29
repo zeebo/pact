@@ -858,6 +858,7 @@ func (f *fn) add(t tok, h hold, pos token.Pos) {
 		if u, ok := f.st.find(t); ok {
 			f.report(pos, "%s is already held, and there can only be one", f.tokStr(u))
 			delete(f.st.toks, u)
+			f.expireTethers(u.name, u.terms())
 		}
 		// Nobody can have the full permit while someone has a share of it.
 		other := t
@@ -869,6 +870,7 @@ func (f *fn) add(t tok, h hold, pos token.Pos) {
 		if u, ok := f.st.find(other); ok {
 			f.report(pos, "%s is already held, so there can be no %s", f.tokStr(u), f.tokStr(t))
 			delete(f.st.toks, u)
+			f.expireTethers(u.name, u.terms())
 		}
 	} else if u, ok := f.st.find(t); ok && f.st.toks[u].certain() {
 		return
@@ -912,6 +914,7 @@ func (f *fn) clearTok(a Assert) {
 			delete(f.st.toks, u)
 		}
 	}
+	f.expireTethers(a.Token, a.Args)
 }
 
 func (f *fn) give(a Assert, cond []Atom, pos token.Pos) {
@@ -1378,6 +1381,14 @@ func (f *fn) become(from, to Assert, pos token.Pos) {
 
 // take checks a and uses it up if it is a permit. It returns the token taken.
 func (f *fn) take(a Assert, pos token.Pos, who string) (tok, bool) {
+	return f.takeOpt(a, pos, who, true)
+}
+
+func (f *fn) takeNoExpire(a Assert, pos token.Pos, who string) (tok, bool) {
+	return f.takeOpt(a, pos, who, false)
+}
+
+func (f *fn) takeOpt(a Assert, pos token.Pos, who string, expire bool) (tok, bool) {
 	switch {
 	case len(a.Or) > 0:
 		return tok{}, f.takeEither(a, pos, who)
@@ -1393,11 +1404,17 @@ func (f *fn) take(a Assert, pos token.Pos, who string) (tok, bool) {
 		f.report(pos, "%s %s, which %s", who, f.str(a), why)
 		if f.kind(a.Token) != Fact {
 			delete(f.st.toks, t) // consumed on any path where it was held
+			if expire {
+				f.expireTethers(a.Token, a.Args)
+			}
 		}
 		return t, false
 	}
 	if f.kind(t.name) != Fact {
 		delete(f.st.toks, t)
+		if expire {
+			f.expireTethers(t.name, t.terms())
+		}
 	}
 	return t, true
 }
@@ -1418,6 +1435,7 @@ func (f *fn) takeEither(a Assert, pos token.Pos, who string) bool {
 	use := func(t tok) {
 		if t.name != "" && f.kind(t.name) != Fact {
 			delete(f.st.toks, t)
+			f.expireTethers(t.name, t.terms())
 		}
 	}
 	switch {
@@ -3675,7 +3693,9 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 			in.captured[v] = true
 			in.st.env[v] = t
 			for _, th := range f.st.tethersOf(t) {
-				addTetherTo(in.st.tied, t, th)
+				if !th.expired && th.tok.name != confinedLostTok && f.kind(th.tok.name) == Fact {
+					addTetherTo(in.st.tied, t, th)
+				}
 			}
 		}
 	}
@@ -3766,7 +3786,9 @@ func (f *fn) probeLitNoPanic(lit *ast.FuncLit, ct *Contract) bool {
 			in.captured[v] = true
 			in.st.env[v] = t
 			for _, th := range f.st.tethersOf(t) {
-				addTetherTo(in.st.tied, t, th)
+				if !th.expired && th.tok.name != confinedLostTok && f.kind(th.tok.name) == Fact {
+					addTetherTo(in.st.tied, t, th)
+				}
 			}
 		}
 	}

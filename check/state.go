@@ -85,6 +85,7 @@ type tether struct {
 	field    string // confined field key if sourced from a struct field, or ""
 	owner    term   // owning struct term if sourced from a struct field, or ""
 	readOnly bool   // true if writes through this view are never allowed
+	expired  bool   // true once the guarding token hold was consumed or cleared
 }
 
 func tetherKey(th tether) string {
@@ -92,7 +93,11 @@ func tetherKey(th tether) string {
 	if th.readOnly {
 		r = "1"
 	}
-	return th.tok.name + "\x01" + th.tok.args + "\x01" + th.field + "\x01" + th.owner + "\x01" + r
+	e := "0"
+	if th.expired {
+		e = "1"
+	}
+	return th.tok.name + "\x01" + th.tok.args + "\x01" + th.field + "\x01" + th.owner + "\x01" + r + "\x01" + e
 }
 
 func addTetherTo(m map[term][]tether, k term, th tether) {
@@ -100,8 +105,19 @@ func addTetherTo(m map[term][]tether, k term, th tether) {
 		return
 	}
 	cur := m[k]
-	if slices.Contains(cur, th) {
-		return
+	for i, ex := range cur {
+		if ex.tok == th.tok && ex.field == th.field && ex.owner == th.owner && ex.readOnly == th.readOnly {
+			if ex.expired || !th.expired {
+				return
+			}
+			next := slices.Clone(cur)
+			next[i].expired = true
+			slices.SortFunc(next, func(a, b tether) int {
+				return strings.Compare(tetherKey(a), tetherKey(b))
+			})
+			m[k] = next
+			return
+		}
 	}
 	next := append(slices.Clone(cur), th)
 	slices.SortFunc(next, func(a, b tether) int {

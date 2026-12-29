@@ -107,6 +107,64 @@ func (f *fn) propagateTethers(dst, src term) {
 	}
 }
 
+// expireTethers marks any live tether tied to the consumed/cleared non-Fact
+// token as expired so re-acquiring the token later does not revive stale views.
+func (f *fn) expireTethers(tokName string, tokArgs []term) {
+	if len(f.st.tied) == 0 || tokName == "" {
+		return
+	}
+	baseName, _ := strings.CutPrefix(tokName, readPrefix)
+	if baseName == "" || f.kind(baseName) == Fact {
+		return
+	}
+	for k, ths := range f.st.tied {
+		changed := false
+		for _, th := range ths {
+			if th.expired || th.tok.name != baseName {
+				continue
+			}
+			thArgs := th.tok.terms()
+			if len(thArgs) != len(tokArgs) {
+				continue
+			}
+			same := true
+			for i := range tokArgs {
+				if thArgs[i] != tokArgs[i] && !f.st.entails(eq(thArgs[i], tokArgs[i])) {
+					same = false
+					break
+				}
+			}
+			if same {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			continue
+		}
+		rebuilt := map[term][]tether{}
+		for _, th := range ths {
+			if !th.expired && th.tok.name == baseName {
+				thArgs := th.tok.terms()
+				if len(thArgs) == len(tokArgs) {
+					same := true
+					for i := range tokArgs {
+						if thArgs[i] != tokArgs[i] && !f.st.entails(eq(thArgs[i], tokArgs[i])) {
+							same = false
+							break
+						}
+					}
+					if same {
+						th.expired = true
+					}
+				}
+			}
+			addTetherTo(rebuilt, k, th)
+		}
+		f.st.tied[k] = rebuilt[k]
+	}
+}
+
 // fieldTethers returns the tether(s) derived from the access rules on struct key
 // baseKey for confined field fieldKey on owner term.
 func (f *fn) fieldTethers(baseKey, fieldKey string, owner term) []tether {
@@ -179,6 +237,19 @@ func (f *fn) checkTetherAccess(e ast.Expr, t term, pos token.Pos, write bool) {
 			f.report(pos, "%s is a read-only confined view, so it can't be written through", label)
 			continue
 		}
+		if th.expired {
+			tokName := th.tok.name
+			if !write && f.kind(tokName) != Fact {
+				tokName = readPrefix + tokName
+			}
+			a := Assert{Token: tokName, Args: th.tok.terms()}
+			if _, why := f.lendable(a); why != "" {
+				f.report(pos, "%s through %s needs %s", what, label, f.str(a))
+			} else {
+				f.report(pos, "%s through %s after its guard %s was released", what, label, f.tetherTokStr(th, false))
+			}
+			continue
+		}
 		tokName := th.tok.name
 		if !write && f.kind(tokName) != Fact {
 			tokName = readPrefix + tokName
@@ -229,7 +300,7 @@ func (f *fn) checkConfinedStore(targetDesc, fieldKey, baseKey string, owner term
 	if ths := f.st.tethersOf(rhs); len(ths) > 0 {
 		same := owner != ""
 		for _, th := range ths {
-			if th.readOnly || th.field != fieldKey || th.owner == "" || !f.st.entails(eq(th.owner, owner)) {
+			if th.expired || th.readOnly || th.field != fieldKey || th.owner == "" || !f.st.entails(eq(th.owner, owner)) {
 				same = false
 				break
 			}
@@ -435,7 +506,7 @@ func (f *fn) checkConfinedReturn(vals []term, b binding, pos token.Pos) {
 		return
 	}
 	matchesClause := func(i int, th tether) bool {
-		if f.contract == nil || th.tok.name == confinedLostTok {
+		if f.contract == nil || th.tok.name == confinedLostTok || th.expired {
 			return false
 		}
 		thArgs := th.tok.terms()
@@ -501,12 +572,12 @@ func (f *fn) checkClosureCaptureConfined(lit *ast.FuncLit, isGo bool) {
 		}
 		f.escapeFresh(t)
 		if ths := f.st.tethersOf(t); len(ths) > 0 {
-			if isGo || !f.clean(v) || f.assigned[v] {
-				kind := "a closure"
-				if isGo {
-					kind = "a goroutine"
-				}
-				for _, th := range ths {
+			kind := "a closure"
+			if isGo {
+				kind = "a goroutine"
+			}
+			for _, th := range ths {
+				if isGo || !f.clean(v) || f.assigned[v] || th.expired || th.tok.name == confinedLostTok || f.kind(th.tok.name) != Fact {
 					f.report(id.Pos(), "capturing %s in %s would escape its guard %s", v.Name(), kind, f.tetherTokStr(th, false))
 				}
 			}

@@ -1083,6 +1083,7 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 			want.Clauses = append(want.Clauses, c2)
 		}
 		if lit, ok := arg.(*ast.FuncLit); ok {
+			f.checkClosureCaptureConfined(lit, false)
 			if len(f.litDirs[lit]) > 0 {
 				f.report(lit.Pos(), "a contract on a function literal is only understood on a variable declaration or in a go statement")
 			}

@@ -3225,3 +3225,29 @@ func (s *confinedStaged) returnNilTethered() *int {
 	}
 	return nil
 }
+
+//pact:noescape p
+//pact:never write(p)
+func readMapPtr(p *map[string]int) int {
+	return (*p)["a"]
+}
+
+//pact:noescape ts
+//pact:never write(ts)
+func readTSPtr(ts *confinedTimestamp) int64 {
+	return ts.WallTime
+}
+
+func useConfinedAddrHelpers(s *confinedStore, it *confinedIter) int64 {
+	s.mu.RLock()
+	m := s.mu.m
+	_ = readMapPtr(&m)
+	s.mu.RUnlock()
+
+	if it.First() {
+		k := it.UnsafeKey()
+		it.Next()
+		return readTSPtr(&k.Timestamp) // Timestamp is plain value, not tethered
+	}
+	return 0
+}

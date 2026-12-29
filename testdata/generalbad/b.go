@@ -2694,7 +2694,7 @@ func badConfinedEscapes(s *badConfinedStore, ch chan map[string]int, sink func(m
 	}()
 	go sink(m) // want "passing m to a goroutine would escape its guard Own.s.mu."
 	fn := func() {
-		_ = m["a"] // want "reading through m needs read Own.s.mu."
+		_ = m["a"] // want "capturing m in a closure would escape its guard Own.s.mu."
 	}
 	_ = fn
 	var boxed any = m
@@ -2918,4 +2918,104 @@ func badConfinedStructViewUse(it *badConfinedIter) (badConfinedMVCCKey, []byte) 
 	_ = sp.EndKey[0] // want "reading through sp.EndKey needs read BadIterValid.it."
 	_ = rk.Count() // want "reading through rk needs read BadIterValid.it."
 	return k, sp.Key // want "returning k would escape its guard BadIterValid.it." "returning sp.Key would escape its guard BadIterValid.it."
+}
+
+//pact:clears BadIterValid(it)
+//pact:assume provides BadIterValid(it) if ok
+func (it *badConfinedIter) NextBool() (ok bool) { return false }
+
+func badConfinedStaleAfterNext(it *badConfinedIter) {
+	it.First()
+	k := it.Key()
+	if it.NextBool() {
+		_ = k[0] // want "reading through k after its guard BadIterValid.it. was released"
+	}
+}
+
+func badConfinedStaleInLoop(it *badConfinedIter) {
+	var prev []byte
+	it.First()
+	for ok := true; ok; ok = it.NextBool() {
+		if prev != nil {
+			_ = prev[0] // want "reading through prev after its guard BadIterValid.it. was released"
+		}
+		prev = it.Key()
+	}
+}
+
+func badConfinedStaleAfterRelock(s *badConfinedStore) {
+	s.mu.Lock()
+	m := s.mu.m
+	s.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = m["a"] // want "reading through m after its guard Own.s.mu. was released"
+	s.mu.m = m // want "storing m into confined field s.mu.m would escape its guard Own.s.mu."
+}
+
+//pact:fn cb nopanic
+func badConfinedRunCB(cb func()) { cb() }
+
+func badConfinedClosureRelock(s *badConfinedStore, it *badConfinedIter) func() byte {
+	s.mu.Lock()
+	m := s.mu.m
+	badConfinedRunCB(func() {
+		_ = m // want "capturing m in a closure would escape its guard Own.s.mu."
+	})
+	s.mu.Unlock()
+
+	it.First()
+	k := it.Key()
+	cb := func() byte {
+		it.First()
+		return k[0] // want "capturing k in a closure would escape its guard BadIterValid.it."
+	}
+	return cb
+}
+
+type badPlainSub struct {
+	x int
+}
+
+type badAddrGuarded struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		arr    [4]int
+		sub    badPlainSub
+		subArr [2]badPlainSub
+		//pact:confined
+		sliceSub []badPlainSub
+		//pact:confined
+		m map[string]int
+	}
+}
+
+//pact:noescape p
+func badMutateMapPtr(p *map[string]int) { (*p)["a"] = 1 }
+
+//pact:noescape p
+//pact:never write(p)
+func badReadMapPtr(p *map[string]int) int { return (*p)["a"] }
+
+func badGuardedAddrBypasses(s *badAddrGuarded) {
+	var p *int
+	var m map[string]int
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_ = &s.mu.arr[0] // want "a pointer into the owned .* would escape its owner"
+		_ = s.mu.arr[:] // want "a pointer into the owned .* would escape its owner"
+		_ = &s.mu.sub.x // want "a pointer into the owned .* would escape its owner"
+		_ = &s.mu.subArr[0].x // want "a pointer into the owned .* would escape its owner"
+		p = &s.mu.sliceSub[0].x
+		m = s.mu.m
+	}()
+	_ = *p // want "reading through p needs read Own.s.mu."
+	_ = badReadMapPtr(&m) // want "reading through &m needs read Own.s.mu."
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m2 := s.mu.m
+	badMutateMapPtr(&m2) // want "writing through &m2 needs Own.s.mu."
 }

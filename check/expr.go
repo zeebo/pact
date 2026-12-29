@@ -659,7 +659,7 @@ func (f *fn) unary(e *ast.UnaryExpr) term {
 		if lit, ok := ast.Unparen(e.X).(*ast.CompositeLit); ok {
 			return f.composite(lit, true)
 		}
-		ths := f.lvalueAddr(e.X)
+		ths := f.lvalueAddr(e.X, false)
 		id := f.addr(e.X)
 		if id == "" {
 			id = f.fresh(e.Pos(), 0, src(e))
@@ -729,23 +729,40 @@ func (f *fn) recvUnary(e *ast.UnaryExpr, ch term, discard bool) term {
 	return v
 }
 
-// lvalueAddr evaluates &x, rejects pointers into protected memory, and returns
-// any tethers that must follow the resulting pointer.
-func (f *fn) lvalueAddr(x ast.Expr) []tether {
+// lvalueAddr evaluates &x (or array slicing x[:]), rejects pointers into
+// protected memory, and returns any tethers that must follow the resulting
+// pointer/slice.
+func (f *fn) lvalueAddr(x ast.Expr, forSlice bool) []tether {
+	return f.lvalueAddrWalk(x, forSlice, true)
+}
+
+func (f *fn) lvalueAddrWalk(x ast.Expr, forSlice, top bool) []tether {
 	x = ast.Unparen(x)
 	if t := f.info.TypeOf(x); t != nil && !isPtr(t) {
 		if op := f.op(t, "addr"); op != nil && op.Never {
 			f.report(x.Pos(), "a %s must never have its address taken", f.checker.str(t))
 		}
 	}
-	if o, ok := f.invariantOnPath(x); ok {
-		f.report(x.Pos(), "a pointer to %s could break the %s on %s", src(x), o.kind, o.name)
+	if top {
+		if o, ok := f.invariantOnPath(x); ok {
+			if forSlice {
+				f.report(x.Pos(), "slicing %s takes its address and could break the %s on %s", src(x), o.kind, o.name)
+			} else {
+				f.report(x.Pos(), "a pointer to %s could break the %s on %s", src(x), o.kind, o.name)
+			}
+		}
 	}
 	switch x := x.(type) {
 	case *ast.Ident:
 		if f.owned[typeKey(f.info.TypeOf(x))] {
 			if _, ptr := f.info.TypeOf(x).Underlying().(*types.Pointer); !ptr {
 				f.report(x.Pos(), "%s is owned, so allocate it with &%s{} to track it", src(x), f.checker.str(f.info.TypeOf(x)))
+			}
+		}
+		if v, ok := f.info.Uses[x].(*types.Var); ok && f.clean(v) {
+			if t := f.st.env[v]; t != "" {
+				f.escapeFresh(t)
+				return f.st.tethersOf(t)
 			}
 		}
 		return nil
@@ -757,16 +774,8 @@ func (f *fn) lvalueAddr(x ast.Expr) []tether {
 		xt := f.info.TypeOf(x.X)
 		var tx term
 		var ths []tether
-		if _, isArr := under(xt).(*types.Array); isArr {
-			if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
-				if s := f.info.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
-					tx, _, ths = f.pathFull(sel, s, false, true)
-				} else {
-					tx = f.expr(x.X)
-				}
-			} else {
-				tx = f.expr(x.X)
-			}
+		if _, isArr := xt.Underlying().(*types.Array); isArr {
+			ths = f.lvalueAddrWalk(x.X, false, false)
 		} else {
 			tx = f.expr(x.X)
 			f.escapeFresh(tx)
@@ -784,19 +793,77 @@ func (f *fn) lvalueAddr(x ast.Expr) []tether {
 		if s == nil {
 			return nil
 		}
-		_, _, ths := f.pathFull(x, s, false, true)
-		if key, baseKey, base, fdKey, fdTyp := f.lastFieldExpr(x, s); key != "" {
+		baseExpr, recv, idx := f.flattenSelector(x, s)
+		t := recv
+		curKey := typeKey(recv)
+		lastPtrStep := -1
+		type fieldStep struct {
+			key, baseKey string
+			base         types.Type
+			fdKey        string
+			fdTyp        types.Type
+		}
+		steps := make([]fieldStep, 0, len(idx))
+		for i, k := range idx {
+			if p, ok := t.Underlying().(*types.Pointer); ok {
+				lastPtrStep = i
+				t = p.Elem()
+				curKey = typeKey(t)
+			}
+			st, ok := t.Underlying().(*types.Struct)
+			if !ok {
+				break
+			}
+			fd := st.Field(k)
+			nextKey := fieldTypeKey(curKey, fd)
+			steps = append(steps, fieldStep{
+				key:     fieldKeyOf(curKey, fd),
+				baseKey: curKey,
+				base:    t,
+				fdKey:   nextKey,
+				fdTyp:   fd.Type(),
+			})
+			curKey = nextKey
+			t = fd.Type()
+		}
+		var ths []tether
+		if lastPtrStep < 0 {
+			var bt term
+			if id, ok := ast.Unparen(baseExpr).(*ast.Ident); ok {
+				if v, ok := f.info.Uses[id].(*types.Var); ok && f.clean(v) {
+					bt = f.st.env[v]
+					if bt != "" && typeContainsConfineable(f.info.TypeOf(x)) {
+						f.escapeFresh(bt)
+						ths = f.st.tethersOf(bt)
+					}
+				}
+			} else {
+				ths = f.lvalueAddrWalk(baseExpr, false, false)
+			}
+			_, _, pathThs := f.pathStepsFull(x, baseExpr, recv, idx, bt, false, true)
+			ths = append(ths, pathThs...)
+		} else {
+			_, _, ths = f.pathFull(x, s, false, true)
+		}
+		start := max(lastPtrStep, 0)
+		for i := len(steps) - 1; i >= start; i-- {
+			st := steps[i]
 			switch {
-			case len(f.defsOf(key)) > 0:
+			case len(f.defsOf(st.key)) > 0:
 				f.report(x.Pos(), "a pointer to %s would hide who uses what it stands for", src(x))
-			case fdKey != "" && fdKey != typeKey(fdTyp) && f.special[fdKey]:
+				return ths
+			case st.fdKey != "" && st.fdKey != typeKey(st.fdTyp) && f.special[st.fdKey]:
 				f.report(x.Pos(), "a pointer to %s would escape its access rules", src(x))
-			case f.consts[key]:
+				return ths
+			case f.consts[st.key]:
 				f.report(x.Pos(), "a pointer to the const field %s could change it", src(x))
-			case f.owned[baseKey]:
-				f.report(x.Pos(), "a pointer into the owned %s would escape its owner", f.checker.str(base))
-			case f.hasAccessKey(baseKey):
+				return ths
+			case f.owned[st.baseKey]:
+				f.report(x.Pos(), "a pointer into the owned %s would escape its owner", f.checker.str(st.base))
+				return ths
+			case f.hasAccessKey(st.baseKey):
 				f.report(x.Pos(), "a pointer to %s would escape its access rules", src(x))
+				return ths
 			}
 		}
 		return ths
@@ -1716,7 +1783,7 @@ func (f *fn) fillKey(tk string, st *types.Struct, id term, pos token.Pos, need b
 				if _, why := f.check(a); why != "" && !need {
 					continue
 				}
-				f.take(a, pos, "building this puts something inside "+fd.Name()+", which needs")
+				f.takeNoExpire(a, pos, "building this puts something inside "+fd.Name()+", which needs")
 			}
 		}
 	}
@@ -2334,16 +2401,8 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 	var x term
 	var arrTeth []tether
 	if xt != nil {
-		if _, isArr := under(xt).(*types.Array); isArr {
-			if sel, ok := ast.Unparen(e.X).(*ast.SelectorExpr); ok {
-				if s := f.info.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
-					x, _, arrTeth = f.pathFull(sel, s, false, true)
-				} else {
-					x = f.expr(e.X)
-				}
-			} else {
-				x = f.expr(e.X)
-			}
+		if _, isArr := xt.Underlying().(*types.Array); isArr {
+			arrTeth = f.lvalueAddr(e.X, true)
 		} else {
 			x = f.expr(e.X)
 		}
@@ -2365,12 +2424,6 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 			}
 		case *types.Array:
 			arrLen = constTerm(constant.MakeInt64(u.Len()))
-			if op := f.op(xt, "addr"); op != nil && op.Never {
-				f.report(e.X.Pos(), "a %s must never have its address taken", f.checker.str(xt))
-			}
-			if o, ok := f.invariantOnPath(e.X); ok {
-				f.report(e.X.Pos(), "slicing %s takes its address and could break the %s on %s", src(e.X), o.kind, o.name)
-			}
 		case *types.Pointer:
 			ptr = true
 			if arr, ok := under(u.Elem()).(*types.Array); ok {
