@@ -3425,3 +3425,44 @@ func (s *goodLockReadStats) ReadCount() int {
 	defer s.mu.RUnlock()
 	return s.mu.buf.Count()
 }
+
+// Group 2 audit fixes — positive cases.
+
+// 02_lockalias: pointer lock field may still be nil-checked and locked/unlocked via methods or method exprs.
+type goodPtrLockNode struct {
+	//pact:guards Own(st)
+	mu *sync.Mutex
+	//pact:const
+	st *state
+}
+
+func (n *goodPtrLockNode) Read() int {
+	if n.mu == nil || n.st == nil {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.st.term
+}
+
+func (n *goodPtrLockNode) ReadViaMethodExpr() int {
+	if n.mu == nil || n.st == nil {
+		return 0
+	}
+	(*sync.Mutex).Lock(n.mu)
+	defer (*sync.Mutex).Unlock(n.mu)
+	return n.st.term
+}
+
+// 07_constfield: appending to nil or clipped slice of const-bearing structs is allowed.
+func goodAppendConstSlice(rs []initConstReplica, l *int) []initConstReplica {
+	out := append([]initConstReplica(nil), initConstReplica{log: l})
+	out = append(slices.Clip(rs), initConstReplica{log: l})
+	out = append(rs[:0:0], initConstReplica{log: l})
+	return out
+}
+
+// 08_ownedbypass / 09_copyaddr: generic that only compares pointers does not access *T, copy T, or take &T.
+func goodPtrEq[T any](a, b *T) bool { return a == b }
+
+func goodUsePtrEq(a, b *state) bool { return goodPtrEq(a, b) }

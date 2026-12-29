@@ -3271,3 +3271,200 @@ func badPromotedMethodExpr(a, b *int) {
 	badEmbMark(b)
 	badEmbWrap.Check(w) // want "badEmbWrap.Check requires BadEmbReady.w.badEmbInner.l."
 }
+
+// 02_lockalias: RLocker, pointer lock aliasing, helper bypass, and method expr unlock.
+type badLockAliasNode struct {
+	//pact:guards Own(st)
+	mu sync.RWMutex
+	//pact:const
+	st *state
+}
+
+func (n *badLockAliasNode) badViaRLocker() int {
+	if n.st == nil {
+		return 0
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	l := n.mu.RLocker() // want "calling n.mu.RLocker would let its rules be used through another name"
+	l.Unlock()
+	t := n.st.term
+	l.Lock()
+	return t
+}
+
+type badLockAliasPtrNode struct {
+	//pact:guards Own(st)
+	mu *sync.Mutex
+	//pact:const
+	st *state
+}
+
+func (n *badLockAliasPtrNode) badViaAlias() {
+	if n.mu == nil || n.st == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	m := n.mu // want "reading n.mu would let its rules be used through another name"
+	m.Unlock()
+	n.st.term++
+	m.Lock()
+}
+
+//pact:requires m != nil
+func badUnlockHelper(m *sync.Mutex) { m.Unlock() }
+
+func (n *badLockAliasPtrNode) badViaHelper() {
+	if n.mu == nil || n.st == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	badUnlockHelper(n.mu) // want "reading n.mu would let its rules be used through another name"
+	n.st.term++
+}
+
+func (n *badLockAliasPtrNode) badViaMethodExpr() {
+	if n.mu == nil || n.st == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	(*sync.Mutex).Unlock(n.mu)
+	n.st.term++ // want "reading n.st.term needs read Own.n.st."
+	(*sync.Mutex).Lock(n.mu) // want "Own.n.st. is already held"
+}
+
+// 03_anyassert: reaching a requires-annotated method through any + type assert / type switch / generic.
+type badAnyAcker interface{ BadAnyAck(n int) }
+
+type badAnyImpl struct{ l *int }
+
+//pact:requires BadEmbReady(i.l)
+func (i badAnyImpl) BadAnyAck(n int) {}
+
+func badAnyViaAssert(l *int, n int) {
+	var x any = badAnyImpl{l}
+	x.(badAnyAcker).BadAnyAck(n) // want "asserting any to badAnyAcker could reach .*badAnyImpl.BadAnyAck, which requires"
+}
+
+func badAnyViaSwitch(l *int, n int) {
+	var x any = badAnyImpl{l}
+	switch v := x.(type) {
+	case badAnyAcker: // want "asserting any to badAnyAcker could reach .*badAnyImpl.BadAnyAck, which requires"
+		v.BadAnyAck(n)
+	}
+}
+
+func badAnyViaGeneric[T any](t T, n int) {
+	if a, ok := any(t).(badAnyAcker); ok { // want "asserting any to badAnyAcker could reach .*badAnyImpl.BadAnyAck, which requires"
+		a.BadAnyAck(n)
+	}
+}
+
+func badAnyUseGeneric(l *int, n int) { badAnyViaGeneric(badAnyImpl{l}, n) }
+
+// 07_constfield: overwriting const fields via append, generic set, and slices.Reverse.
+type badConstReplica struct {
+	//pact:const
+	log *int
+}
+
+func badConstViaAppend(rs []badConstReplica, other *int) {
+	if len(rs) == 0 {
+		return
+	}
+	rs = append(rs[:0], badConstReplica{log: other}) // want "appending could overwrite a whole badConstReplica"
+}
+
+func badGenericSet[T any](p *T, v T) { *p = v }
+
+func badConstViaGeneric(r *badConstReplica, other *int) {
+	badGenericSet(r, badConstReplica{log: other}) // want "using badConstReplica as a type argument to badGenericSet could overwrite a whole badConstReplica"
+}
+
+func badConstViaReverse(rs []badConstReplica) {
+	slices.Reverse(rs) // want "overwriting a whole badConstReplica would change its const fields"
+}
+
+// 08_ownedbypass: pointer conversion and generic read/write bypassing owned access rules.
+//pact:owned
+type badOwnedMsg struct{ body string }
+
+type badPlainMsg struct{ body string }
+
+func badOwnedConvWrite(m *badOwnedMsg) { (*badPlainMsg)(m).body = "x" } // want "converting \*badOwnedMsg to \*badPlainMsg would lose track of access rules on badOwnedMsg"
+
+func badOwnedConvRead(m *badOwnedMsg) string { return (*badPlainMsg)(m).body } // want "converting \*badOwnedMsg to \*badPlainMsg would lose track of access rules on badOwnedMsg"
+
+func badGenericGet[T any](p *T) T { return *p }
+
+func badOwnedGenericWrite(m *badOwnedMsg) { badGenericSet(m, badOwnedMsg{body: "x"}) } // want "using badOwnedMsg as a type argument to badGenericSet would access \*badOwnedMsg without its access rules"
+
+func badOwnedGenericRead(m *badOwnedMsg) string {
+	c := badGenericGet(m) // want "using badOwnedMsg as a type argument to badGenericGet would access \*badOwnedMsg without its access rules"
+	return c.body
+}
+
+// 09_copyaddr: recursive on copy never (struct/array), value conversion, and generic copy/addr.
+//pact:on copy never
+type badNoCopyOnce struct{ done bool }
+
+type badNoCopyTwin struct{ done bool }
+
+func badCopyViaStruct(h *struct{ o badNoCopyOnce }) struct{ o badNoCopyOnce } { return *h } // want "a badNoCopyOnce must never be copied"
+
+func badCopyViaArray(a *[2]badNoCopyOnce) [2]badNoCopyOnce { return *a } // want "a badNoCopyOnce must never be copied"
+
+func badCopyViaConv(o *badNoCopyOnce) badNoCopyTwin { return badNoCopyTwin(*o) } // want "a badNoCopyOnce must never be copied"
+
+func badCopyViaGeneric(o *badNoCopyOnce) badNoCopyOnce { return badGenericGet(o) } // want "using badNoCopyOnce as a type argument to badGenericGet could copy a badNoCopyOnce"
+
+//pact:on addr never
+type badPinned struct{ x int }
+
+func badGenericFirst[T any](s []T) *T { return &s[0] }
+
+func badAddrViaGeneric(ps []badPinned) *badPinned { return badGenericFirst(ps) } // want "using badPinned as a type argument to badGenericFirst could take the address of a badPinned"
+
+// 10_neveralias: never write / never return through aliased slice, map, and local pointer.
+//pact:never write(p)
+func badNeverWriteViaSlice(p []byte) {
+	xs := make([][]byte, 1)
+	ys := xs
+	ys[0] = p
+	xs[0][0] = 1 // want "p is never to be written to, but this writes to xs.0..0."
+}
+
+//pact:never return(p)
+func badNeverReturnViaSlice(p []byte) []byte {
+	xs := make([][]byte, 1)
+	ys := xs
+	ys[0] = p
+	return xs[0] // want "p is never to be returned, but this returns it"
+}
+
+//pact:never write(p)
+func badNeverWriteViaMap(p []byte) {
+	m := map[int][]byte{}
+	m2 := m
+	m2[0] = p
+	m[0][0] = 1 // want "p is never to be written to, but this writes to m.0..0."
+}
+
+//pact:never write(p)
+func badNeverWriteViaPointer(p []byte) {
+	var x []byte
+	q := &x
+	*q = p
+	x[0] = 1 // want "p is never to be written to, but this writes to x.0."
+}
+
+//pact:never return(p)
+func badNeverReturnViaPointer(p []byte) []byte {
+	var x []byte
+	q := &x
+	*q = p
+	return x // want "p is never to be returned, but this returns it"
+}

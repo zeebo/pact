@@ -496,6 +496,50 @@ func (n *neverCheck) spread(body ast.Node) bool {
 			}
 		}
 	}
+	var reverseMark func(r ast.Expr, d int)
+	reverseMark = func(r ast.Expr, d int) {
+		if d < 2 {
+			return
+		}
+		r = ast.Unparen(r)
+		switch x := r.(type) {
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				mark(x.X, d-1)
+			}
+		case *ast.SliceExpr:
+			if _, ok := under(n.info.TypeOf(x.X)).(*types.Array); ok {
+				mark(x.X, d-1)
+			} else {
+				mark(x.X, d)
+			}
+		case *ast.CompositeLit:
+			add := 0
+			switch under(n.info.TypeOf(x)).(type) {
+			case *types.Slice, *types.Map:
+				add = 1
+			}
+			if d-add >= 2 {
+				for _, el := range x.Elts {
+					if kv, ok := el.(*ast.KeyValueExpr); ok {
+						if _, isStruct := under(n.info.TypeOf(x)).(*types.Struct); !isStruct {
+							reverseMark(kv.Key, d-add)
+						}
+						el = kv.Value
+					}
+					reverseMark(el, d-add)
+				}
+			}
+		case *ast.CallExpr:
+			if b, ok := typeutil.Callee(n.info, x).(*types.Builtin); ok && b.Name() == "append" && len(x.Args) >= 1 {
+				mark(x.Args[0], d)
+			}
+		default:
+			if shares(n.info.TypeOf(r)) {
+				mark(r, d)
+			}
+		}
+	}
 	ast.Inspect(body, func(m ast.Node) bool {
 		switch m := m.(type) {
 		case *ast.AssignStmt:
@@ -506,6 +550,11 @@ func (n *neverCheck) spread(body ast.Node) bool {
 				}
 				if d := n.valDepth(r); d > 0 && shares(n.info.TypeOf(l)) {
 					mark(l, d)
+				}
+				if len(m.Rhs) == len(m.Lhs) {
+					if ld := n.valDepth(l); ld >= 2 {
+						reverseMark(r, ld)
+					}
 				}
 			}
 		case *ast.ValueSpec:
@@ -519,6 +568,11 @@ func (n *neverCheck) spread(body ast.Node) bool {
 				}
 				if d := n.valDepth(r); d > 0 && shares(n.info.TypeOf(id)) {
 					mark(id, d)
+				}
+				if len(m.Values) == len(m.Names) {
+					if ld := n.valDepth(id); ld >= 2 {
+						reverseMark(r, ld)
+					}
 				}
 			}
 		case *ast.RangeStmt:
@@ -619,6 +673,15 @@ func (n *neverCheck) spread(body ast.Node) bool {
 					for i, a := range m.Args {
 						if d := n.valDepth(a); d > 0 {
 							taintParam(i, d)
+						}
+						idx := i
+						if variadic && idx >= len(params) {
+							idx = len(params) - 1
+						}
+						if idx >= 0 && idx < len(params) {
+							if v := params[idx]; v != nil && n.taint[v] >= 2 {
+								reverseMark(a, n.taint[v])
+							}
 						}
 					}
 				}

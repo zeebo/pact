@@ -55,6 +55,7 @@ type fn struct {
 	tooBig          bool
 	quiet           bool // evaluating something whose value is unreachable
 	midExprMut      int  // incremented when a call or inlined closure mutates a clean local var
+	allowDefPtr     ast.Expr // selector allowed to read a pointer/interface defsOf field (method recv or nil cmp)
 	probe           bool            // inferring nopanic; suppress reports and record panics
 	panicked        bool            // set during probe when a panic or error is possible
 	probeNonNil     uint64          // receiver/parameter non-nil assumptions during probe
@@ -2248,8 +2249,8 @@ func (f *fn) block(g *graph, b *cfg.Block) []*state {
 	if cc, ok := b.Stmt.(*ast.CaseClause); ok && b.Kind == cfg.KindSwitchCaseBody {
 		if v, ok := f.info.Implicits[cc].(*types.Var); ok {
 			if !isPtr(v.Type()) {
-				if op := f.op(v.Type(), "copy"); op != nil && op.Never {
-					f.report(cc.Pos(), "a %s must never be copied", f.checker.str(v.Type()))
+				if nc := f.hasNoCopy(v.Type()); nc != nil {
+					f.report(cc.Pos(), "a %s must never be copied", f.checker.str(nc))
 				}
 				f.copiedDefs(cc.Pos(), v.Type())
 				f.copiedConfined(cc.Pos(), v.Type())
@@ -2570,8 +2571,8 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 		if valCopyTyp == nil {
 			valCopyTyp = f.info.TypeOf(s.Value)
 		}
-		if op := f.op(valCopyTyp, "copy"); op != nil && op.Never && !isPtr(valCopyTyp) {
-			f.report(s.Value.Pos(), "a %s must never be copied", f.checker.str(valCopyTyp))
+		if nc := f.hasNoCopy(valCopyTyp); nc != nil {
+			f.report(s.Value.Pos(), "a %s must never be copied", f.checker.str(nc))
 		}
 		f.copiedDefs(s.Value.Pos(), valCopyTyp)
 		f.copiedConfined(s.Value.Pos(), valCopyTyp)
@@ -3138,6 +3139,141 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	}
 	f.evalAssignTarget(l, t, from)
 	f.commitAssignTarget(l, pos)
+}
+
+func (c *checker) hasNoCopy(t types.Type) types.Type {
+	return c.hasNoCopyWalk(t, map[*types.Named]bool{})
+}
+
+func (c *checker) hasNoCopyWalk(t types.Type, seen map[*types.Named]bool) types.Type {
+	if t == nil || isPtr(t) {
+		return nil
+	}
+	if op := c.op(t, "copy"); op != nil && op.Never {
+		return t
+	}
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return nil
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for fd := range u.Fields() {
+			if found := c.hasNoCopyWalk(fd.Type(), seen); found != nil {
+				return found
+			}
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			return c.hasNoCopyWalk(u.Elem(), seen)
+		}
+	}
+	return nil
+}
+
+func (c *checker) hasNoAddr(t types.Type) types.Type {
+	return c.hasNoAddrWalk(t, map[*types.Named]bool{})
+}
+
+func (c *checker) hasNoAddrWalk(t types.Type, seen map[*types.Named]bool) types.Type {
+	if t == nil || isPtr(t) {
+		return nil
+	}
+	if op := c.op(t, "addr"); op != nil && op.Never {
+		return t
+	}
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return nil
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for fd := range u.Fields() {
+			if found := c.hasNoAddrWalk(fd.Type(), seen); found != nil {
+				return found
+			}
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			return c.hasNoAddrWalk(u.Elem(), seen)
+		}
+	}
+	return nil
+}
+
+func (c *checker) hasAccessType(t types.Type) types.Type {
+	return c.hasAccessTypeWalk(t, "", map[*types.Named]bool{})
+}
+
+func (c *checker) hasAccessTypeWalk(t types.Type, curKey string, seen map[*types.Named]bool) types.Type {
+	if t == nil || isPtr(t) {
+		return nil
+	}
+	if curKey == "" {
+		curKey = typeKey(t)
+	}
+	if c.hasAccessKey(curKey) {
+		return t
+	}
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return nil
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for fd := range u.Fields() {
+			if found := c.hasAccessTypeWalk(fd.Type(), fieldTypeKey(curKey, fd), seen); found != nil {
+				return found
+			}
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			return c.hasAccessTypeWalk(u.Elem(), "", seen)
+		}
+	}
+	return nil
+}
+
+func (c *checker) hasOwnedType(t types.Type) types.Type {
+	return c.hasOwnedTypeWalk(t, map[*types.Named]bool{})
+}
+
+func (c *checker) hasOwnedTypeWalk(t types.Type, seen map[*types.Named]bool) types.Type {
+	if t == nil || isPtr(t) {
+		return nil
+	}
+	if c.owned[typeKey(t)] {
+		return t
+	}
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return nil
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for fd := range u.Fields() {
+			if found := c.hasOwnedTypeWalk(fd.Type(), seen); found != nil {
+				return found
+			}
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			return c.hasOwnedTypeWalk(u.Elem(), seen)
+		}
+	}
+	return nil
 }
 
 func (c *checker) hasConst(t types.Type) types.Type {

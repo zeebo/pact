@@ -146,12 +146,13 @@ func isPtr(t types.Type) bool { _, ok := under(t).(*types.Pointer); return ok }
 
 // copied reports copying an existing value of a type that forbids it.
 func (f *fn) copied(e ast.Expr, t types.Type) {
-	if op := f.op(t, "copy"); op == nil || !op.Never || isPtr(t) {
+	nc := f.hasNoCopy(t)
+	if nc == nil {
 		return
 	}
 	switch ast.Unparen(e).(type) {
 	case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.StarExpr:
-		f.report(e.Pos(), "a %s must never be copied", f.checker.str(t))
+		f.report(e.Pos(), "a %s must never be copied", f.checker.str(nc))
 	}
 }
 
@@ -284,6 +285,12 @@ func (f *fn) structPtrType(pos token.Pos, from, to types.Type, t term) {
 		f.report(pos, "converting %s to %s would lose track of what %s stands for", f.checker.str(from), f.checker.str(to), f.checker.str(dt))
 	} else if ct, _ := f.hasConfined(pFrom.Elem()); ct != nil {
 		f.report(pos, "converting %s to %s would lose track of confined fields on %s", f.checker.str(from), f.checker.str(to), f.checker.str(ct))
+	} else if at := f.hasAccessType(pFrom.Elem()); at != nil {
+		f.report(pos, "converting %s to %s would lose track of access rules on %s", f.checker.str(from), f.checker.str(to), f.checker.str(at))
+	} else if nc := f.hasNoCopy(pFrom.Elem()); nc != nil {
+		f.report(pos, "converting %s to %s would lose track of the copy restriction on %s", f.checker.str(from), f.checker.str(to), f.checker.str(nc))
+	} else if na := f.hasNoAddr(pFrom.Elem()); na != nil {
+		f.report(pos, "converting %s to %s would lose track of the address restriction on %s", f.checker.str(from), f.checker.str(to), f.checker.str(na))
 	}
 	if f.typeHasInvariants(pTo.Elem()) {
 		f.checkConvertedInvariants(pTo.Elem(), "", pos)
@@ -321,8 +328,8 @@ func (f *fn) tuple(e ast.Expr, n int, discardFirst bool) []term {
 				f.madeZero(t, x.Pos())
 			}
 			if !isPtr(t) {
-				if op := f.op(t, "copy"); op != nil && op.Never {
-					f.report(x.Pos(), "a %s must never be copied", f.checker.str(t))
+				if nc := f.hasNoCopy(t); nc != nil {
+					f.report(x.Pos(), "a %s must never be copied", f.checker.str(nc))
 				}
 				f.copiedDefs(x.Pos(), t)
 				f.copiedConfined(x.Pos(), t)
@@ -478,6 +485,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 			} else {
 				x = f.expr(e.X)
 			}
+			if funcKey(fn) == "sync.RWMutex.RLocker" && f.exprHasDefs(e.X, s) {
+				f.report(e.Pos(), "calling RLocker on %s would let its rules be used through another name", src(e.X))
+			}
 			f.method(e, s, x)
 			f.methodValIface(e, s, x)
 			f.checkTetherEscape("method value "+src(e), x, e.Pos())
@@ -630,8 +640,8 @@ func (f *fn) exprVal(e ast.Expr) term {
 	case *ast.TypeAssertExpr:
 		tx := f.expr(e.X)
 		if t := f.info.TypeOf(e.Type); t != nil && !isPtr(t) {
-			if op := f.op(t, "copy"); op != nil && op.Never {
-				f.report(e.Pos(), "a %s must never be copied", f.checker.str(t))
+			if nc := f.hasNoCopy(t); nc != nil {
+				f.report(e.Pos(), "a %s must never be copied", f.checker.str(nc))
 			}
 			f.copiedDefs(e.Pos(), t)
 			f.copiedConfined(e.Pos(), t)
@@ -982,9 +992,18 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 		addBranch(fl, t, "false")
 		return id
 	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
-		x := f.expr(e.X)
+		var x, y term
+		if (e.Op == token.EQL || e.Op == token.NEQ) && f.info.Types[e.Y].IsNil() {
+			x = f.exprAllowDefPtr(e.X)
+		} else {
+			x = f.expr(e.X)
+		}
 		m := f.midExprMut
-		y := f.expr(e.Y)
+		if (e.Op == token.EQL || e.Op == token.NEQ) && f.info.Types[e.X].IsNil() {
+			y = f.exprAllowDefPtr(e.Y)
+		} else {
+			y = f.expr(e.Y)
+		}
 		if f.midExprMut != m {
 			x = ""
 		}
@@ -1473,9 +1492,18 @@ func (f *fn) cond(e ast.Expr) (yes, no *state) {
 			t2, f2 := f.cond(e.Y)
 			return f.merge(e, t1, t2), f2
 		case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
-			x := f.expr(e.X)
+			var x, y term
+			if (e.Op == token.EQL || e.Op == token.NEQ) && f.info.Types[e.Y].IsNil() {
+				x = f.exprAllowDefPtr(e.X)
+			} else {
+				x = f.expr(e.X)
+			}
 			m := f.midExprMut
-			y := f.expr(e.Y)
+			if (e.Op == token.EQL || e.Op == token.NEQ) && f.info.Types[e.X].IsNil() {
+				y = f.exprAllowDefPtr(e.Y)
+			} else {
+				y = f.expr(e.Y)
+			}
 			if f.midExprMut != m {
 				x = ""
 			}
@@ -1934,18 +1962,63 @@ func (f *fn) madeZeroWalk(t types.Type, pos token.Pos, seen map[*types.Named]boo
 	}
 }
 
+func (f *fn) exprAllowDefPtr(e ast.Expr) term {
+	prev := f.allowDefPtr
+	f.allowDefPtr = ast.Unparen(e)
+	defer func() { f.allowDefPtr = prev }()
+	return f.expr(e)
+}
+
+func (f *fn) exprHasDefs(recv ast.Expr, s *types.Selection) bool {
+	if len(f.defs) == 0 {
+		return false
+	}
+	if s != nil && len(s.Index()) > 1 {
+		hops := s.Index()[:len(s.Index())-1]
+		recvKey := f.exprTypeKey(recv)
+		for k := len(hops); k >= 1; k-- {
+			if key := embeddedWithKey(s.Recv(), recvKey, hops[:k]); key != "" && len(f.defsOf(key)) > 0 {
+				return true
+			}
+		}
+	}
+	x := ast.Unparen(recv)
+	if u, ok := x.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		x = ast.Unparen(u.X)
+	}
+	if sel, ok := x.(*ast.SelectorExpr); ok {
+		if fs := f.info.Selections[sel]; fs != nil && fs.Kind() == types.FieldVal {
+			key, _, _, _, _ := f.lastFieldExpr(sel, fs)
+			if len(f.defsOf(key)) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (f *fn) checkZeroTypeParams(fn *types.Func, instIdent *ast.Ident, pos token.Pos) {
-	if !f.hasAnyNewReq || fn == nil {
+	if fn == nil {
 		return
 	}
-	mask := f.checker.zeroTypeParamMask(fn)
-	if mask == 0 {
+	ops := f.checker.typeParamOps(fn)
+	if ops == (zeroTypeParamFact{}) {
 		return
 	}
-	for i, a := range f.checker.instTypeArgs(fn, instIdent) {
-		if i < 64 && mask&(1<<i) != 0 {
+	args := f.checker.instTypeArgs(fn, instIdent)
+	orig := fn.Origin()
+	if orig == nil {
+		orig = fn
+	}
+	for i, a := range args {
+		if i >= 64 {
+			break
+		}
+		bit := uint64(1) << i
+		if f.hasAnyNewReq && ops.Mask&bit != 0 {
 			f.madeZero(a, pos)
 		}
+		f.checker.checkTypeParamArg(pos, orig, a, ops, bit)
 	}
 }
 
@@ -2156,6 +2229,9 @@ func (f *fn) pathStepsFull(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Typ
 		nextKey := fieldTypeKey(curKey, fd)
 		if !last && write && isInlineStruct && len(f.invariants[key]) > 0 {
 			f.report(e.Pos(), "can't modify a field of %s directly because %s has an invariant; assign %s as a whole", src(e), fd.Name(), fd.Name())
+		}
+		if last && !write && !addrOnly && (isPtr(fd.Type()) || types.IsInterface(fd.Type())) && len(f.defsOf(key)) > 0 && e != f.allowDefPtr {
+			f.report(e.Pos(), "reading %s would let its rules be used through another name", src(e))
 		}
 		if last && !addrOnly && isInlineStruct {
 			if behindPtr && f.hasAccessKey(nextKey) {
@@ -2415,16 +2491,16 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 		} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
 			f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
 		}
-		if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
-			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), e.Sel.Name)
+		if nc := f.hasNoCopy(p.Elem()); nc != nil {
+			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(nc), e.Sel.Name)
 		}
 		f.copiedDefs(e.Pos(), p.Elem())
 		f.copiedConfined(e.Pos(), p.Elem())
 		f.checkTetherAccess(e.X, curTerm, e.Pos(), false)
 		f.access(e.X, curTerm, cur, e.Pos(), false)
 	} else if !ptr && !ptrRecv {
-		if op := f.op(cur, "copy"); op != nil && op.Never {
-			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), e.Sel.Name)
+		if nc := f.hasNoCopy(cur); nc != nil {
+			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(nc), e.Sel.Name)
 		}
 		f.copiedDefs(e.Pos(), cur)
 		f.copiedConfined(e.Pos(), cur)

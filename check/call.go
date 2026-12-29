@@ -91,16 +91,16 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 						if fs := f.info.Selections[sel]; fs != nil && fs.Kind() == types.FieldVal {
 							recv = f.path(sel, fs, false, true)
 						} else {
-							recv = f.expr(x.X)
+							recv = f.exprAllowDefPtr(x.X)
 						}
 					} else {
-						recv = f.expr(x.X)
+						recv = f.exprAllowDefPtr(x.X)
 					}
 				} else {
 					recv = f.evalWriteBase(x.X, true)
 				}
 			} else {
-				recv = f.expr(x.X)
+				recv = f.exprAllowDefPtr(x.X)
 			}
 			f.method(x, s, recv)
 			if len(s.Index()) > 1 { // promoted: find the embedded value
@@ -217,7 +217,13 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 				to = sig.Params().At(i).Type()
 			}
 			m := f.midExprMut
-			t := f.coerce(f.expr(a), a, to)
+			var raw term
+			if shift == 1 && i == 0 {
+				raw = f.exprAllowDefPtr(a)
+			} else {
+				raw = f.expr(a)
+			}
+			t := f.coerce(raw, a, to)
 			if f.midExprMut != m {
 				for j := range out {
 					if out[j] != "" {
@@ -308,8 +314,8 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term, need bool)
 			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
 				f.mayPanic(arg.Pos(), src(arg)+" going through a nil pointer")
 			}
-			if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
-				f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), fn.Name())
+			if nc := f.hasNoCopy(p.Elem()); nc != nil {
+				f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(nc), fn.Name())
 			}
 			f.copiedDefs(arg.Pos(), p.Elem())
 			f.copiedConfined(arg.Pos(), p.Elem())
@@ -317,8 +323,8 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term, need bool)
 			f.access(arg, curTerm, cur, arg.Pos(), false)
 			curTerm = ""
 		} else if !ptr && !ptrRecv {
-			if op := f.op(cur, "copy"); op != nil && op.Never {
-				f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), fn.Name())
+			if nc := f.hasNoCopy(cur); nc != nil {
+				f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(nc), fn.Name())
 			}
 			f.copiedDefs(arg.Pos(), cur)
 			f.copiedConfined(arg.Pos(), cur)
@@ -569,7 +575,7 @@ func (f *fn) performCall(e *ast.CallExpr, ops []term, fnTerm term, fnNonNil bool
 		}
 	}
 	if fun != nil {
-		f.stdlibCallPre(e, fun, ops, &safe)
+		f.stdlibCallPre(e, fun, ops, places, &safe)
 	}
 	if !safe {
 		st := f.st
@@ -712,21 +718,28 @@ func callArgPos(e *ast.CallExpr, i int) token.Pos {
 	return e.Pos()
 }
 
-func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, safe *bool) {
+func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, places map[string][]placeCand, safe *bool) {
 	argTypes := callArgTypes(f.info, e)
 	checkSliceCopyType := func(t types.Type) {
 		if sl, ok := under(t).(*types.Slice); ok {
-			if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
-				f.report(e.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
+			if nc := f.hasNoCopy(sl.Elem()); nc != nil {
+				f.report(e.Pos(), "a %s must never be copied", f.checker.str(nc))
 			}
 			f.copiedDefs(e.Pos(), sl.Elem())
+		}
+	}
+	checkSliceConstType := func(t types.Type) {
+		if sl, ok := under(t).(*types.Slice); ok {
+			if ct := f.hasConst(sl.Elem()); ct != nil {
+				f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
+			}
 		}
 	}
 	checkMapCopyType := func(t types.Type) {
 		if m, ok := under(t).(*types.Map); ok {
 			for _, et := range []types.Type{m.Key(), m.Elem()} {
-				if op := f.op(et, "copy"); op != nil && op.Never && !isPtr(et) {
-					f.report(e.Pos(), "a %s must never be copied", f.checker.str(et))
+				if nc := f.hasNoCopy(et); nc != nil {
+					f.report(e.Pos(), "a %s must never be copied", f.checker.str(nc))
 				}
 				f.copiedDefs(e.Pos(), et)
 			}
@@ -734,6 +747,13 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, safe *b
 	}
 	fk := funcKey(fun)
 	switch fk {
+	case "sync.RWMutex.RLocker":
+		for _, cand := range places[recvPH] {
+			if len(f.defsOf(cand.key)) > 0 {
+				f.report(e.Pos(), "calling %s would let its rules be used through another name", src(e.Fun))
+				break
+			}
+		}
 	case "slices.Clone":
 		*safe = true
 		if len(argTypes) >= 1 {
@@ -753,14 +773,19 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, safe *b
 				*safe = true
 			}
 		}
-	case "slices.Grow", "slices.Repeat", "slices.Reverse",
-		"slices.Sort", "slices.SortFunc", "slices.SortStableFunc":
+	case "slices.Grow", "slices.Repeat":
 		if len(argTypes) >= 1 {
 			checkSliceCopyType(argTypes[0])
+		}
+	case "slices.Reverse", "slices.Sort", "slices.SortFunc", "slices.SortStableFunc":
+		if len(argTypes) >= 1 {
+			checkSliceCopyType(argTypes[0])
+			checkSliceConstType(argTypes[0])
 		}
 	case "slices.Delete", "slices.DeleteFunc", "slices.Compact", "slices.CompactFunc":
 		if len(argTypes) >= 1 {
 			checkSliceCopyType(argTypes[0])
+			checkSliceConstType(argTypes[0])
 			sliceTyp := argTypes[0]
 			if f.zeroUnsafeElem[typeKey(sliceTyp)] {
 				if fk == "slices.Delete" && len(ops) >= 4 && ops[2] != "" && ops[3] != "" && f.st.entails(eq(ops[2], ops[3])) {
@@ -785,6 +810,7 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, safe *b
 		}
 		if len(argTypes) >= 1 {
 			checkSliceCopyType(argTypes[0])
+			checkSliceConstType(argTypes[0])
 			sliceTyp := argTypes[0]
 			if fk == "slices.Replace" && f.zeroUnsafeElem[typeKey(sliceTyp)] {
 				shrinkSafe := len(ops) >= 4 && ops[2] != "" && ops[3] != "" &&
@@ -1251,6 +1277,11 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 		f.sliceType(e.Pos(), from, to)
 		f.mapType(e.Pos(), from, to)
 		f.structPtrType(e.Pos(), from, to, t)
+		if !isPtr(from) {
+			f.copied(e.Args[0], from)
+			f.copiedExprDefs(e.Args[0], from)
+			f.copiedExprConfined(e.Args[0], from)
+		}
 	}
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, e.Pos())
@@ -1317,8 +1348,8 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 			}
 			f.checkTetherAccess(e.Args[0], t, e.Pos(), false)
 			if arr.Len() > 0 {
-				if op := f.op(arr.Elem(), "copy"); op != nil && op.Never && !isPtr(arr.Elem()) {
-					f.report(e.Pos(), "a %s must never be copied", f.checker.str(arr.Elem()))
+				if nc := f.hasNoCopy(arr.Elem()); nc != nil {
+					f.report(e.Pos(), "a %s must never be copied", f.checker.str(nc))
 				}
 				f.copiedDefs(e.Pos(), arr.Elem())
 				f.copiedConfined(e.Pos(), arr.Elem())
@@ -1552,8 +1583,8 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 					f.report(pos, "appending %s to %s would bypass the element invariant on %s", f.checker.str(t), f.checker.str(sliceTyp), f.checker.str(sliceTyp))
 				}
 				if sl, ok := under(t).(*types.Slice); ok {
-					if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
-						f.report(pos, "a %s must never be copied", f.checker.str(sl.Elem()))
+					if nc := f.hasNoCopy(sl.Elem()); nc != nil {
+						f.report(pos, "a %s must never be copied", f.checker.str(nc))
 					}
 					f.copiedDefs(pos, sl.Elem())
 					f.copiedConfined(pos, sl.Elem())
@@ -1593,11 +1624,30 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 						f.checkConvertedInvariants(elem, op, pos)
 					}
 				}
-				if op := f.op(t, "copy"); op != nil && op.Never && !isPtr(t) {
-					f.report(pos, "a %s must never be copied", f.checker.str(t))
+				if nc := f.hasNoCopy(t); nc != nil {
+					f.report(pos, "a %s must never be copied", f.checker.str(nc))
 				}
 				f.copiedDefs(pos, t)
 				f.copiedConfined(pos, t)
+			}
+		}
+		isNilBase := len(ops) >= 1 && (ops[0] == "nil" || (!tupleCall && len(e.Args) >= 1 && f.info.Types[e.Args[0]].IsNil()) || (ops[0] != "" && f.st.entails(eq(ops[0], "nil"))))
+		if ct := f.hasConst(elem); ct != nil && len(argTypes) > 1 && !isNilBase {
+			clipped := false
+			if !tupleCall && len(e.Args) >= 1 {
+				switch a0 := ast.Unparen(e.Args[0]).(type) {
+				case *ast.SliceExpr:
+					if a0.Max != nil && a0.High != nil && src(a0.High) == src(a0.Max) {
+						clipped = true
+					}
+				case *ast.CallExpr:
+					if fn, ok := typeutil.Callee(f.info, a0).(*types.Func); ok && funcKey(fn) == "slices.Clip" {
+						clipped = true
+					}
+				}
+			}
+			if !clipped {
+				f.report(e.Pos(), "appending could overwrite a whole %s in its backing array and change its const fields", f.checker.str(ct))
 			}
 		}
 		if len(ops) >= 1 {
@@ -1606,7 +1656,6 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 				f.propagateTethers(id, ops[0])
 				return id
 			}
-			isNilBase := ops[0] == "nil" || (!tupleCall && len(e.Args) >= 1 && f.info.Types[e.Args[0]].IsNil()) || (ops[0] != "" && f.st.entails(eq(ops[0], "nil")))
 			if isNilBase {
 				id := f.fresh(e.Lparen, 0, src(e))
 				f.markFresh(id)
@@ -1645,8 +1694,8 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 				if ct := f.hasConst(sl.Elem()); ct != nil {
 					f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
 				}
-				if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
-					f.report(e.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
+				if nc := f.hasNoCopy(sl.Elem()); nc != nil {
+					f.report(e.Pos(), "a %s must never be copied", f.checker.str(nc))
 				}
 				f.copiedDefs(e.Pos(), sl.Elem())
 				f.copiedConfined(e.Pos(), sl.Elem())
