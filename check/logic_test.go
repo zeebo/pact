@@ -43,3 +43,17 @@ func TestStateFindMixedArity(t *testing.T) {
 		t.Fatal("find matched token with different arity")
 	}
 }
+
+func TestTheoryFoldIntConsts(t *testing.T) {
+	atoms := map[Atom]bool{le(zero, "v", 0): true}
+	for i := range int64(200) {
+		atoms[ne("v", intTerm(i))] = true
+	}
+	th := newTheory(atoms)
+	if th.n != 2 {
+		t.Fatalf("th.n = %d, want 2", th.n)
+	}
+	if d, ok := th.dist(intTerm(200), "v"); !ok || d != 0 {
+		t.Fatalf("dist(200, v) = (%d, %v), want (0, true)", d, ok)
+	}
+}

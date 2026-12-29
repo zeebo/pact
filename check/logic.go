@@ -270,13 +270,31 @@ func (th *theory) buildGraph() {
 	}
 	edges := make([]diffEdge, 0, len(th.le)*2)
 	for _, e := range th.le {
-		u, v := addNode(e.A), addNode(e.B)
-		edges = append(edges, diffEdge{u, v, e.K})
+		cA, okA := intConst(e.A)
+		cB, okB := intConst(e.B)
+		if okA && okB {
+			if cA > cB+e.K {
+				th.dead = true
+				return
+			}
+			continue
+		}
+		var u, v int
+		w := e.K
+		if okA {
+			u = 0
+			v = addNode(e.B)
+			w -= cA
+		} else if okB {
+			u = addNode(e.A)
+			v = 0
+			w += cB
+		} else {
+			u, v = addNode(e.A), addNode(e.B)
+		}
+		edges = append(edges, diffEdge{u, v, w})
 	}
 	for t, i := range idx {
-		if c, ok := intConst(t); ok && t != zero {
-			edges = append(edges, diffEdge{i, 0, c}, diffEdge{0, i, -c})
-		}
 		if strings.HasPrefix(t, "len(") {
 			edges = append(edges, diffEdge{0, i, 0})
 		}
