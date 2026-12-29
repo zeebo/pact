@@ -1659,3 +1659,29 @@ func waitCtxSaved(ctx context.Context) (err error) {
 	<-done
 	return ctx.Err()
 }
+
+// ---- conditional requires (facts and comparisons) ----
+
+//pact:requires ValidRoot(m.Get()) if m.IsSome()
+func (f *fakeFence) storeMaybeDirect(m dep.Maybe[fakeRoot]) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seen = m
+}
+
+//pact:requires ValidRoot(o.Decided.Get()) if o.Decided.IsSome()
+func (h *fakeHandler) observeDirect(o fakeObs) {
+	h.latest = o
+}
+
+func useCondRequires(f *fakeFence, h *fakeHandler, r fakeRoot, ok bool) {
+	m := maybeValidRoot(r, ok)
+	f.storeMaybeDirect(m)
+	f.storeMaybeDirect(dep.None[fakeRoot]())
+	h.observeDirect(fakeObs{Decided: m})
+	h.observeDirect(fakeObs{})
+	go func(x dep.Maybe[fakeRoot]) {
+		//pact:requires ValidRoot(x.Get()) if x.IsSome()
+		f.storeMaybeDirect(x)
+	}(m)
+}

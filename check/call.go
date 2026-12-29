@@ -650,11 +650,43 @@ func (f *fn) demand(e *ast.CallExpr, ct *Contract, b binding, places map[string]
 		}
 	}
 	for _, cl := range ct.Clauses {
-		if cl.Verb == "requires" {
-			for _, a := range f.line(e, cl, b, places) {
+		if cl.Verb != "requires" {
+			continue
+		}
+		as := f.line(e, cl, b, places)
+		if len(cl.If) == 0 {
+			for _, a := range as {
 				f.take(a, pos, name+" requires")
 			}
+			continue
 		}
+		conds := b.atoms(cl.If)
+		skip := false
+		for _, c := range conds {
+			if f.entails(c.not()) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		st := f.st
+		f.st = st.clone()
+		for _, c := range conds {
+			f.learn(c)
+		}
+		if !f.st.dead() {
+			var parts []string
+			for _, c := range conds {
+				parts = append(parts, showAtom(c, f.describe))
+			}
+			who := "when " + strings.Join(parts, " && ") + ", " + name + " requires"
+			for _, a := range as {
+				f.take(a, pos, who)
+			}
+		}
+		f.st = st
 	}
 	for _, a := range reads {
 		if _, why := f.lendable(a); why != "" {
@@ -1250,10 +1282,45 @@ func (f *fn) goCall(e *ast.CallExpr) {
 			for i, t := range ops[1:] {
 				b = append(b, [2]string{ph("p", i), t})
 			}
+			rest := &Contract{}
 			for _, cl := range ct.Clauses {
+				if cl.Verb == "nopanic" {
+					rest.Clauses = append(rest.Clauses, cl)
+					continue
+				}
 				var as []Assert
 				for _, a := range cl.A {
 					as = append(as, f.stands(b.assert(a))...)
+				}
+				if len(cl.If) > 0 {
+					conds := b.atoms(cl.If)
+					skip := false
+					for _, c := range conds {
+						if f.entails(c.not()) {
+							skip = true
+							break
+						}
+					}
+					if !skip {
+						st := f.st
+						f.st = st.clone()
+						for _, c := range conds {
+							f.learn(c)
+						}
+						if !f.st.dead() {
+							var parts []string
+							for _, c := range conds {
+								parts = append(parts, showAtom(c, f.describe))
+							}
+							who := "when " + strings.Join(parts, " && ") + ", this goroutine requires"
+							for _, a := range as {
+								f.take(a, e.Pos(), who)
+							}
+						}
+						f.st = st
+					}
+					rest.Clauses = append(rest.Clauses, cl)
+					continue
 				}
 				for _, a := range as {
 					if len(a.Or) > 0 {
@@ -1263,12 +1330,6 @@ func (f *fn) goCall(e *ast.CallExpr) {
 					if _, ok := f.take(a, e.Pos(), "this goroutine requires"); ok {
 						given = append(given, a)
 					}
-				}
-			}
-			rest := &Contract{}
-			for _, cl := range ct.Clauses {
-				if cl.Verb == "nopanic" {
-					rest.Clauses = append(rest.Clauses, cl)
 				}
 			}
 			ct = rest

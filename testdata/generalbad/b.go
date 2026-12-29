@@ -1609,3 +1609,26 @@ func badCtxErrReassigned(ctx context.Context) (err error) {
 	ctx = context.Background()
 	return ctx.Err() // want "badCtxErrReassigned provides err != nil"
 }
+
+// ---- conditional requires negative tests ----
+
+//pact:requires Turn(n) if ok // want "a conditional requires can only require facts and comparisons, not the permit Turn"
+func badCondRequiresPermit(n int, ok bool) {}
+
+//pact:requires InvValidRoot(m.Get()) if m.IsSome()
+func needCondValidRoot(m dep.Maybe[invRoot]) {}
+
+func badCallCondRequires(m dep.Maybe[invRoot]) {
+	needCondValidRoot(m) // want "when m.IsSome.. == true, needCondValidRoot requires InvValidRoot"
+}
+
+//pact:requires InvValidRoot(m.Get()) if m.IsSome()
+//pact:provides InvValidRoot(m.Get())
+func badUseCondRequiresUnchecked(m dep.Maybe[invRoot]) {
+	if !m.IsSome() {
+		return // want "badUseCondRequiresUnchecked provides InvValidRoot"
+	}
+}
+
+//pact:requires InvValidRoot(r) if result0 == 0 // want "requires can't mention a result"
+func badCondRequiresResult(r invRoot) int { return 0 }

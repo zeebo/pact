@@ -1503,8 +1503,8 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		return nil
 	}
 	if body, cond, ok := splitKeyword(text, "if", true); ok {
-		if verb != "provides" {
-			return fmt.Errorf("only provides can have a condition")
+		if verb != "provides" && verb != "requires" {
+			return fmt.Errorf("only provides and requires can have a condition")
 		}
 		as, err := k.asserts(cond)
 		if err != nil {
@@ -1530,13 +1530,28 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		if len(a.Or) > 2 {
 			return fmt.Errorf("a choice can have only two sides")
 		}
+		if verb == "requires" && len(cl.If) > 0 {
+			if len(a.Or) > 0 {
+				return fmt.Errorf("a conditional requires can't offer a choice")
+			}
+			if a.Token != "" && k.c.kind(a.Token) != Fact {
+				return fmt.Errorf("a conditional requires can only require facts and comparisons, not the %s %s", k.c.kind(a.Token), k.c.show(a))
+			}
+		}
 	}
 	cl.A = as
 	if verb == "always" && mentionsResult(as) {
 		return fmt.Errorf("always can't mention a result, because a panic returns none")
 	}
-	if verb != "provides" && mentionsResult(as) {
-		return fmt.Errorf("%s can't mention a result", verb)
+	if verb != "provides" {
+		if mentionsResult(as) {
+			return fmt.Errorf("%s can't mention a result", verb)
+		}
+		for _, c := range cl.If {
+			if termMentionsResult(c.A) || termMentionsResult(c.B) {
+				return fmt.Errorf("%s can't mention a result", verb)
+			}
+		}
 	}
 	ct.Clauses = append(ct.Clauses, cl)
 	return nil

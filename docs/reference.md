@@ -290,9 +290,13 @@ method with a matching contract. With `assume`, pact believes that they all do.
 
 ### `requires`
 
-`//pact:requires A`, `//pact:requires A or B`
+`//pact:requires A`, `//pact:requires A or B`, `//pact:requires A if C`
 
 See the table above, and the examples under [Declarations](#declarations).
+
+With `if`, `A` must be facts or comparisons, and `C` is comparisons joined by
+`&&`. The caller must establish `A` when `C` can hold, and the body gets `A`
+guarded by `C`.
 
 With `or`, either one will do. The body starts with one of them, without knowing
 which:

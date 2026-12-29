@@ -1361,9 +1361,10 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 		if cl.Verb == "provides" || cl.Verb == "always" {
 			continue
 		}
+		cond := f.bind.atoms(cl.If)
 		for _, a := range f.meaning(cl.A) {
 			if len(a.Or) == 0 {
-				f.give(a, nil, f.node.Pos())
+				f.give(a, cond, f.node.Pos())
 				continue
 			}
 			alts++
