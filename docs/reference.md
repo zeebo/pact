@@ -895,8 +895,11 @@ The prelude has contracts for:
 - `sync.Mutex` and `sync.RWMutex`, including `TryLock`
 - `sync/atomic` typed pointer methods (`Bool`, `Int32`, `Int64`, `Uint32`,
   `Uint64`, `Uintptr`, `Pointer`), which don't panic on non-nil receivers
-- `context.Background`, `context.TODO` (`nopanic`, non-nil), and
-  `context.Context.Err` / `context.Context.Done` (`nopanic` on non-nil contexts)
+- `context.Background`, `context.TODO` (`nopanic`, non-nil),
+  `context.Context.Err` / `context.Context.Done` (`nopanic` on non-nil contexts),
+  and `context.WithCancel` / `WithCancelCause` / `WithTimeout` /
+  `WithTimeoutCause` / `WithDeadline` / `WithDeadlineCause` (non-nil results,
+  and the returned cancel function is known not to call `recover()`)
 - `bytes.Compare`, `bytes.Equal`, `bytes.Clone`, `strings.Compare`,
   `strings.Clone`, `slices.Clone`, `slices.Clip`, `slices.Reverse`, `time.Now`,
   `time.Since`, `time.Until`, and `encoding/binary` `AppendUint16`/`32`/`64`

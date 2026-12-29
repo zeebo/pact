@@ -38,8 +38,13 @@ func isTuple(info *types.Info, e ast.Expr) bool {
 // prepare evaluates the receiver and arguments of e. The first term is the
 // receiver's, and the rest are the arguments'.
 func (f *fn) prepare(e *ast.CallExpr) []term {
+	ops, _ := f.prepareWithFun(e)
+	return ops
+}
+
+func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 	if tv := f.info.Types[e.Fun]; tv.IsType() {
-		return []term{"", f.expr(e.Args[0])}
+		return []term{"", f.expr(e.Args[0])}, ""
 	}
 	callee := typeutil.Callee(f.info, e)
 	if b, ok := callee.(*types.Builtin); ok {
@@ -51,9 +56,10 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 				out = append(out, "")
 			}
 		}
-		return out
+		return out, ""
 	}
 	recv := ""
+	fnTerm := ""
 	fun, _ := callee.(*types.Func)
 	ct := f.checker.contract(fun)
 	noPanicInfo, _ := f.checker.inferredNoPanicInfo(fun)
@@ -119,19 +125,19 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 				f.learn(ne(recv, "nil"))
 			}
 		case s.Kind() == types.FieldVal:
-			f.expr(x)
+			fnTerm = f.expr(x)
 		}
 	case *ast.FuncLit:
 	default:
 		if fun == nil {
-			f.expr(e.Fun)
+			fnTerm = f.expr(e.Fun)
 			need = true
 		}
 	}
 	out := []term{recv}
 	sig, _ := under(f.info.TypeOf(e.Fun)).(*types.Signature)
 	if sig == nil {
-		return out
+		return out, fnTerm
 	}
 	if len(e.Args) == 1 && isTuple(f.info, e.Args[0]) {
 		tup, _ := f.info.TypeOf(e.Args[0]).(*types.Tuple)
@@ -152,7 +158,7 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 			}
 			out = append(out, t)
 		}
-		return out
+		return out, fnTerm
 	}
 	shift := 0
 	var methodSel *types.Selection
@@ -193,7 +199,7 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 		}
 		out = append([]term{out[1]}, out[2:]...)
 	}
-	return out
+	return out, fnTerm
 }
 
 func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
@@ -493,6 +499,17 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			if u, ok := f.st.find(mkTok(ctxDoneTok, []term{ops[0]})); ok && f.st.toks[u].certain() {
 				f.learn(ne(out[0], "nil"))
 			}
+		}
+	}
+	if fun != nil && len(out) == 2 {
+		switch funcKey(fun) {
+		case "context.WithCancel", "context.WithCancelCause",
+			"context.WithTimeout", "context.WithTimeoutCause",
+			"context.WithDeadline", "context.WithDeadlineCause":
+			if out[1] == "" {
+				out[1] = f.fresh(e.Pos(), 1, "cancel")
+			}
+			f.st.toks[mkTok(noRecoverTok, []term{out[1]})] = hold{}
 		}
 	}
 	for _, rb := range retBounds {

@@ -1685,3 +1685,86 @@ func useCondRequires(f *fakeFence, h *fakeHandler, r fakeRoot, ok bool) {
 		f.storeMaybeDirect(x)
 	}(m)
 }
+
+type depResponseHandler struct {
+	//pact:const
+	key string
+	//pact:invariant dep.DepValidDecision(decision.Get()) if decision.IsSome()
+	decision dep.Maybe[dep.DepDecision]
+}
+
+func (h *depResponseHandler) observeResp(response dep.DepResponse) {
+	if !response.ValidFor(h.key) {
+		return
+	}
+	if response.IsDecision() {
+		// ‹Some›.Get() is shorter than ‹response›.Decision(), so termBetter orients
+		// ‹response›.Decision() -> ‹Some›.Get(); unifyAll must still find ‹response›.Decision().
+		h.decision = dep.Some(response.Decision())
+	}
+}
+
+//pact:requires r1.Decision() == r2.Decision()
+func (h *depResponseHandler) observeEquivResp(r1, r2 dep.DepResponse) {
+	if !r2.ValidFor(h.key) || !r1.IsDecision() || !r2.IsDecision() {
+		return
+	}
+	// Two equivalent .Decision() terms where only r2 is valid; unifyAll backtracks.
+	h.decision = dep.Some(r1.Decision())
+}
+
+// ---- non-recovering deferred function values ----
+
+var mayPanicHook func()
+
+func mayPanicHelper() {
+	mayPanicHook()
+}
+
+//pact:provides ValidRoot(result0) if result1 == nil
+func deferWithCancelNoRecover(ctx context.Context, r fakeRoot) (fakeRoot, error) {
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_ = subCtx
+	mayPanicHelper()
+	//pact:assume ValidRoot(r)
+	return r, nil
+}
+
+//pact:provides ValidRoot(result0) if result1 == nil
+func deferWithTimeoutNoRecover(ctx context.Context, r fakeRoot) (fakeRoot, error) {
+	_, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	mayPanicHelper()
+	//pact:assume ValidRoot(r)
+	return r, nil
+}
+
+//pact:provides ValidRoot(result0) if result1 == nil
+func deferWithCancelCauseNoRecover(ctx context.Context, r fakeRoot) (fakeRoot, error) {
+	_, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	mayPanicHelper()
+	//pact:assume ValidRoot(r)
+	return r, nil
+}
+
+//pact:provides ValidRoot(result0) if result1 == nil
+func deferNonRecoveringClosureVar(r fakeRoot) (fakeRoot, error) {
+	cleanup := func() {}
+	defer cleanup()
+	mayPanicHelper()
+	//pact:assume ValidRoot(r)
+	return r, nil
+}
+
+//pact:provides ValidRoot(result0) if result1 == nil
+func deferCancelThenReassign(ctx context.Context, r fakeRoot) (fakeRoot, error) {
+	_, cancel := context.WithCancel(ctx)
+	defer cancel() // evaluates non-recovering cancel here
+	cancel = func() { _ = recover() }
+	_ = cancel
+	mayPanicHelper()
+	//pact:assume ValidRoot(r)
+	return r, nil
+}

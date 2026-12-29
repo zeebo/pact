@@ -255,6 +255,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.checkZeroTypeParams(obj, e, e.Pos())
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
+			if !f.recovers[funcKey(obj)] {
+				f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
+			}
 			return id
 		}
 		return ""
@@ -267,6 +270,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 				f.checkZeroTypeParams(fn, e.Sel, e.Pos())
 				id := f.fresh(e.Pos(), 0, src(e))
 				f.learn(ne(id, "nil"))
+				if !f.recovers[funcKey(fn)] {
+					f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
+				}
 				return id
 			}
 			return ""
@@ -277,6 +283,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
+			if !types.IsInterface(recvType(fn)) && !f.recovers[funcKey(fn)] {
+				f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
+			}
 			return id
 		}
 		if s.Kind() == types.MethodVal {
@@ -287,6 +296,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
+			if !types.IsInterface(recvType(fn)) && !f.recovers[funcKey(fn)] {
+				f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
+			}
 			return id
 		}
 		return f.path(e, s, false, false)
@@ -362,6 +374,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 		}
 		id := f.fresh(e.Pos(), 0, "the closure")
 		f.learn(ne(id, "nil"))
+		if !recovers(f.info, e.Body) {
+			f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
+		}
 		return id
 
 	case *ast.CompositeLit:

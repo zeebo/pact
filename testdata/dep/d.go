@@ -241,3 +241,29 @@ func (o Outcome) Describe() int {
 	}
 	return 0
 }
+
+// ---- Response / ValidDecision rule tested via Some(response.Decision()) ----
+
+type DepDecision struct {
+	Key string
+	Gen uint64
+}
+
+type DepResponse struct {
+	resp Either[int, DepDecision]
+}
+
+//pact:pure
+func (r DepResponse) IsDecision() bool { return r.resp.IsRight() }
+
+//pact:pure
+//pact:requires r.IsDecision()
+func (r DepResponse) Decision() DepDecision { return r.resp.r }
+
+//pact:fact DepValidDecision(d DepDecision)
+//pact:fact DepValidResponse(r DepResponse, key string)
+
+//pact:rule (r DepResponse) DepValidResponse(r, key) && r.IsDecision() gives DepValidDecision(r.Decision())
+
+//pact:assume provides DepValidResponse(r, key) if ok
+func (r DepResponse) ValidFor(key string) bool { return true }

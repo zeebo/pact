@@ -858,7 +858,8 @@ func (f *fn) add(t tok, h hold, pos token.Pos) {
 
 const implied = "‹if›" // a pseudo token: a comparison that holds if its guard does
 
-const ctxDoneTok = "‹ctx.Done›" // a fact token: ctx.Done() has returned
+const ctxDoneTok = "‹ctx.Done›"     // a fact token: ctx.Done() has returned
+const noRecoverTok = "‹norecover›" // a fact token: function value does not directly call recover()
 
 func (f *fn) learnContextDone(ch term) {
 	if ch == "" || len(f.doneOf) == 0 {
@@ -1043,8 +1044,10 @@ func (f *fn) derive(a Assert, depth int) bool {
 		if r.Becomes || r.Then.Token == "" || r.Then.Token != a.Token {
 			continue
 		}
-		if sub, ok := f.unify(r.Then.Args, a.Args, nil); ok && f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
-			return true
+		for _, sub := range f.unifyAll(r.Then.Args, a.Args, nil) {
+			if f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1067,12 +1070,16 @@ func (f *fn) deriveCmp(want Atom, depth int) bool {
 		if pat.Op != want.Op || pat.K != want.K {
 			continue
 		}
-		if sub, ok := f.unify([]term{pat.A, pat.B}, []term{want.A, want.B}, nil); ok && f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
-			return true
+		for _, sub := range f.unifyAll([]term{pat.A, pat.B}, []term{want.A, want.B}, nil) {
+			if f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+				return true
+			}
 		}
 		if pat.Op != "le" {
-			if sub, ok := f.unify([]term{pat.A, pat.B}, []term{want.B, want.A}, nil); ok && f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
-				return true
+			for _, sub := range f.unifyAll([]term{pat.A, pat.B}, []term{want.B, want.A}, nil) {
+				if f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+					return true
+				}
 			}
 		}
 	}
@@ -1102,47 +1109,94 @@ func (f *fn) ruleVarsMatch(r Rule, sub binding) bool {
 	return true
 }
 
-// unify matches pattern terms against real ones.
-func (f *fn) unify(pat, args []term, sub binding) (binding, bool) {
-	sub = slices.Clone(sub)
-	for i, p := range pat {
-		for _, s := range sub {
-			p = strings.ReplaceAll(p, s[0], s[1])
-		}
-		if !strings.Contains(p, patVar) {
-			if !f.st.entails(eq(p, args[i])) {
-				return nil, false
-			}
-			continue
-		}
-		if strings.HasPrefix(p, patVar) && atomicID(p) {
-			sub = append(sub, [2]string{p, args[i]})
-			continue
-		}
-		idx := strings.Index(p, patVar)
-		end := strings.Index(p[idx:], idClose)
-		if end < 0 {
-			return nil, false
-		}
-		pv := p[idx : idx+end+len(idClose)]
-		if strings.Contains(p[idx+len(pv):], patVar) {
-			return nil, false
-		}
-		prefix, suffix := p[:idx], p[idx+len(pv):]
-		matched := false
-		for _, cand := range []term{args[i], f.st.theory().norm(args[i])} {
-			if strings.HasPrefix(cand, prefix) && strings.HasSuffix(cand, suffix) && len(cand) > len(prefix)+len(suffix) {
-				val := cand[len(prefix) : len(cand)-len(suffix)]
-				sub = append(sub, [2]string{pv, val})
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return nil, false
+// equivTerms returns terms known equal to t in the current state, including
+// compound terms oriented away by th.sub and raw equalities in st.atoms.
+func (f *fn) equivTerms(t term) []term {
+	th := f.st.theory()
+	want := th.norm(t)
+	seen := map[term]bool{}
+	var out []term
+	add := func(x term) {
+		if x != "" && !seen[x] {
+			seen[x] = true
+			out = append(out, x)
 		}
 	}
-	return sub, true
+	add(t)
+	add(want)
+	for _, s := range th.sub {
+		if th.norm(s[1]) == want {
+			add(s[0])
+		} else if !isConst(s[1]) {
+			if r := replaceTerm(want, s[1], s[0]); r != want && th.norm(r) == want {
+				add(r)
+			}
+		}
+	}
+	for a := range f.st.atoms {
+		if a.Op == "==" && th.norm(a.A) == want {
+			add(a.A)
+			add(a.B)
+		}
+	}
+	if len(out) > 2 {
+		slices.Sort(out[2:])
+	}
+	return out
+}
+
+// unifyAll returns all bindings matching pattern terms against real ones.
+func (f *fn) unifyAll(pat, args []term, sub binding) []binding {
+	subs := []binding{slices.Clone(sub)}
+	for i, p0 := range pat {
+		var next []binding
+		for _, cur := range subs {
+			p := p0
+			for _, s := range cur {
+				p = strings.ReplaceAll(p, s[0], s[1])
+			}
+			if !strings.Contains(p, patVar) {
+				if f.st.entails(eq(p, args[i])) {
+					next = append(next, cur)
+				}
+				continue
+			}
+			if strings.HasPrefix(p, patVar) && atomicID(p) {
+				b := append(slices.Clone(cur), [2]string{p, args[i]})
+				next = append(next, b)
+				continue
+			}
+			idx := strings.Index(p, patVar)
+			end := strings.Index(p[idx:], idClose)
+			if end < 0 {
+				continue
+			}
+			pv := p[idx : idx+end+len(idClose)]
+			if strings.Contains(p[idx+len(pv):], patVar) {
+				continue
+			}
+			prefix, suffix := p[:idx], p[idx+len(pv):]
+			seenVal := map[term]bool{}
+			for _, cand := range f.equivTerms(args[i]) {
+				if strings.HasPrefix(cand, prefix) && strings.HasSuffix(cand, suffix) && len(cand) > len(prefix)+len(suffix) {
+					val := cand[len(prefix) : len(cand)-len(suffix)]
+					if !seenVal[val] {
+						seenVal[val] = true
+						b := append(slices.Clone(cur), [2]string{pv, val})
+						next = append(next, b)
+						if len(next) >= 16 {
+							break
+						}
+					}
+				}
+			}
+		}
+		if len(next) == 0 {
+			return nil
+		}
+		subs = next
+	}
+	return subs
 }
 
 // hyps proves the premises of a rule, tokens before comparisons, trying each
@@ -1162,8 +1216,10 @@ func (f *fn) hyps(as []Assert, sub binding, depth int) bool {
 			if t.name != a.Token || !f.st.toks[t].certain() {
 				continue
 			}
-			if s2, ok := f.unify(b.Args, t.terms(), sub); ok && f.hyps(rest, s2, depth) {
-				return true
+			for _, s2 := range f.unifyAll(b.Args, t.terms(), sub) {
+				if f.hyps(rest, s2, depth) {
+					return true
+				}
 			}
 		}
 		return false
@@ -1183,8 +1239,8 @@ func (f *fn) become(from, to Assert, pos token.Pos) {
 		if !r.Becomes || r.If[0].Token != from.Token || r.Then.Token != to.Token {
 			continue
 		}
-		if sub, ok := f.unify(r.If[0].Args, from.Args, nil); ok {
-			if _, ok := f.unify(r.Then.Args, to.Args, sub); ok {
+		for _, sub := range f.unifyAll(r.If[0].Args, from.Args, nil) {
+			if len(f.unifyAll(r.Then.Args, to.Args, sub)) > 0 {
 				if _, ok := f.take(from, pos, "this needs"); ok {
 					f.give(to, nil, pos)
 				}
@@ -2643,8 +2699,14 @@ func (f *fn) returnBorrows(pos token.Pos, when string) {
 // ---- deferred calls and panics ----
 
 func (f *fn) deferCall(e *ast.CallExpr) {
-	c := f.prepare(e)
-	d := deferred{call: e, args: strings.Join(c, "\x00")}
+	c, fnTerm := f.prepareWithFun(e)
+	noRec := false
+	if fnTerm != "" {
+		if u, ok := f.st.find(mkTok(noRecoverTok, []term{fnTerm})); ok && f.st.toks[u].certain() {
+			noRec = true
+		}
+	}
+	d := deferred{call: e, args: strings.Join(c, "\x00"), noRec: noRec}
 	lvl := len(f.frames) - 1
 	f.st.defers[lvl] = append(f.st.defers[lvl], d)
 }
@@ -2782,6 +2844,9 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 	for lvl := len(f.frames) - 1; lvl >= 0; lvl-- {
 		f.frames = frames[:lvl+1]
 		mayRec := recoverable && slices.ContainsFunc(f.st.defers[lvl], func(d deferred) bool {
+			if d.noRec {
+				return false
+			}
 			if d.when != (Atom{}) && f.st.entails(d.when.not()) {
 				return false
 			}

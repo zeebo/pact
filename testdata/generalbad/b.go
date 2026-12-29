@@ -1632,3 +1632,51 @@ func badUseCondRequiresUnchecked(m dep.Maybe[invRoot]) {
 
 //pact:requires InvValidRoot(r) if result0 == 0 // want "requires can't mention a result"
 func badCondRequiresResult(r invRoot) int { return 0 }
+
+type badDepResponseHandler struct {
+	//pact:invariant dep.DepValidDecision(decision.Get()) if decision.IsSome()
+	decision dep.Maybe[dep.DepDecision]
+}
+
+func (h *badDepResponseHandler) observeUnvalidated(response dep.DepResponse) {
+	if response.IsDecision() {
+		h.decision = dep.Some(response.Decision()) // want "invariant on h.decision requires dep.DepValidDecision"
+	}
+}
+
+// ---- deferred function value recovery negative tests ----
+
+var mayPanicBadHook func()
+
+func mayPanicBadHelper() {
+	mayPanicBadHook()
+}
+
+//pact:provides InvValidRoot(result0) if result1 == nil
+func badDeferCustomCancelFunc(r invRoot) (invRoot, error) {
+	var cancel context.CancelFunc = func() { _ = recover() }
+	defer cancel()
+	mayPanicBadHelper() // want "badDeferCustomCancelFunc provides InvValidRoot"
+	//pact:assume InvValidRoot(r)
+	return r, nil
+}
+
+//pact:provides InvValidRoot(result0) if result1 == nil
+func badDeferParamCancelFunc(cancel context.CancelFunc, r invRoot) (invRoot, error) {
+	defer cancel()
+	mayPanicBadHelper() // want "badDeferParamCancelFunc provides InvValidRoot"
+	//pact:assume InvValidRoot(r)
+	return r, nil
+}
+
+//pact:provides InvValidRoot(result0) if result1 == nil
+func badDeferJoinedCancelFunc(ctx context.Context, cond bool, r invRoot) (invRoot, error) {
+	_, cancel := context.WithCancel(ctx)
+	if cond {
+		cancel = func() { _ = recover() }
+	}
+	defer cancel()
+	mayPanicBadHelper() // want "badDeferJoinedCancelFunc provides InvValidRoot"
+	//pact:assume InvValidRoot(r)
+	return r, nil
+}

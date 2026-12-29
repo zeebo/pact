@@ -72,6 +72,7 @@ type deferred struct {
 	when  Atom   // if set, registered exactly on the paths where this is true
 	may   bool   // registered on some unknown set of paths
 	multi bool
+	noRec bool // function value evaluated at defer is known not to call recover()
 }
 
 type state struct {
@@ -197,7 +198,7 @@ func (s *state) key() string {
 	}
 	for _, d := range s.defers {
 		for _, x := range d {
-			fmt.Fprint(&b, x.call.Pos(), x.args, x.when, x.may, x.multi, ",")
+			fmt.Fprint(&b, x.call.Pos(), x.args, x.when, x.may, x.multi, x.noRec, ",")
 		}
 		fmt.Fprint(&b, "|")
 	}
@@ -661,6 +662,7 @@ func (j *joiner) join(in []*state) *state {
 					if idx, ok := haveCall[d.call]; ok {
 						ds[idx].multi = true
 						ds[idx].when, ds[idx].may = Atom{}, true
+						ds[idx].noRec = ds[idx].noRec && d.noRec
 						if ds[idx].args != d.args {
 							ds[idx].args = unknownArgs(ds[idx].args)
 						}
@@ -677,9 +679,11 @@ func (j *joiner) join(in []*state) *state {
 					if d.multi {
 						ds[idx].multi = true
 					}
+					ds[idx].noRec = ds[idx].noRec && d.noRec
 					continue
 				}
 				if idx, ok := haveCall[d.call]; ok && ds[idx].multi {
+					ds[idx].noRec = ds[idx].noRec && d.noRec
 					if ds[idx].args != d.args {
 						ds[idx].args = unknownArgs(ds[idx].args)
 					}

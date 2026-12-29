@@ -193,6 +193,24 @@ var _ = context.Context.Err
 //pact:assume nopanic
 var _ = context.Context.Done
 
+//pact:assume provides ctx != nil && cancel != nil
+var _ = context.WithCancel
+
+//pact:assume provides ctx != nil && cancel != nil
+var _ = context.WithCancelCause
+
+//pact:assume provides result0 != nil && result1 != nil
+var _ = context.WithTimeout
+
+//pact:assume provides result0 != nil && result1 != nil
+var _ = context.WithTimeoutCause
+
+//pact:assume provides result0 != nil && result1 != nil
+var _ = context.WithDeadline
+
+//pact:assume provides result0 != nil && result1 != nil
+var _ = context.WithDeadlineCause
+
 //pact:assume nopanic
 var _ = time.Now
 
