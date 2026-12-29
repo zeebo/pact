@@ -24,13 +24,55 @@ func (f *fn) variable(v *types.Var) term {
 	if len(f.varInvariants[v]) > 0 {
 		f.giveVarInvariants(v, t, v.Pos())
 	}
+	f.giveStructInvariants(v.Type(), t, v.Pos())
 	return t
+}
+
+// exprPos returns a token position unique to e among all AST expressions,
+// avoiding collisions between left-recursive expressions (like f() == nil or
+// f()[1:]) that share e.Pos() with their left operand.
+func exprPos(e ast.Expr) token.Pos {
+	for {
+		if p, ok := e.(*ast.ParenExpr); ok {
+			e = p.X
+			continue
+		}
+		break
+	}
+	if e == nil {
+		return token.NoPos
+	}
+	switch e := e.(type) {
+	case *ast.BinaryExpr:
+		return e.OpPos
+	case *ast.CallExpr:
+		return e.Lparen
+	case *ast.SelectorExpr:
+		return e.Sel.Pos()
+	case *ast.IndexExpr:
+		return e.Lbrack
+	case *ast.IndexListExpr:
+		return e.Lbrack
+	case *ast.SliceExpr:
+		return e.Lbrack
+	case *ast.TypeAssertExpr:
+		return e.Lparen
+	case *ast.CompositeLit:
+		return e.Lbrace
+	case *ast.UnaryExpr:
+		return e.OpPos
+	case *ast.StarExpr:
+		return e.Star
+	case *ast.FuncLit:
+		return e.Type.Func
+	}
+	return e.Pos()
 }
 
 // named gives an unknown value a name, so that contracts can talk about it.
 func (f *fn) named(t term, e ast.Expr, i int) term {
 	if t == "" {
-		t = f.fresh(e.Pos(), 200+i, src(e))
+		t = f.fresh(exprPos(e), 200+i, src(e))
 	}
 	return t
 }
@@ -53,6 +95,7 @@ func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) 
 	}
 	f.channelType(pos, from, to)
 	f.sliceType(pos, from, to)
+	f.mapType(pos, from, to)
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, pos)
 	}
@@ -67,10 +110,12 @@ func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) 
 		return t
 	}
 	label := ""
+	fpos := pos
 	if e != nil {
 		label = src(e)
+		fpos = exprPos(e)
 	}
-	id := f.fresh(pos, 300, label)
+	id := f.fresh(fpos, 300, label)
 	f.learn(ne(id, "nil")) // even a nil pointer makes a non-nil interface
 	return id
 }
@@ -83,6 +128,7 @@ func (f *fn) implicitNew(e ast.Expr, to types.Type, t term) {
 	if from != nil && typeKey(from) != typeKey(to) {
 		f.channelType(e.Pos(), from, to)
 		f.sliceType(e.Pos(), from, to)
+		f.mapType(e.Pos(), from, to)
 		if f.newReq(to) != nil {
 			f.madeReqTop(to, t, e.Pos())
 		}
@@ -182,6 +228,33 @@ func (f *fn) sliceType(pos token.Pos, from, to types.Type) {
 	}
 }
 
+// mapType reports a map losing or bypassing its map invariant.
+func (f *fn) mapType(pos token.Pos, from, to types.Type) {
+	if len(f.mapInvariants) == 0 || from == nil || to == nil || from == types.Typ[types.UntypedNil] {
+		return
+	}
+	if pFrom, ok1 := under(from).(*types.Pointer); ok1 {
+		if pTo, ok2 := under(to).(*types.Pointer); ok2 {
+			if typeKey(pFrom.Elem()) != typeKey(pTo.Elem()) && (f.hasMapInvariants(pFrom.Elem()) || f.hasMapInvariants(pTo.Elem())) {
+				f.report(pos, "converting %s to %s would lose track of the map invariant", f.checker.str(from), f.checker.str(to))
+			}
+			return
+		}
+	}
+	if typeKey(from) == typeKey(to) {
+		return
+	}
+	if f.hasMapInvariants(to) {
+		f.report(pos, "converting %s to %s would bypass the map invariant on %s", f.checker.str(from), f.checker.str(to), f.checker.str(to))
+		return
+	}
+	_, fromMap := under(from).(*types.Map)
+	_, toMap := under(to).(*types.Map)
+	if fromMap && toMap && f.hasMapInvariants(from) {
+		f.report(pos, "converting %s to %s would lose track of the map invariant", f.checker.str(from), f.checker.str(to))
+	}
+}
+
 func (f *fn) multi(e ast.Expr) []term {
 	if call, ok := ast.Unparen(e).(*ast.CallExpr); ok {
 		return f.call(call)
@@ -222,10 +295,20 @@ func (f *fn) tuple(e ast.Expr, n int, discardFirst bool) []term {
 	case *ast.IndexExpr:
 		x0, i0 := f.expr(x.X), f.expr(x.Index)
 		f.indexPanics(x, x0, i0, false)
-		if m, ok := under(f.info.TypeOf(x.X)).(*types.Map); ok {
+		xt := f.info.TypeOf(x.X)
+		if m, ok := under(xt).(*types.Map); ok {
 			f.implicitNew(x.Index, m.Key(), i0)
 			if !discardFirst {
 				f.madeZero(m.Elem(), x.Pos())
+			}
+			if f.hasMapInvariants(xt) || len(f.structInvariants[typeKey(m.Elem())]) > 0 {
+				v, okTerm := f.fresh(x.Lbrack, 0, src(x)), f.fresh(x.Lbrack, 1, "ok")
+				f.recordKind(v, m.Elem())
+				f.learnTypeBounds(v, m.Elem())
+				f.learnPureDefs(m.Elem(), v, x.Pos())
+				f.giveStructInvariants(m.Elem(), v, x.Pos())
+				f.giveMapInvariants(typeKey(xt), i0, v, []Atom{eq(okTerm, "true")}, x.Pos())
+				out = []term{v, okTerm}
 			}
 		}
 		if tup, ok := f.info.TypeOf(x).(*types.Tuple); ok && tup.Len() > 0 {
@@ -296,12 +379,13 @@ func (f *fn) exprVal(e ast.Expr) term {
 				}
 			}
 			t := f.variable(obj)
-			if t == "" && len(f.varInvariants[obj]) > 0 {
+			if t == "" && (len(f.varInvariants[obj]) > 0 || len(f.structInvariants[typeKey(obj.Type())]) > 0) {
 				t = f.fresh(e.Pos(), 0, obj.Name())
 				f.recordKind(t, obj.Type())
 				f.learnTypeBounds(t, obj.Type())
 				f.learnPureDefs(obj.Type(), t, e.Pos())
 				f.giveVarInvariants(obj, t, e.Pos())
+				f.giveStructInvariants(obj.Type(), t, e.Pos())
 			}
 			return t
 		case *types.Func:
@@ -322,7 +406,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			if fn, ok := f.info.Uses[e.Sel].(*types.Func); ok {
 				f.funcValue(fn, e.Pos())
 				f.checkZeroTypeParams(fn, e.Sel, e.Pos())
-				id := f.fresh(e.Pos(), 0, src(e))
+				id := f.fresh(e.Sel.Pos(), 0, src(e))
 				f.learn(ne(id, "nil"))
 				if !f.recovers[funcKey(fn)] {
 					f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
@@ -335,7 +419,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			fn := s.Obj().(*types.Func)
 			f.funcValue(fn, e.Pos())
 			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
-			id := f.fresh(e.Pos(), 0, src(e))
+			id := f.fresh(e.Sel.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			if !types.IsInterface(recvType(fn)) && !f.recovers[funcKey(fn)] {
 				f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
@@ -348,7 +432,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.method(e, s, x)
 			f.funcValue(fn, e.Pos())
 			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
-			id := f.fresh(e.Pos(), 0, src(e))
+			id := f.fresh(e.Sel.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			if !types.IsInterface(recvType(fn)) && !f.recovers[funcKey(fn)] {
 				f.st.toks[mkTok(noRecoverTok, []term{id})] = hold{}
@@ -380,19 +464,28 @@ func (f *fn) exprVal(e ast.Expr) term {
 						hi = s[k]
 					}
 				}
-				id := f.fresh(e.Pos(), 0, src(e))
+				id := f.fresh(e.Lbrack, 0, src(e))
 				f.recordKind(id, types.Typ[types.Byte])
 				f.learn(le(constTerm(constant.MakeInt64(int64(lo))), id, 0))
 				f.learn(le(id, constTerm(constant.MakeInt64(int64(hi))), 0))
 				return id
 			}
 		}
-		if sl, ok := under(f.info.TypeOf(e.X)).(*types.Slice); ok && f.hasElemInvariants(f.info.TypeOf(e.X)) {
-			id := f.fresh(e.Pos(), 0, src(e))
+		if sl, ok := under(f.info.TypeOf(e.X)).(*types.Slice); ok && (f.hasElemInvariants(f.info.TypeOf(e.X)) || len(f.structInvariants[typeKey(sl.Elem())]) > 0) {
+			id := f.fresh(e.Lbrack, 0, src(e))
 			f.recordKind(id, sl.Elem())
 			f.learnTypeBounds(id, sl.Elem())
 			f.learnPureDefs(sl.Elem(), id, e.Pos())
 			f.giveElemInvariants(typeKey(f.info.TypeOf(e.X)), id, e.Pos())
+			f.giveStructInvariants(sl.Elem(), id, e.Pos())
+			return id
+		}
+		if arr, ok := under(f.info.TypeOf(e.X)).(*types.Array); ok && len(f.structInvariants[typeKey(arr.Elem())]) > 0 {
+			id := f.fresh(e.Lbrack, 0, src(e))
+			f.recordKind(id, arr.Elem())
+			f.learnTypeBounds(id, arr.Elem())
+			f.learnPureDefs(arr.Elem(), id, e.Pos())
+			f.giveStructInvariants(arr.Elem(), id, e.Pos())
 			return id
 		}
 		return ""
@@ -412,6 +505,13 @@ func (f *fn) exprVal(e ast.Expr) term {
 		f.deref(e.X, x)
 		f.access(e.X, x, f.info.TypeOf(e.X), e.Pos(), false)
 		f.copiedDefs(e.Pos(), tv.Type)
+		if len(f.structInvariants[typeKey(tv.Type)]) > 0 {
+			id := f.fresh(e.Pos(), 0, src(e))
+			f.recordKind(id, tv.Type)
+			f.learnPureDefs(tv.Type, id, e.Pos())
+			f.giveStructInvariants(tv.Type, id, e.Pos())
+			return id
+		}
 		return ""
 
 	case *ast.UnaryExpr:
@@ -571,14 +671,8 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 			f.report(x.Pos(), "a %s must never have its address taken", f.checker.str(t))
 		}
 	}
-	if field := f.invariantFieldOnPath(x); field != "" {
-		f.report(x.Pos(), "a pointer to %s could break the invariant on %s", src(x), field)
-	}
-	if sl := f.invariantSliceOnPath(x); sl != "" {
-		f.report(x.Pos(), "a pointer to %s could break the element invariant on %s", src(x), sl)
-	}
-	if v := f.invariantVarOnPath(x); v != "" {
-		f.report(x.Pos(), "a pointer to %s could break the invariant on %s", src(x), v)
+	if o, ok := f.invariantOnPath(x); ok {
+		f.report(x.Pos(), "a pointer to %s could break the %s on %s", src(x), o.kind, o.name)
 	}
 	switch x := x.(type) {
 	case *ast.Ident:
@@ -650,7 +744,7 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 			f.st = t
 			return "true"
 		}
-		id := f.fresh(e.Pos(), 0, src(e))
+		id := f.fresh(e.OpPos, 0, src(e))
 		merged := f.merge(e, t, fl)
 		addBranch := func(branch, other *state, val term) {
 			n := 0
@@ -702,7 +796,7 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 		if f.st.entails(a.not()) {
 			return "false"
 		}
-		id := f.fresh(e.Pos(), 0, src(e))
+		id := f.fresh(e.OpPos, 0, src(e))
 		f.give(Assert{Cmp: []Atom{a}}, []Atom{eq(id, "true")}, e.Pos())
 		f.give(Assert{Cmp: []Atom{a.not()}}, []Atom{eq(id, "false")}, e.Pos())
 		f.give(Assert{Cmp: []Atom{eq(id, "true")}}, []Atom{a}, e.Pos())
@@ -1245,6 +1339,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 	for i, el := range e.Elts {
 		var to types.Type
 		name := ""
+		var kvk term
 		if kv, ok := el.(*ast.KeyValueExpr); ok {
 			keyed = true
 			if isStruct {
@@ -1255,7 +1350,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 					}
 				}
 			} else {
-				kvk := f.expr(kv.Key)
+				kvk = f.expr(kv.Key)
 				if m, ok := t.(*types.Map); ok {
 					f.implicitNew(kv.Key, m.Key(), kvk)
 				}
@@ -1272,7 +1367,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		case *types.Map:
 			to = t.Elem()
 		}
-		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.hasElemInvariants(typ) && !f.isSpecialType(f.info.TypeOf(inner)) && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
+		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.hasElemInvariants(typ) && !f.hasMapInvariants(typ) && !f.isSpecialType(f.info.TypeOf(inner)) && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
 			// Nothing can refer to this element again, so learn nothing about it.
 			was := f.quiet
 			f.quiet = true
@@ -1284,6 +1379,9 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		if f.hasElemInvariants(typ) {
 			f.checkElemInvariants(typeKey(typ), v, el.Pos(), f.checker.str(typ))
 		}
+		if f.hasMapInvariants(typ) {
+			f.checkMapInvariants(typeKey(typ), kvk, v, el.Pos(), f.checker.str(typ))
+		}
 		if isStruct {
 			fields[name] = f.named(v, el, 0)
 			fieldPos[name] = el.Pos()
@@ -1292,7 +1390,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 	if m, ok := t.(*types.Map); ok && !hashable(m.Key()) {
 		f.mayPanic(e.Pos(), "hashing an interface key")
 	}
-	id := f.fresh(e.Pos(), 0, litName(e))
+	id := f.fresh(e.Lbrace, 0, litName(e))
 	switch u := t.(type) {
 	case *types.Struct:
 		if addr {
@@ -1325,6 +1423,9 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		}
 		if !addr {
 			f.learnPureDefs(typ, id, e.Pos())
+		}
+		if !f.checkStructInvariants(typeKey(typ), id, e.Pos(), f.checker.str(typ)) {
+			id = f.fresh(e.Lbrace, 1, litName(e))
 		}
 		if addr {
 			f.made(typ, id, e.Pos())
@@ -1462,7 +1563,7 @@ func (f *fn) madeReqTop(t types.Type, id term, pos token.Pos) {
 		return
 	}
 	if id == "" {
-		id = f.fresh(pos, 0, f.checker.str(t))
+		id = f.fresh(pos, 650, f.checker.str(t))
 	}
 	b := binding{{valuePH, id}}
 	for _, cl := range op.Clauses {
@@ -1575,11 +1676,8 @@ func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool)
 
 func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, idx []int, x term, write, addrOnly bool) term {
 	if write && !isPtr(typ) {
-		if sl := f.invariantSliceOnPath(baseExpr); sl != "" {
-			f.report(e.Pos(), "can't modify a field of %s directly because %s has an element invariant; assign the element as a whole", src(e), sl)
-		}
-		if v := f.invariantVarOnPath(baseExpr); v != "" {
-			f.report(e.Pos(), "can't modify a field of %s directly because %s has an invariant; assign %s as a whole", src(e), v, v)
+		if o, ok := f.invariantOnPath(baseExpr); ok {
+			f.report(e.Pos(), "can't modify a field of %s directly because %s has an %s; assign %s as a whole", src(e), o.name, o.kind, o.whole)
 		}
 	}
 	t := x
@@ -1614,8 +1712,20 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 		key := fieldKey(base, fd)
 		isConst := f.consts[key]
 		last := i == len(idx)-1
-		if isConst && last && write && (behindPtr || !private) {
+		if isConst && last && write && (behindPtr || !private || len(f.structInvariants[typeKey(base)]) > 0) {
 			f.report(e.Pos(), "%s is const, so it can only be set when the struct is built", src(e))
+		}
+		if !write && !addrOnly && len(f.structInvariants[typeKey(base)]) > 0 {
+			baseTerm := t
+			if baseTerm == "" {
+				if snap == "" {
+					snap = f.fresh(e.Sel.Pos(), 40+i, f.checker.str(base))
+					f.recordKind(snap, base)
+					f.learnPureDefs(base, snap, e.Pos())
+				}
+				baseTerm = snap
+			}
+			f.giveInvariants(f.structInvariants[typeKey(base)], baseTerm, e.Pos())
 		}
 		if !isConst && f.hasAccess(base) {
 			if behindPtr {
@@ -1652,7 +1762,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 					if snap != "" {
 						t = snap
 					} else {
-						t = f.fresh(e.Pos(), 0, src(e))
+						t = f.fresh(e.Sel.Pos(), 0, src(e))
 						f.recordKind(t, fd.Type())
 					}
 				}
@@ -1661,12 +1771,24 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 				f.giveFieldInvariants(key, t, e.Pos())
 			} else if isInlineStruct {
 				if snap == "" {
-					snap = f.fresh(e.Pos(), 50+i, fd.Name())
+					snap = f.fresh(e.Sel.Pos(), 50+i, fd.Name())
 					f.recordKind(snap, fd.Type())
 					f.learnPureDefs(fd.Type(), snap, e.Pos())
 				}
 				f.giveFieldInvariants(key, snap, e.Pos())
 			}
+		}
+		if !write && !addrOnly && last && len(f.structInvariants[typeKey(fd.Type())]) > 0 {
+			if t == "" {
+				if snap != "" {
+					t = snap
+				} else {
+					t = f.fresh(e.Sel.Pos(), 0, src(e))
+					f.recordKind(t, fd.Type())
+					f.learnPureDefs(fd.Type(), t, e.Pos())
+				}
+			}
+			f.giveStructInvariants(fd.Type(), t, e.Pos())
 		}
 		typ = fd.Type()
 	}
@@ -1802,23 +1924,9 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 		if op := f.op(cur, "addr"); op != nil && op.Never {
 			f.report(e.Pos(), "a %s must never have its address taken", f.checker.str(cur))
 		}
-		if len(idx) == 1 {
-			if field := f.invariantFieldOnPath(e.X); field != "" {
-				f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), field)
-			}
-			if sl := f.invariantSliceOnPath(e.X); sl != "" {
-				f.report(e.Pos(), "calling %s on %s takes its address and could break the element invariant on %s", e.Sel.Name, src(e.X), sl)
-			}
-			if v := f.invariantVarOnPath(e.X); v != "" {
-				f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), v)
-			}
-		} else {
-			if sl := f.invariantSliceOnPath(e.X); sl != "" {
-				f.report(e.Pos(), "calling %s on %s takes its address and could break the element invariant on %s", e.Sel.Name, src(e.X), sl)
-			}
-			if v := f.invariantVarOnPath(e.X); v != "" {
-				f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), v)
-			}
+		if o, ok := f.invariantOnPath(e.X); ok {
+			f.report(e.Pos(), "calling %s on %s takes its address and could break the %s on %s", e.Sel.Name, src(e.X), o.kind, o.name)
+		} else if len(idx) > 1 {
 			c2 := s.Recv()
 			for _, k := range idx[:len(idx)-1] {
 				if p, ok := c2.Underlying().(*types.Pointer); ok {
@@ -1899,14 +2007,8 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 			if op := f.op(xt, "addr"); op != nil && op.Never {
 				f.report(e.X.Pos(), "a %s must never have its address taken", f.checker.str(xt))
 			}
-			if field := f.invariantFieldOnPath(e.X); field != "" {
-				f.report(e.X.Pos(), "slicing %s takes its address and could break the invariant on %s", src(e.X), field)
-			}
-			if sl := f.invariantSliceOnPath(e.X); sl != "" {
-				f.report(e.X.Pos(), "slicing %s takes its address and could break the element invariant on %s", src(e.X), sl)
-			}
-			if v := f.invariantVarOnPath(e.X); v != "" {
-				f.report(e.X.Pos(), "slicing %s takes its address and could break the invariant on %s", src(e.X), v)
+			if o, ok := f.invariantOnPath(e.X); ok {
+				f.report(e.X.Pos(), "slicing %s takes its address and could break the %s on %s", src(e.X), o.kind, o.name)
 			}
 		case *types.Pointer:
 			ptr = true
@@ -1991,7 +2093,7 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 	if lo == "" || hi == "" {
 		return ""
 	}
-	id := f.fresh(e.Pos(), 0, src(e))
+	id := f.fresh(e.Lbrack, 0, src(e))
 	ln := "len(" + id + ")"
 	if loVal, okLo := intConst(lo); okLo && loVal >= 0 {
 		if hiVal, okHi := intConst(hi); okHi {

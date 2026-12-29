@@ -174,7 +174,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 				t = f.coerceType(t, e.Args[0].Pos(), tup.At(i).Type(), to, nil)
 			}
 			if t == "" {
-				t = f.fresh(e.Args[0].Pos(), 500+i, "")
+				t = f.fresh(exprPos(e.Args[0]), 500+i, "")
 			}
 			out = append(out, t)
 		}
@@ -472,11 +472,14 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				continue
 			}
 			delete(f.st.env, m.v)
-			nt := f.fresh(e.Pos(), 500+i, m.v.Name())
+			nt := f.fresh(e.Lparen, 500+i, m.v.Name())
 			f.recordKind(nt, m.v.Type())
 			f.st.env[m.v] = nt
 			f.learnPureDefs(m.v.Type(), nt, e.Pos())
 		}
+	}
+	if fun != nil {
+		f.stdlibCallPre(e, fun, ops, &safe)
 	}
 	if !safe {
 		st := f.st
@@ -513,7 +516,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				if v := sig.Results().At(i); v.Name() != "" {
 					text = v.Name()
 				}
-				out[i] = f.fresh(e.Pos(), i, text)
+				out[i] = f.fresh(e.Lparen, i, text)
 			}
 			b = append(b, [2]string{ph(res, i), out[i]})
 		}
@@ -527,9 +530,14 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	}
 	for i := range out {
 		if out[i] != "" {
-			f.recordKind(out[i], sig.Results().At(i).Type())
-			f.learnPureDefs(sig.Results().At(i).Type(), out[i], e.Pos())
+			rt := sig.Results().At(i).Type()
+			f.recordKind(out[i], rt)
+			f.learnPureDefs(rt, out[i], e.Pos())
+			f.giveStructInvariants(rt, out[i], e.Pos())
 		}
+	}
+	if fun != nil {
+		f.stdlibCallPost(e, fun, ops, out)
 	}
 	if fun != nil && ops[0] != "" && len(out) == 1 && out[0] != "" {
 		switch funcKey(fun) {
@@ -547,7 +555,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			"context.WithTimeout", "context.WithTimeoutCause",
 			"context.WithDeadline", "context.WithDeadlineCause":
 			if out[1] == "" {
-				out[1] = f.fresh(e.Pos(), 1, "cancel")
+				out[1] = f.fresh(e.Lparen, 1, "cancel")
 			}
 			f.st.toks[mkTok(noRecoverTok, []term{out[1]})] = hold{}
 		}
@@ -561,7 +569,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			if v := sig.Results().At(rb.Result); v.Name() != "" {
 				text = v.Name()
 			}
-			out[rb.Result] = f.fresh(e.Pos(), rb.Result, text)
+			out[rb.Result] = f.fresh(e.Lparen, rb.Result, text)
 		}
 		f.recordKind(out[rb.Result], sig.Results().At(rb.Result).Type())
 		if rb.HasLo {
@@ -580,11 +588,109 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			if v := sig.Results().At(i); v.Name() != "" {
 				text = v.Name()
 			}
-			out[i] = f.fresh(e.Pos(), i, text)
+			out[i] = f.fresh(e.Lparen, i, text)
 		}
 		f.learn(ne(out[i], "nil"))
 	}
 	return out
+}
+
+func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, safe *bool) {
+	switch funcKey(fun) {
+	case "slices.Clone", "slices.Clip", "maps.Clone":
+		*safe = true
+	case "slices.Insert", "slices.Replace":
+		start := 2
+		if fun.Name() == "Replace" {
+			start = 3
+		}
+		if len(e.Args) >= 1 {
+			sliceTyp := f.info.TypeOf(e.Args[0])
+			if f.hasElemInvariants(sliceTyp) {
+				if e.Ellipsis.IsValid() && len(e.Args) == start+1 {
+					argTyp := f.info.TypeOf(e.Args[start])
+					if typeKey(argTyp) != typeKey(sliceTyp) {
+						f.report(e.Args[start].Pos(), "inserting %s into %s would bypass the element invariant", f.checker.str(argTyp), f.checker.str(sliceTyp))
+					}
+				} else {
+					for k := start; k < len(e.Args) && k+1 < len(ops); k++ {
+						f.checkElemInvariants(typeKey(sliceTyp), ops[k+1], e.Args[k].Pos(), f.checker.str(sliceTyp))
+					}
+				}
+			}
+		}
+	case "maps.Copy":
+		if len(e.Args) >= 2 {
+			dstTyp, srcTyp := f.info.TypeOf(e.Args[0]), f.info.TypeOf(e.Args[1])
+			if f.hasMapInvariants(dstTyp) && typeKey(srcTyp) != typeKey(dstTyp) {
+				f.report(e.Pos(), "copying %s into %s would bypass the map invariant", f.checker.str(srcTyp), f.checker.str(dstTyp))
+			}
+			if len(ops) > 1 && ops[1] != "" && f.st.entails(ne(ops[1], "nil")) {
+				*safe = true
+			}
+		}
+	}
+}
+
+func (f *fn) stdlibCallPost(e *ast.CallExpr, fun *types.Func, ops, out []term) {
+	if len(out) == 0 {
+		return
+	}
+	ensureOut0 := func() term {
+		if out[0] == "" {
+			out[0] = f.fresh(e.Lparen, 0, fun.Name())
+			if rt := f.info.TypeOf(e); rt != nil {
+				f.recordKind(out[0], rt)
+				f.learnPureDefs(rt, out[0], e.Pos())
+			}
+		}
+		return out[0]
+	}
+	switch funcKey(fun) {
+	case "slices.Clone", "slices.Clip":
+		if len(ops) > 1 && ops[1] != "" {
+			r := ensureOut0()
+			f.learn(eq("len("+r+")", "len("+ops[1]+")"))
+			if f.st.entails(ne(ops[1], "nil")) {
+				f.learn(ne(r, "nil"))
+			}
+		}
+	case "slices.Grow":
+		if len(ops) > 1 && ops[1] != "" {
+			r := ensureOut0()
+			f.learn(eq("len("+r+")", "len("+ops[1]+")"))
+		}
+	case "slices.Delete":
+		if len(ops) > 1 && ops[1] != "" {
+			r := ensureOut0()
+			f.learn(le("len("+r+")", "len("+ops[1]+")", 0))
+		}
+	case "slices.Concat":
+		if len(ops) > 1 {
+			r := ensureOut0()
+			for _, op := range ops[1:] {
+				if op != "" {
+					f.learn(le("len("+op+")", "len("+r+")", 0))
+				}
+			}
+		}
+	case "maps.Clone":
+		if len(ops) > 1 && ops[1] != "" {
+			r := ensureOut0()
+			if f.st.entails(ne(ops[1], "nil")) {
+				f.learn(ne(r, "nil"))
+			}
+		}
+	case "slices.Repeat":
+		if len(ops) > 2 && ops[1] != "" && ops[2] != "" {
+			r := ensureOut0()
+			if f.st.entails(eq(ops[2], zero)) || f.st.entails(eq("len("+ops[1]+")", zero)) {
+				f.learn(eq("len("+r+")", zero))
+			} else if f.st.entails(eq("len("+ops[1]+")", "c:1")) && f.st.entails(le(zero, ops[2], 0)) {
+				f.learn(eq("len("+r+")", ops[2]))
+			}
+		}
+	}
 }
 
 func embeddedFieldType(typ types.Type, idx []int) types.Type {
@@ -843,6 +949,7 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	f.channelType(e.Pos(), from, to)
 	if !f.info.Types[e.Args[0]].IsNil() {
 		f.sliceType(e.Pos(), from, to)
+		f.mapType(e.Pos(), from, to)
 	}
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, e.Pos())
@@ -904,7 +1011,7 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 				}
 			}
 			if isPtrToArr {
-				id := f.fresh(e.Pos(), 0, src(e))
+				id := f.fresh(e.Lparen, 0, src(e))
 				if arr.Len() > 0 {
 					f.learn(ne(id, "nil"))
 				}
@@ -920,12 +1027,12 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 		return t
 	}
 	if isStringType(to) && isByteSlice(from) || isByteSlice(to) && isStringType(from) {
-		id := f.fresh(e.Pos(), 0, src(e))
+		id := f.fresh(e.Lparen, 0, src(e))
 		if t != "" {
 			f.learn(eq("len("+id+")", "len("+t+")"))
 			if tv := f.info.Types[e.Args[0]]; tv.Value != nil && tv.Value.Kind() == constant.String {
 				f.learn(eq("len("+id+")", intTerm(int64(len(constant.StringVal(tv.Value))))))
-			} else if s, ok := strings.CutPrefix(f.st.theory().norm(t), "c:\""); ok {
+			} else if s, ok := strings.CutPrefix(f.st.theory().norm(t), "c:String\""); ok {
 				if unq, err := strconv.Unquote("\"" + s); err == nil {
 					f.learn(eq("len("+id+")", intTerm(int64(len(unq)))))
 				}
@@ -936,7 +1043,7 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	if fb, ok1 := under(from).(*types.Basic); ok1 && fb.Info()&types.IsInteger != 0 {
 		if tb, ok2 := under(to).(*types.Basic); ok2 && tb.Info()&types.IsInteger != 0 {
 			if t != "" && intFits(fb.Kind(), tb.Kind(), f.st.entails(le(zero, t, 0))) {
-				id := f.fresh(e.Pos(), 0, src(e))
+				id := f.fresh(e.Lparen, 0, src(e))
 				f.recordKind(id, to)
 				f.learn(eq(id, t))
 				f.learnTypeBounds(id, to)
@@ -946,7 +1053,7 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 			tLo, tHi, tHasLo, tHasHi := typeIntBounds(to)
 			preserveFrom := (fHasLo || fHasHi) && intFits(fb.Kind(), tb.Kind(), fHasLo && fLo >= 0)
 			if preserveFrom || tHasLo || tHasHi {
-				id := f.fresh(e.Pos(), 0, src(e))
+				id := f.fresh(e.Lparen, 0, src(e))
 				f.recordKind(id, to)
 				if preserveFrom {
 					if fHasLo {
@@ -1088,7 +1195,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 	case "min", "max":
 		if b, ok := under(f.info.TypeOf(e)).(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
-			id := f.fresh(e.Pos(), 0, src(e))
+			id := f.fresh(e.Lparen, 0, src(e))
 			f.recordKind(id, f.info.TypeOf(e))
 			allNonNeg := len(ops) > 0
 			for _, op := range ops {
@@ -1117,7 +1224,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			}
 		}
 		if len(ops) >= 1 && ops[0] != "" {
-			id := f.fresh(e.Pos(), 0, src(e))
+			id := f.fresh(e.Lparen, 0, src(e))
 			f.dataOf[id] = ops[0]
 			return id
 		}
@@ -1156,7 +1263,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		if !safe {
 			f.mayPanic(e.Pos(), name)
 		}
-		id := f.fresh(e.Pos(), 0, src(e))
+		id := f.fresh(e.Lparen, 0, src(e))
 		if len(ops) >= 2 && ops[1] != "" {
 			f.learn(le("len("+id+")", ops[1], 0))
 			f.learn(le(ops[1], "len("+id+")", 0))
@@ -1165,7 +1272,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 	case "cap", "print", "println", "recover", "real", "imag", "complex",
 		"Sizeof", "Offsetof", "Alignof", "Add":
 	case "new":
-		id := f.fresh(e.Pos(), 0, src(e))
+		id := f.fresh(e.Lparen, 0, src(e))
 		f.learn(ne(id, "nil"))
 		if t := f.info.TypeOf(e.Args[0]); f.info.Types[e.Args[0]].IsType() {
 			if st, ok := t.Underlying().(*types.Struct); ok {
@@ -1213,7 +1320,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		if !safe {
 			f.mayPanic(e.Pos(), "make with a variable size")
 		}
-		id := f.fresh(e.Pos(), 0, src(e))
+		id := f.fresh(e.Lparen, 0, src(e))
 		f.learn(ne(id, "nil"))
 		if sl, ok := under(f.info.TypeOf(e)).(*types.Slice); ok {
 			if f.hasNewReq(sl.Elem()) {

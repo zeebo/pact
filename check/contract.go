@@ -1665,6 +1665,77 @@ func (c *checker) refines(impl, spec *Contract) string {
 		return m
 	}
 	im, sp := set(impl), set(spec)
+	stateWith := func(init []Atom, clauses []Clause, verbs ...string) *state {
+		st := newState()
+		for _, a := range init {
+			st.learn(a)
+		}
+		if st.dead() {
+			return st
+		}
+		for {
+			changed := false
+			for _, cl := range clauses {
+				if !slices.Contains(verbs, cl.Verb) {
+					continue
+				}
+				ok := true
+				for _, cond := range cl.If {
+					if !st.entails(cond) {
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					continue
+				}
+				for _, a := range cl.A {
+					if len(a.Cmp) == 1 {
+						if !st.entails(a.Cmp[0]) {
+							st.learn(a.Cmp[0])
+							changed = true
+						}
+					} else if a.Token != "" && c.kind(a.Token) == Fact && !c.abstract(a.Token) {
+						t := mkTok(a.Token, a.Args)
+						if _, have := st.find(t); !have {
+							st.toks[t] = hold{}
+							changed = true
+						}
+					}
+				}
+			}
+			if !changed || st.dead() {
+				break
+			}
+		}
+		return st
+	}
+	entailsAssert := func(st *state, a Assert) bool {
+		if st.dead() {
+			return true
+		}
+		if len(a.Or) > 0 {
+			for _, o := range a.Or {
+				if len(o.Cmp) == 1 && st.entails(o.Cmp[0]) {
+					return true
+				}
+				if o.Token != "" && c.kind(o.Token) == Fact {
+					if u, ok := st.find(mkTok(o.Token, o.Args)); ok && st.toks[u].certain() {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if len(a.Cmp) == 1 {
+			return st.entails(a.Cmp[0])
+		}
+		if a.Token != "" && c.kind(a.Token) == Fact {
+			u, ok := st.find(mkTok(a.Token, a.Args))
+			return ok && st.toks[u].certain()
+		}
+		return false
+	}
 	for _, k := range sortedKeys(im, func(k item) string { return k.verb + k.s }) {
 		e := im[k]
 		a := e.a
@@ -1676,6 +1747,21 @@ func (c *checker) refines(impl, spec *Contract) string {
 			if c.hasMust(a) {
 				return "provides " + c.show(a) + ", which nobody would know to give up"
 			}
+		case "requires", "borrows":
+			if len(a.Cmp) == 1 || (a.Token != "" && c.kind(a.Token) == Fact) || len(a.Or) > 0 {
+				st := stateWith(e.cond, spec.Clauses, "requires", "borrows")
+				if entailsAssert(st, a) {
+					continue
+				}
+			}
+			if full, ok := strings.CutPrefix(a.Token, readPrefix); ok {
+				aFull := a
+				aFull.Token = full
+				if _, ok := sp[item{k.verb, assertCondKey(aFull, e.cond)}]; ok {
+					continue // the full permit is more than enough
+				}
+			}
+			return k.verb + " " + c.show(a) + ", which isn't promised here"
 		default:
 			if full, ok := strings.CutPrefix(a.Token, readPrefix); ok {
 				aFull := a
@@ -1696,6 +1782,23 @@ func (c *checker) refines(impl, spec *Contract) string {
 		if k.verb == "provides" || k.verb == "always" {
 			if _, ok := im[item{"always", k.s}]; ok {
 				continue
+			}
+			if len(a.Cmp) == 1 || (a.Token != "" && c.kind(a.Token) == Fact) || len(a.Or) > 0 {
+				verbs := []string{"always"}
+				if k.verb == "provides" {
+					verbs = append(verbs, "provides")
+				}
+				var combined []Clause
+				for _, cl := range spec.Clauses {
+					if cl.Verb == "requires" || cl.Verb == "borrows" {
+						combined = append(combined, cl)
+					}
+				}
+				combined = append(combined, impl.Clauses...)
+				st := stateWith(e.cond, combined, append(verbs, "requires", "borrows")...)
+				if entailsAssert(st, a) {
+					continue
+				}
 			}
 			return "doesn't provide " + c.show(a)
 		}

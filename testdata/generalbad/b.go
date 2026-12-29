@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"maps"
 	"math/bits"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"unsafe"
@@ -1792,10 +1794,10 @@ var _ badStepIface = (*badStepImpl)(nil) // want "badStepImpl can't be used as b
 
 // ---- slice element invariant & loop overflow negative tests ----
 
-//pact:invariant v > 0 // want "invariant on a type is only for struct or slice types"
+//pact:invariant v > 0 // want "invariant on a type is only for struct, slice, or map types"
 type badInvNotSlice int
 
-//pact:invariant a > 0 && b > 0 // want "invariant on badStructTwoFields can only name one field"
+//pact:invariant a > 0 && b > 0 // want "invariant on badStructTwoFields names multiple fields, so a must be marked //pact:const"
 type badStructTwoFields struct {
 	a, b int
 }
@@ -1970,12 +1972,12 @@ func badLocalVarInvariants(cond bool, r invRoot) {
 	w := 1
 	_ = w
 
-	//pact:invariant a > 0 // want "invariant inside a function must be on a single-variable var or := declaration"
+	//pact:invariant a > 0 // want "invariant inside a function must be on a single-variable var, := declaration, or for loop"
 	a, b := 1, 2
 	_ = a
 	_ = b
 
-	//pact:invariant InvValidRoot(r) // want "invariant inside a function must be on a single-variable var or := declaration"
+	//pact:invariant InvValidRoot(r) // want "invariant inside a function must be on a single-variable var, := declaration, or for loop"
 	_ = r
 }
 
@@ -2070,4 +2072,161 @@ func badPersistTokenRule() {
 	tooHigh := badPersistToken{gen: 11}
 	//pact:assert BadPersisted(tooHigh) // want "assert BadPersisted"
 	_, _ = hi, tooHigh
+}
+
+// ---- semantic refines negative tests ----
+
+type badRefineSpec interface {
+	//pact:requires x > 0
+	//pact:provides result0 > 0
+	Work(x int) int
+}
+
+type badRefineStrongReq struct{}
+
+//pact:requires x > 10
+//pact:provides result0 > 0
+func (badRefineStrongReq) Work(x int) int { return x }
+
+type badRefineWeakProv struct{}
+
+//pact:requires x > 0
+//pact:provides result0 >= 0
+func (badRefineWeakProv) Work(x int) int { return x }
+
+var _ badRefineSpec = badRefineStrongReq{} // want "badRefineStrongReq can't be used as badRefineSpec: method Work requires 10 < arg0"
+var _ badRefineSpec = badRefineWeakProv{}  // want "badRefineWeakProv can't be used as badRefineSpec: method Work doesn't provide 0 < result0"
+
+// ---- multi-field const struct invariant negative tests ----
+
+//pact:invariant lo < hi
+type badStrictSpan struct {
+	//pact:const
+	lo int
+	//pact:const
+	hi int
+}
+
+func useBadMultiFieldStructInv() {
+	var z badStrictSpan // want "invariant on badStrictSpan requires"
+	_ = z
+	_ = badStrictSpan{lo: 5, hi: 2} // want "invariant on badStrictSpan requires"
+	s := badStrictSpan{lo: 1, hi: 5}
+	s.lo = 10 // want "s.lo is const"
+	_ = s
+}
+
+// ---- named map invariant negative tests ----
+
+//pact:invariant len(k) > 0 && v > 0
+type badPosMap map[string]int
+
+func useBadMapInvariants(m badPosMap, raw map[string]int, k string) {
+	_ = badPosMap{"": 1}         // want "map invariant on badPosMap requires"
+	_ = badPosMap{"a": 0}        // want "map invariant on badPosMap requires"
+	m[""] = 1                    // want "map invariant on m.* requires"
+	m["a"] = 0                   // want "map invariant on m.* requires"
+	m["a"] += 1                  // want "map invariant on m.* requires"
+	_ = badPosMap(raw)           // want "converting map.string.int to badPosMap would bypass the map invariant"
+	var plain map[string]int = m // want "converting badPosMap to map.string.int would lose track of the map invariant"
+	_ = plain
+	maps.Copy(m, raw) // want "copying map.string.int into badPosMap would bypass the map invariant"
+	v := m[k]
+	//pact:assert v > 0 // want "assert 0 < v"
+	_ = v
+}
+
+// ---- stdlib slices/maps negative tests ----
+
+//pact:invariant v > 0
+type badStdPosSlice []int
+
+func useBadStdlibSlices(s badStdPosSlice, raw []int) {
+	_ = slices.Insert(s, 0, 0)          // want "element invariant on badStdPosSlice requires"
+	_ = slices.Insert(s, 0, raw...)     // want "inserting ..int into badStdPosSlice would bypass the element invariant"
+	_ = slices.Replace(s, 0, 0, -1)     // want "element invariant on badStdPosSlice requires"
+	_ = slices.Replace(s, 0, 0, raw...) // want "inserting ..int into badStdPosSlice would bypass the element invariant"
+}
+
+//pact:nopanic
+func badMapsCopyNil(dst, src map[string]int) {
+	maps.Copy(dst, src) // want "badMapsCopyNil is nopanic, but maps.Copy may panic"
+}
+
+// ---- rule cycle negative test ----
+
+//pact:fact BadCycleA(x int)
+//pact:fact BadCycleB(x int)
+//pact:rule (x int) BadCycleA(x) gives BadCycleB(x)
+//pact:rule (x int) BadCycleB(x) gives BadCycleA(x)
+
+func useBadRuleCycle(x int) {
+	//pact:assert BadCycleA(x) // want "assert BadCycleA"
+}
+
+// ---- loop invariant negative tests ----
+
+func useBadLoopInvariants(n int, m *Spin) {
+	x := -1
+	//pact:invariant x >= 0 // want "loop invariant on loop entry requires"
+	for i := 0; i < n; i++ {
+		x = 1
+	}
+	_ = x
+
+	y := 0
+	//pact:invariant y >= 0 // want "loop invariant after loop iteration requires"
+	for i := 0; i < n; i++ {
+		y--
+	}
+
+	//pact:invariant Inside(m) // want "an invariant can only hold facts and comparisons, not the permit"
+	for i := 0; i < n; i++ {
+		_ = i
+	}
+
+	//pact:assume invariant n >= 0 // want "invariant can't be assumed"
+	for i := 0; i < n; i++ {
+		_ = i
+	}
+}
+
+// ---- expression fresh-id collision regressions ----
+
+//pact:permit FreshPerm(x int)
+
+func freshMaybeErr() error { return nil }
+
+//pact:requires FreshPerm(x)
+func freshConsume(x int) {}
+
+func badExprFreshNoCollision(x int) {
+	learned := freshMaybeErr() == nil
+	if learned {
+		freshConsume(x) // want "freshConsume requires FreshPerm.x., which isn't established here"
+	}
+}
+
+//pact:requires FreshPerm(x)
+func badExprFreshDoubleConsume(x int) {
+	learned := freshMaybeErr() == nil
+	if learned {
+		freshConsume(x)
+		freshConsume(x) // want "freshConsume requires FreshPerm.x., which isn't established here"
+	}
+}
+
+func badSliceFreshNoCollision(s []int, x int) {
+	if len(s) > 1 {
+		sub := slices.Clone(s)[1:]
+		_ = sub
+		freshConsume(x) // want "freshConsume requires FreshPerm.x., which isn't established here"
+	}
+}
+
+func badStringConvEqFreshNoCollision(b []byte, x int) {
+	empty := string(b) == ""
+	if empty {
+		freshConsume(x) // want "freshConsume requires FreshPerm.x., which isn't established here"
+	}
 }

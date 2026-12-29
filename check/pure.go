@@ -35,8 +35,8 @@ func (c *checker) invariant(n *types.Named, v *types.Var, d directive) {
 	}
 }
 
-// typeInvariant compiles one //pact:invariant directive on a named struct or
-// slice type n.
+// typeInvariant compiles one //pact:invariant directive on a named struct,
+// slice, or map type n.
 func (c *checker) typeInvariant(n *types.Named, d directive) {
 	tk := typeKey(n)
 	switch u := n.Underlying().(type) {
@@ -58,22 +58,43 @@ func (c *checker) typeInvariant(n *types.Named, d directive) {
 		if c.reading != "" {
 			c.sideElemInvariants[tk] = true
 		}
+	case *types.Map:
+		if tk == "" {
+			c.errorf(d.pos, "invariant on type %s needs a package-level map type", n.Obj().Name())
+			return
+		}
+		inv, ok := c.compileInvariant(tk, d, func(name string) (symbol, error) {
+			switch name {
+			case "k":
+				return symbol{t: keyPH, typ: u.Key()}, nil
+			case "v":
+				return symbol{t: valuePH, typ: u.Elem()}, nil
+			}
+			return symbol{}, fmt.Errorf("unknown name %s (a map invariant on %s can only name k or v)", name, n.Obj().Name())
+		})
+		if !ok {
+			return
+		}
+		c.addMapInvariant(inv)
+		if c.reading != "" {
+			c.sideMapInvariants[tk] = true
+		}
 	case *types.Struct:
 		if tk == "" {
 			c.errorf(d.pos, "invariant on type %s needs a package-level struct type", n.Obj().Name())
 			return
 		}
-		var found, second *types.Var
-		inv, ok := c.compileInvariant("", d, func(name string) (symbol, error) {
+		var fields []*types.Var
+		seenField := map[*types.Var]bool{}
+		inv, ok := c.compileInvariant(tk, d, func(name string) (symbol, error) {
 			for i := range u.NumFields() {
 				fd := u.Field(i)
 				if fd.Name() == name {
-					if found == nil {
-						found = fd
-					} else if found != fd && second == nil {
-						second = fd
+					if !seenField[fd] {
+						seenField[fd] = true
+						fields = append(fields, fd)
 					}
-					return symbol{t: valuePH, typ: fd.Type()}, nil
+					return symbol{t: valuePH + "." + fd.Name(), typ: fd.Type()}, nil
 				}
 			}
 			return symbol{}, fmt.Errorf("unknown name %s (an invariant on %s can only name a field of %s)", name, n.Obj().Name(), n.Obj().Name())
@@ -81,22 +102,40 @@ func (c *checker) typeInvariant(n *types.Named, d directive) {
 		if !ok {
 			return
 		}
-		if second != nil {
-			c.errorf(d.pos, "invariant on %s can only name one field (found %s and %s)", n.Obj().Name(), found.Name(), second.Name())
-			return
-		}
-		if found == nil {
+		if len(fields) == 0 {
 			c.errorf(d.pos, "invariant on %s must name a field of %s", n.Obj().Name(), n.Obj().Name())
 			return
 		}
-		fk := fieldKey(n, found)
-		inv.Field = fk
-		c.addInvariant(inv)
+		if len(fields) == 1 {
+			fd := fields[0]
+			fk := fieldKey(n, fd)
+			single, ok := c.compileInvariant(fk, d, func(name string) (symbol, error) {
+				if name == fd.Name() {
+					return symbol{t: valuePH, typ: fd.Type()}, nil
+				}
+				return symbol{}, fmt.Errorf("unknown name %s", name)
+			})
+			if !ok {
+				return
+			}
+			c.addInvariant(single)
+			if c.reading != "" {
+				c.sideInvariants[fk] = true
+			}
+			return
+		}
+		for _, fd := range fields {
+			if !c.consts[fieldKey(n, fd)] {
+				c.errorf(d.pos, "invariant on %s names multiple fields, so %s must be marked //pact:const", n.Obj().Name(), fd.Name())
+				return
+			}
+		}
+		c.addStructInvariant(inv)
 		if c.reading != "" {
-			c.sideInvariants[fk] = true
+			c.sideStructInvariants[tk] = true
 		}
 	default:
-		c.errorf(d.pos, "invariant on a type is only for struct or slice types")
+		c.errorf(d.pos, "invariant on a type is only for struct, slice, or map types")
 	}
 }
 
@@ -153,10 +192,34 @@ func (c *checker) collectBodyDecls() {
 	badPos := func(d directive) {
 		markDone(d)
 		if d.verb == "invariant" {
-			c.errorf(d.pos, "invariant inside a function must be on a single-variable var or := declaration")
+			c.errorf(d.pos, "invariant inside a function must be on a single-variable var, := declaration, or for loop")
 		} else {
 			c.errorf(d.pos, "//pact:%s inside a function must be on a function literal", d.verb)
 		}
+	}
+
+	loopStmt := func(s ast.Stmt) ast.Stmt {
+		for {
+			if ls, ok := s.(*ast.LabeledStmt); ok {
+				s = ls.Stmt
+				continue
+			}
+			break
+		}
+		switch s.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			return s
+		}
+		return nil
+	}
+
+	attachInvToLoop := func(lp ast.Stmt, d directive) {
+		markDone(d)
+		if d.assume {
+			c.errorf(d.pos, "invariant can't be assumed")
+			return
+		}
+		c.loopInvs[lp] = append(c.loopInvs[lp], d)
 	}
 
 	attachInvToVar := func(v *types.Var, d directive) {
@@ -236,6 +299,12 @@ func (c *checker) collectBodyDecls() {
 	}
 
 	attachToStmt := func(s ast.Stmt, d directive) {
+		if d.verb == "invariant" {
+			if lp := loopStmt(s); lp != nil {
+				attachInvToLoop(lp, d)
+				return
+			}
+		}
 		v, lit := stmtVar(s)
 		if d.verb == "invariant" {
 			if v == nil {
@@ -321,6 +390,18 @@ func (c *checker) collectBodyDecls() {
 					}
 					attachLitDir(n, d)
 				}
+			case *ast.LabeledStmt:
+				if lp := loopStmt(n.Stmt); lp != nil {
+					lo, _ := slices.BinarySearchFunc(bodyDirs, n.Colon+1, func(d directive, p token.Pos) int {
+						return int(d.pos - p)
+					})
+					for idx := lo; idx < len(bodyDirs) && bodyDirs[idx].pos < n.Stmt.Pos(); idx++ {
+						d := bodyDirs[idx]
+						if !handled[d.pos] && d.verb == "invariant" {
+							attachInvToLoop(lp, d)
+						}
+					}
+				}
 			case *ast.AssignStmt:
 				if v, lit := stmtVar(n); v != nil && lit != nil {
 					c.litVar[lit] = v
@@ -376,6 +457,9 @@ func (c *checker) collectBodyDecls() {
 		}
 	}
 	for _, ds := range c.litDirs {
+		slices.SortFunc(ds, func(a, b directive) int { return int(a.pos - b.pos) })
+	}
+	for _, ds := range c.loopInvs {
 		slices.SortFunc(ds, func(a, b directive) int { return int(a.pos - b.pos) })
 	}
 }
@@ -1224,7 +1308,7 @@ func (c *checker) evalZeroPure(fd *ast.FuncDecl, fn *types.Func, recv *types.Var
 // in this package that has invariants and marks those whose zero value fails an
 // invariant.
 func (c *checker) computeZeroUnsafeInvariants() {
-	if len(c.invariants) == 0 && len(c.elemInvariants) == 0 {
+	if len(c.invariants) == 0 && len(c.structInvariants) == 0 && len(c.elemInvariants) == 0 {
 		return
 	}
 	for _, file := range c.files {
@@ -1257,6 +1341,14 @@ func (c *checker) computeZeroUnsafeInvariants() {
 								if c.reading != "" {
 									c.sideZeroUnsafeInv[tk] = true
 								}
+							}
+						}
+					}
+					for _, inv := range c.structInvariants[tk] {
+						if !c.zeroSatisfiesInvariant(n, inv) {
+							c.zeroUnsafeInv[tk] = true
+							if c.reading != "" {
+								c.sideZeroUnsafeInv[tk] = true
 							}
 						}
 					}
@@ -1335,12 +1427,15 @@ func (c *checker) zeroSatisfiesInvariant(fieldType types.Type, inv Invariant) bo
 }
 
 func (c *checker) typeHasInvariants(t types.Type) bool {
-	if len(c.invariants) == 0 || t == nil || isPtr(t) {
+	if (len(c.invariants) == 0 && len(c.structInvariants) == 0) || t == nil || isPtr(t) {
 		return false
 	}
 	st, ok := t.Underlying().(*types.Struct)
 	if !ok {
 		return false
+	}
+	if len(c.structInvariants[typeKey(t)]) > 0 {
+		return true
 	}
 	for fd := range st.Fields() {
 		if len(c.invariants[fieldKey(t, fd)]) > 0 {
@@ -1493,13 +1588,58 @@ func (f *fn) giveVarInvariants(v *types.Var, val term, pos token.Pos) {
 	f.giveInvariants(f.varInvariants[v], val, pos)
 }
 
+func (f *fn) giveStructInvariants(t types.Type, val term, pos token.Pos) {
+	if len(f.structInvariants) == 0 || t == nil || val == "" {
+		return
+	}
+	if p, ok := t.Underlying().(*types.Pointer); ok {
+		invs := f.structInvariants[typeKey(p.Elem())]
+		if len(invs) == 0 {
+			return
+		}
+		f.giveBoundInvariants(invs, binding{{valuePH, val}}, []Atom{ne(val, "nil")}, pos)
+		return
+	}
+	f.giveInvariants(f.structInvariants[typeKey(t)], val, pos)
+}
+
+func (f *fn) giveMapInvariants(tk string, key, val term, guard []Atom, pos token.Pos) {
+	invs := f.mapInvariants[tk]
+	if len(invs) == 0 {
+		return
+	}
+	b := binding{}
+	if key != "" {
+		b = append(b, [2]string{keyPH, key})
+	}
+	if val != "" {
+		b = append(b, [2]string{valuePH, val})
+	}
+	for _, inv := range invs {
+		cond := append(slices.Clone(guard), b.atoms(inv.If)...)
+		if slices.ContainsFunc(cond, func(a Atom) bool { return strings.Contains(a.A+a.B, keyPH) || strings.Contains(a.A+a.B, valuePH) }) {
+			continue
+		}
+		for _, a := range inv.A {
+			ba := b.assert(a)
+			if strings.Contains(assertCondKey(ba, nil), keyPH) || strings.Contains(assertCondKey(ba, nil), valuePH) {
+				continue
+			}
+			f.give(ba, cond, pos)
+		}
+	}
+}
+
 func (f *fn) giveInvariants(invs []Invariant, val term, pos token.Pos) {
 	if len(invs) == 0 || val == "" {
 		return
 	}
-	b := binding{{valuePH, val}}
+	f.giveBoundInvariants(invs, binding{{valuePH, val}}, nil, pos)
+}
+
+func (f *fn) giveBoundInvariants(invs []Invariant, b binding, guard []Atom, pos token.Pos) {
 	for _, inv := range invs {
-		cond := b.atoms(inv.If)
+		cond := append(slices.Clone(guard), b.atoms(inv.If)...)
 		for _, a := range inv.A {
 			f.give(b.assert(a), cond, pos)
 		}
@@ -1510,8 +1650,26 @@ func (f *fn) checkFieldInvariants(fk string, val term, pos token.Pos, label stri
 	f.checkInvariants(f.invariants[fk], val, pos, "invariant", label)
 }
 
+func (f *fn) checkStructInvariants(tk string, val term, pos token.Pos, label string) bool {
+	return f.checkInvariants(f.structInvariants[tk], val, pos, "invariant", label)
+}
+
 func (f *fn) checkElemInvariants(tk string, val term, pos token.Pos, label string) {
 	f.checkInvariants(f.elemInvariants[tk], val, pos, "element invariant", label)
+}
+
+func (f *fn) checkMapInvariants(tk string, key, val term, pos token.Pos, label string) {
+	invs := f.mapInvariants[tk]
+	if len(invs) == 0 {
+		return
+	}
+	if key == "" {
+		key = f.fresh(pos, 601, label+" key")
+	}
+	if val == "" {
+		val = f.fresh(pos, 600, label)
+	}
+	f.checkBoundInvariants(invs, binding{{keyPH, key}, {valuePH, val}}, pos, "map invariant", label)
 }
 
 func (f *fn) checkVarInvariants(v *types.Var, val term, pos token.Pos) bool {
@@ -1522,11 +1680,17 @@ func (f *fn) checkInvariants(invs []Invariant, val term, pos token.Pos, kind, la
 	if len(invs) == 0 {
 		return true
 	}
-	ok := true
 	if val == "" {
 		val = f.fresh(pos, 600, label)
 	}
-	b := binding{{valuePH, val}}
+	return f.checkBoundInvariants(invs, binding{{valuePH, val}}, pos, kind, label)
+}
+
+func (f *fn) checkBoundInvariants(invs []Invariant, b binding, pos token.Pos, kind, label string) bool {
+	if len(invs) == 0 {
+		return true
+	}
+	ok := true
 	for _, inv := range invs {
 		conds := b.atoms(inv.If)
 		skip := false
@@ -1545,12 +1709,20 @@ func (f *fn) checkInvariants(invs []Invariant, val term, pos token.Pos, kind, la
 			f.learn(c)
 		}
 		if !f.st.dead() {
-			who := kind + " on " + label + " requires"
+			who := kind + " requires"
+			if label != "" {
+				who = kind + " on " + label + " requires"
+			}
 			if len(inv.If) > 0 {
 				var parts []string
 				for _, c := range inv.If {
 					parts = append(parts, showAtom(c, func(t term) string {
-						return plainTerm(strings.ReplaceAll(t, valuePH, label))
+						if label != "" {
+							t = strings.ReplaceAll(t, valuePH, label)
+							t = strings.ReplaceAll(t, keyPH, "k")
+							return plainTerm(t)
+						}
+						return f.describe(t)
 					}))
 				}
 				who = "when " + strings.Join(parts, " && ") + ", " + who
@@ -1594,39 +1766,16 @@ func (f *fn) hasElemInvariants(t types.Type) bool {
 	return ok && len(f.elemInvariants[typeKey(t)]) > 0
 }
 
-// invariantSliceOnPath reports the name of a slice type with an element
-// invariant if e refers to an element (or a by-value subfield / array element
-// of an element) of that slice.
-func (f *fn) invariantSliceOnPath(e ast.Expr) string {
-	if len(f.elemInvariants) == 0 || e == nil {
-		return ""
+func (f *fn) hasMapInvariants(t types.Type) bool {
+	if len(f.mapInvariants) == 0 || t == nil || isPtr(t) {
+		return false
 	}
-	switch x := ast.Unparen(e).(type) {
-	case *ast.IndexExpr:
-		xt := f.info.TypeOf(x.X)
-		if xt == nil {
-			return ""
-		}
-		if _, ok := under(xt).(*types.Slice); ok && !isPtr(xt) && len(f.elemInvariants[typeKey(xt)]) > 0 {
-			return f.checker.str(xt)
-		}
-		if _, ok := under(xt).(*types.Array); ok {
-			return f.invariantSliceOnPath(x.X)
-		}
-	case *ast.SelectorExpr:
-		s := f.info.Selections[x]
-		if s == nil || s.Kind() != types.FieldVal {
-			return ""
-		}
-		if !isPtr(s.Recv()) {
-			return f.invariantSliceOnPath(x.X)
-		}
-	}
-	return ""
+	_, ok := t.Underlying().(*types.Map)
+	return ok && len(f.mapInvariants[typeKey(t)]) > 0
 }
 
 func (f *fn) checkZeroInvariants(t types.Type, pos token.Pos) {
-	if len(f.invariants) == 0 || t == nil || isPtr(t) {
+	if (len(f.invariants) == 0 && len(f.structInvariants) == 0) || t == nil || isPtr(t) {
 		return
 	}
 	st, ok := t.Underlying().(*types.Struct)
@@ -1646,10 +1795,18 @@ func (f *fn) checkZeroInvariants(t types.Type, pos token.Pos) {
 		f.checkFieldInvariants(fk, v, pos, f.checker.str(t)+"."+fd.Name())
 		f.st = saved
 	}
+	if tk := typeKey(t); len(f.structInvariants[tk]) > 0 {
+		saved := f.st
+		f.st = saved.clone()
+		v := f.zeroTypeValue(t, pos, 450, f.checker.str(t)+"{}")
+		f.learnZeroFacts(t, v, pos)
+		f.checkStructInvariants(tk, v, pos, f.checker.str(t))
+		f.st = saved
+	}
 }
 
 func (f *fn) checkConvertedInvariants(t types.Type, val term, pos token.Pos) {
-	if len(f.invariants) == 0 || t == nil || isPtr(t) {
+	if (len(f.invariants) == 0 && len(f.structInvariants) == 0) || t == nil || isPtr(t) {
 		return
 	}
 	st, ok := t.Underlying().(*types.Struct)
@@ -1668,23 +1825,45 @@ func (f *fn) checkConvertedInvariants(t types.Type, val term, pos token.Pos) {
 		}
 		f.checkFieldInvariants(fk, fv, pos, f.checker.str(t)+"."+fd.Name())
 	}
+	if tk := typeKey(t); len(f.structInvariants[tk]) > 0 {
+		f.checkStructInvariants(tk, val, pos, f.checker.str(t))
+	}
 }
 
-// invariantFieldOnPath reports the name of a field with an invariant if e
-// refers to that field or a by-value subfield / array element of it.
-func (f *fn) invariantFieldOnPath(e ast.Expr) string {
-	if len(f.invariants) == 0 || e == nil {
-		return ""
+type invOwner struct {
+	kind  string // "invariant" or "element invariant"
+	name  string // field/var/struct name or slice type name
+	whole string // "assign <whole> as a whole"
+}
+
+// invariantOnPath reports whether e refers to (or is a by-value subfield /
+// array element of) a variable, struct field, struct const invariant, or slice
+// element with an invariant.
+func (f *fn) invariantOnPath(e ast.Expr) (invOwner, bool) {
+	if e == nil || (len(f.invariants) == 0 && len(f.structInvariants) == 0 && len(f.elemInvariants) == 0 && len(f.varInvariants) == 0) {
+		return invOwner{}, false
 	}
 	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		if v, ok := f.info.ObjectOf(x).(*types.Var); ok && len(f.varInvariants[v]) > 0 {
+			return invOwner{"invariant", v.Name(), v.Name()}, true
+		}
 	case *ast.IndexExpr:
-		if _, ok := under(f.info.TypeOf(x.X)).(*types.Array); ok {
-			return f.invariantFieldOnPath(x.X)
+		xt := f.info.TypeOf(x.X)
+		if xt == nil {
+			return invOwner{}, false
+		}
+		if _, ok := under(xt).(*types.Slice); ok && !isPtr(xt) && len(f.elemInvariants[typeKey(xt)]) > 0 {
+			s := f.checker.str(xt)
+			return invOwner{"element invariant", s, "the element"}, true
+		}
+		if _, ok := under(xt).(*types.Array); ok {
+			return f.invariantOnPath(x.X)
 		}
 	case *ast.SelectorExpr:
 		s := f.info.Selections[x]
 		if s == nil || s.Kind() != types.FieldVal {
-			return ""
+			return invOwner{}, false
 		}
 		cur := s.Recv()
 		idx := s.Index()
@@ -1700,40 +1879,17 @@ func (f *fn) invariantFieldOnPath(e ast.Expr) string {
 			last := i == len(idx)-1
 			_, isInline := fd.Type().Underlying().(*types.Struct)
 			if len(f.invariants[fieldKey(cur, fd)]) > 0 && (last || isInline) {
-				return fd.Name()
+				return invOwner{"invariant", fd.Name(), fd.Name()}, true
+			}
+			if len(f.structInvariants[typeKey(cur)]) > 0 && f.consts[fieldKey(cur, fd)] && (last || isInline) {
+				sn := f.checker.str(cur)
+				return invOwner{"invariant", sn, sn}, true
 			}
 			cur = fd.Type()
 		}
 		if !isPtr(s.Recv()) {
-			return f.invariantFieldOnPath(x.X)
+			return f.invariantOnPath(x.X)
 		}
 	}
-	return ""
-}
-
-// invariantVarOnPath reports the name of a local variable with an invariant if
-// e refers to that variable or a by-value subfield / array element of it.
-func (f *fn) invariantVarOnPath(e ast.Expr) string {
-	if len(f.varInvariants) == 0 || e == nil {
-		return ""
-	}
-	switch x := ast.Unparen(e).(type) {
-	case *ast.Ident:
-		if v, ok := f.info.ObjectOf(x).(*types.Var); ok && len(f.varInvariants[v]) > 0 {
-			return v.Name()
-		}
-	case *ast.IndexExpr:
-		if _, ok := under(f.info.TypeOf(x.X)).(*types.Array); ok {
-			return f.invariantVarOnPath(x.X)
-		}
-	case *ast.SelectorExpr:
-		s := f.info.Selections[x]
-		if s == nil || s.Kind() != types.FieldVal {
-			return ""
-		}
-		if !isPtr(s.Recv()) {
-			return f.invariantVarOnPath(x.X)
-		}
-	}
-	return ""
+	return invOwner{}, false
 }

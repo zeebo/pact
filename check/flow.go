@@ -35,35 +35,36 @@ type fn struct {
 	inlined         map[*ast.FuncLit]bool
 	noAddr          map[*types.Var]bool
 
-	st             *state
-	frames         []*frame
-	graphs         map[*ast.BlockStmt]*graph
-	resVars        map[*ast.FuncLit][]*types.Var
-	rangeVars      map[*ast.RangeStmt]*types.Var
-	rangeIdxVars   map[*ast.RangeStmt]*types.Var
-	switchVars     map[*ast.SwitchStmt]*types.Var
-	selectVars     map[ast.Stmt][2]*types.Var
-	intKinds       map[term]types.BasicKind
-	intHeadroom    map[term]int64
-	termTypes      map[term]types.Type
-	dataOf         map[term]term     // unsafe.SliceData/StringData term -> backing slice/string term
-	doneOf         map[term]term     // ctx.Done() channel term -> ctx term
-	names          map[string]string // ids to source text
-	reporting      bool
-	tooBig         bool
-	quiet          bool            // evaluating something whose value is unreachable
-	probe          bool            // inferring nopanic; suppress reports and record panics
-	panicked       bool            // set during probe when a panic or error is possible
-	probeNonNil    uint64          // receiver/parameter non-nil assumptions during probe
-	probeFnNoPanic uint64          // receiver/parameter nopanic function assumptions during probe
-	probeMinLen    []minLenReq     // receiver/parameter min-len assumptions during probe
-	discoverMinLen bool            // record constant min-len needs instead of panicking
-	needMinLen     map[int]int64   // slot -> required min len discovered during probe
-	lenParams      []lenParamSlot  // entry slice/string slots for min-len discovery
-	trackRet       bool            // record integer return bounds and non-nil results during probe
-	retBounds      []retBoundState // per-result return bounds collected across returns
-	retNonNilInit  bool            // whether retNonNil has seen at least one reachable return
-	retNonNil      uint64          // bit i = result i proven != nil on every reachable return
+	st              *state
+	frames          []*frame
+	graphs          map[*ast.BlockStmt]*graph
+	resVars         map[*ast.FuncLit][]*types.Var
+	rangeVars       map[*ast.RangeStmt]*types.Var
+	rangeIdxVars    map[*ast.RangeStmt]*types.Var
+	switchVars      map[*ast.SwitchStmt]*types.Var
+	selectVars      map[ast.Stmt][2]*types.Var
+	intKinds        map[term]types.BasicKind
+	intHeadroom     map[term]int64
+	termTypes       map[term]types.Type
+	dataOf          map[term]term     // unsafe.SliceData/StringData term -> backing slice/string term
+	doneOf          map[term]term     // ctx.Done() channel term -> ctx term
+	names           map[string]string // ids to source text
+	loopInvReported map[token.Pos]bool
+	reporting       bool
+	tooBig          bool
+	quiet           bool            // evaluating something whose value is unreachable
+	probe           bool            // inferring nopanic; suppress reports and record panics
+	panicked        bool            // set during probe when a panic or error is possible
+	probeNonNil     uint64          // receiver/parameter non-nil assumptions during probe
+	probeFnNoPanic  uint64          // receiver/parameter nopanic function assumptions during probe
+	probeMinLen     []minLenReq     // receiver/parameter min-len assumptions during probe
+	discoverMinLen  bool            // record constant min-len needs instead of panicking
+	needMinLen      map[int]int64   // slot -> required min len discovered during probe
+	lenParams       []lenParamSlot  // entry slice/string slots for min-len discovery
+	trackRet        bool            // record integer return bounds and non-nil results during probe
+	retBounds       []retBoundState // per-result return bounds collected across returns
+	retNonNilInit   bool            // whether retNonNil has seen at least one reachable return
+	retNonNil       uint64          // bit i = result i proven != nil on every reachable return
 }
 
 type callMut struct {
@@ -131,7 +132,7 @@ func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.S
 		noAddr:  map[*types.Var]bool{},
 		inlined: map[*ast.FuncLit]bool{}, graphs: map[*ast.BlockStmt]*graph{}, resVars: map[*ast.FuncLit][]*types.Var{},
 		rangeVars: map[*ast.RangeStmt]*types.Var{}, rangeIdxVars: map[*ast.RangeStmt]*types.Var{}, switchVars: map[*ast.SwitchStmt]*types.Var{},
-		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, intHeadroom: map[term]int64{}, termTypes: map[term]types.Type{}, dataOf: map[term]term{}, doneOf: map[term]term{}, names: map[string]string{},
+		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, intHeadroom: map[term]int64{}, termTypes: map[term]types.Type{}, dataOf: map[term]term{}, doneOf: map[term]term{}, names: map[string]string{}, loopInvReported: map[token.Pos]bool{},
 	}
 	var root ast.Node = node
 	if body != nil {
@@ -1064,15 +1065,24 @@ func (f *fn) deriveInState(s *state, a Assert) bool {
 
 // derive tries to prove a from rules.
 func (f *fn) derive(a Assert, depth int) bool {
+	return f.deriveRec(a, depth, nil)
+}
+
+func (f *fn) deriveRec(a Assert, depth int, seen []tok) bool {
 	if depth > 3 {
 		return false
 	}
+	goal := mkTok(a.Token, a.Args)
+	if slices.Contains(seen, goal) {
+		return false
+	}
+	seen = append(seen, goal)
 	for _, r := range *f.rules {
 		if r.Becomes || r.Then.Token == "" || r.Then.Token != a.Token {
 			continue
 		}
 		for _, sub := range f.unifyAll(r.Then.Args, a.Args, nil) {
-			if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth) {
+			if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth, seen) {
 				return true
 			}
 		}
@@ -1098,13 +1108,13 @@ func (f *fn) deriveCmp(want Atom, depth int) bool {
 			continue
 		}
 		for _, sub := range f.unifyAll([]term{pat.A, pat.B}, []term{want.A, want.B}, nil) {
-			if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth) {
+			if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth, nil) {
 				return true
 			}
 		}
 		if pat.Op != "le" {
 			for _, sub := range f.unifyAll([]term{pat.A, pat.B}, []term{want.B, want.A}, nil) {
-				if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth) {
+				if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth, nil) {
 					return true
 				}
 			}
@@ -1231,7 +1241,7 @@ func (f *fn) unifyAll(pat, args []term, sub binding) []binding {
 
 // hyps proves the premises of a rule, tokens before comparisons, trying each
 // held fact for variables that aren't settled yet.
-func (f *fn) hyps(r Rule, as []Assert, sub binding, depth int) bool {
+func (f *fn) hyps(r Rule, as []Assert, sub binding, depth int, seen []tok) bool {
 	for i, a := range as {
 		if a.Token == "" {
 			continue
@@ -1240,15 +1250,27 @@ func (f *fn) hyps(r Rule, as []Assert, sub binding, depth int) bool {
 		b := sub.assert(a)
 		if !strings.Contains(strings.Join(b.Args, ""), patVar) {
 			u, ok := f.st.find(mkTok(b.Token, b.Args))
-			return (ok && f.st.toks[u].certain() || f.derive(b, depth+1)) && f.hyps(r, rest, sub, depth)
+			return (ok && f.st.toks[u].certain() || f.deriveRec(b, depth+1, seen)) && f.hyps(r, rest, sub, depth, seen)
 		}
 		for _, t := range sortedKeys(f.st.toks, func(t tok) string { return t.name + t.args }) {
 			if t.name != a.Token || !f.st.toks[t].certain() {
 				continue
 			}
 			for _, s2 := range f.unifyAll(b.Args, t.terms(), sub) {
-				if f.hyps(r, rest, s2, depth) {
+				if f.hyps(r, rest, s2, depth, seen) {
 					return true
+				}
+			}
+		}
+		if depth < 2 {
+			for _, derived := range f.groundDerived(a.Token) {
+				if slices.Contains(seen, derived) {
+					continue
+				}
+				for _, s2 := range f.unifyAll(b.Args, derived.terms(), sub) {
+					if f.hyps(r, rest, s2, depth+1, append(seen, derived)) {
+						return true
+					}
 				}
 			}
 		}
@@ -1264,6 +1286,60 @@ func (f *fn) hyps(r Rule, as []Assert, sub binding, depth int) bool {
 		}
 	}
 	return true
+}
+
+// groundDerived returns concrete facts with token name tk derivable in one step
+// from held tokens in f.st.toks.
+func (f *fn) groundDerived(tk string) []tok {
+	var out []tok
+	seen := map[tok]bool{}
+	var match func(r Rule, as []Assert, sub binding)
+	match = func(r Rule, as []Assert, sub binding) {
+		if len(out) >= 32 {
+			return
+		}
+		for i, a := range as {
+			if a.Token == "" {
+				continue
+			}
+			rest := append(slices.Clone(as[:i]), as[i+1:]...)
+			b := sub.assert(a)
+			for _, t := range sortedKeys(f.st.toks, func(t tok) string { return t.name + t.args }) {
+				if t.name != a.Token || !f.st.toks[t].certain() {
+					continue
+				}
+				for _, s2 := range f.unifyAll(b.Args, t.terms(), sub) {
+					match(r, rest, s2)
+				}
+			}
+			return
+		}
+		if !f.ruleVarsMatch(r, sub, false) {
+			return
+		}
+		for _, a := range as {
+			x := sub.assert(a).Cmp[0]
+			if strings.Contains(x.A+x.B, patVar) || !f.st.entails(x) {
+				return
+			}
+		}
+		then := sub.assert(r.Then)
+		if strings.Contains(strings.Join(then.Args, ""), patVar) {
+			return
+		}
+		d := mkTok(then.Token, then.Args)
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	for _, r := range *f.rules {
+		if r.Becomes || r.Then.Token != tk {
+			continue
+		}
+		match(r, r.If, nil)
+	}
+	return out
 }
 
 // become applies a declared conversion.
@@ -1410,6 +1486,7 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 		f.recordKind(id, v.Type())
 		f.learnTypeBounds(id, v.Type())
 		f.learnPureDefs(v.Type(), id, f.node.Pos())
+		f.giveStructInvariants(v.Type(), id, f.node.Pos())
 		if f.probe && hasLenForNoPanic(v.Type()) {
 			f.lenParams = append(f.lenParams, lenParamSlot{slot: slot, id: id})
 		}
@@ -1768,6 +1845,148 @@ func (f *fn) neverReturns(call *ast.CallExpr) bool {
 
 func (f *fn) frame() *frame { return f.frames[len(f.frames)-1] }
 
+func (f *fn) loopHeaderStmt(b *cfg.Block) ast.Stmt {
+	if len(f.loopInvs) == 0 || b == nil || b.Stmt == nil {
+		return nil
+	}
+	switch s := b.Stmt.(type) {
+	case *ast.ForStmt:
+		if (s.Cond != nil && b.Kind == cfg.KindForLoop || s.Cond == nil && b.Kind == cfg.KindForBody) && len(f.loopInvs[s]) > 0 {
+			return s
+		}
+	case *ast.RangeStmt:
+		if b.Kind == cfg.KindRangeLoop && len(f.loopInvs[s]) > 0 {
+			return s
+		}
+	}
+	return nil
+}
+
+func isLoopBackEdge(g *graph, lp ast.Stmt, head, from int) bool {
+	pb := g.Blocks[from]
+	if pb.Stmt == lp && pb.Kind == cfg.KindForPost {
+		return true
+	}
+	var body *ast.BlockStmt
+	switch s := lp.(type) {
+	case *ast.ForStmt:
+		body = s.Body
+	case *ast.RangeStmt:
+		body = s.Body
+	}
+	if body != nil {
+		if pb.Stmt != nil && pb.Stmt.Pos() >= body.Lbrace && pb.Stmt.End() <= body.Rbrace {
+			return true
+		}
+		if len(pb.Nodes) > 0 {
+			p := pb.Nodes[len(pb.Nodes)-1].Pos()
+			if p >= body.Lbrace && p <= body.Rbrace {
+				return true
+			}
+		}
+		return false
+	}
+	return g.reach[head][from]
+}
+
+func (f *fn) compileLoopInv(lp ast.Stmt, d directive) (Invariant, bool) {
+	fail := func(format string, args ...any) {
+		if f.reporting && !f.loopInvReported[d.pos] {
+			f.loopInvReported[d.pos] = true
+			f.report(d.pos, format, args...)
+		}
+	}
+	if strings.TrimSpace(d.text) == "" {
+		fail("invariant needs something after it")
+		return Invariant{}, false
+	}
+	scopePos := lp.Pos()
+	if fs, ok := lp.(*ast.ForStmt); ok && fs.Body != nil {
+		scopePos = fs.Body.Lbrace
+	}
+	k := f.compiler(scopePos)
+	text := d.text
+	var cond []Atom
+	if body, condText, ok := splitKeyword(text, "if", true); ok {
+		as, err := k.asserts(condText)
+		if err != nil {
+			fail("invariant: %v", err)
+			return Invariant{}, false
+		}
+		for _, a := range as {
+			if len(a.Cmp) != 1 {
+				fail("invariant: conditions are comparisons joined by &&")
+				return Invariant{}, false
+			}
+			cond = append(cond, a.Cmp[0])
+		}
+		slices.SortFunc(cond, cmpAtom)
+		text = body
+	}
+	as, err := k.asserts(text)
+	if err != nil {
+		fail("invariant: %v", err)
+		return Invariant{}, false
+	}
+	bad := false
+	for _, a := range as {
+		if len(a.Or) > 0 {
+			fail("an invariant can't offer a choice")
+			bad = true
+		}
+		if a.Token != "" && f.kind(a.Token) != Fact {
+			fail("an invariant can only hold facts and comparisons, not the %s %s", f.kind(a.Token), f.show(a))
+			bad = true
+		}
+	}
+	if bad {
+		return Invariant{}, false
+	}
+	return Invariant{A: as, If: cond}, true
+}
+
+func (f *fn) checkLoopInvs(lp ast.Stmt, s *state, backEdge bool) {
+	if s == nil || s.dead() {
+		return
+	}
+	saved := f.st
+	f.st = s.clone()
+	where := "on loop entry"
+	if backEdge {
+		where = "after loop iteration"
+	}
+	for _, d := range f.loopInvs[lp] {
+		inv, ok := f.compileLoopInv(lp, d)
+		if !ok {
+			continue
+		}
+		f.checkBoundInvariants([]Invariant{inv}, nil, d.pos, "loop invariant "+where, "")
+	}
+	f.st = saved
+}
+
+func (f *fn) assumeLoopInvs(lp ast.Stmt, out *state) {
+	if out == nil || out.dead() {
+		return
+	}
+	saved := f.st
+	f.st = out
+	for _, d := range f.loopInvs[lp] {
+		inv, ok := f.compileLoopInv(lp, d)
+		if !ok {
+			continue
+		}
+		trial := out.clone()
+		f.st = trial
+		f.giveBoundInvariants([]Invariant{inv}, nil, nil, d.pos)
+		if !trial.dead() {
+			*out = *trial
+		}
+		f.st = out
+	}
+	f.st = saved
+}
+
 // run executes g from entry until nothing changes, then once more to report.
 func (f *fn) run(g *graph, entry *state) {
 	type edge struct{ from, i int }
@@ -1781,44 +2000,59 @@ func (f *fn) run(g *graph, entry *state) {
 	prev := make([]*state, len(g.Blocks))
 	in := func(b int, report bool) *state {
 		var ss []*state
+		var edges []edge
 		if b == 0 {
 			ss = append(ss, entry)
 		}
 		for _, e := range preds[b] {
 			if s := outs[e]; s != nil {
 				ss = append(ss, s)
+				edges = append(edges, e)
 			}
 		}
 		if len(ss) == 0 {
 			return nil
 		}
-		if len(ss) == 1 && (b != 0 && len(preds[b]) == 1 || !g.reach[b][b]) {
-			return ss[0].clone()
-		}
-		j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), b), loop: g.reach[b][b], prev: prev[b], derive: f.deriveInState}
-		j.kill = func(id string) bool {
-			s, ok := g.site[id]
-			return ok && g.reach[b][s]
-		}
-		j.lost = func(s *state, t tok) {
-			if report {
-				f.st = s
-				pos := f.node.Pos()
-				if s := g.Blocks[b].Stmt; s != nil {
-					pos = s.Pos()
+		lp := f.loopHeaderStmt(g.Blocks[b])
+		if lp != nil && report {
+			for i, s := range ss {
+				if i < len(edges) {
+					f.checkLoopInvs(lp, s, isLoopBackEdge(g, lp, b, edges[i].from))
 				}
-				f.report(pos, "%s is still held when its value goes out of reach here", f.tokStr(t))
 			}
 		}
-		out := j.join(ss)
-		for v, t := range out.env {
-			f.recordKind(t, v.Type())
-			addTypeBounds(out, t, v.Type())
-		}
-		for _, id := range out.allIDs() {
-			if strings.HasPrefix(id, idOpen+"φ"+j.at+".") {
-				g.site[id] = b
+		var out *state
+		if len(ss) == 1 && (b != 0 && len(preds[b]) == 1 || !g.reach[b][b]) {
+			out = ss[0].clone()
+		} else {
+			j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), b), loop: g.reach[b][b], prev: prev[b], derive: f.deriveInState}
+			j.kill = func(id string) bool {
+				s, ok := g.site[id]
+				return ok && g.reach[b][s]
 			}
+			j.lost = func(s *state, t tok) {
+				if report {
+					f.st = s
+					pos := f.node.Pos()
+					if s := g.Blocks[b].Stmt; s != nil {
+						pos = s.Pos()
+					}
+					f.report(pos, "%s is still held when its value goes out of reach here", f.tokStr(t))
+				}
+			}
+			out = j.join(ss)
+			for v, t := range out.env {
+				f.recordKind(t, v.Type())
+				addTypeBounds(out, t, v.Type())
+			}
+			for _, id := range out.allIDs() {
+				if strings.HasPrefix(id, idOpen+"φ"+j.at+".") {
+					g.site[id] = b
+				}
+			}
+		}
+		if lp != nil {
+			f.assumeLoopInvs(lp, out)
 		}
 		return out
 	}
@@ -2152,7 +2386,7 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 		if isKey {
 			key = idx
 		} else {
-			key = f.fresh(s.Pos(), 1, "")
+			key = f.fresh(s.Pos(), 4, "")
 			f.recordKind(key, types.Typ[types.Int])
 			f.learn(le(idx, key, 0))
 			if n != "" {
@@ -2177,18 +2411,45 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 		if x != "" {
 			stepIdx("len("+x+")", true)
 		}
-		if s.Value != nil && !isBlank(s.Value) && f.hasElemInvariants(typ) {
+		if s.Value != nil && !isBlank(s.Value) && (f.hasElemInvariants(typ) || len(f.structInvariants[typeKey(t.Elem())]) > 0) {
 			value = f.fresh(s.Pos(), 3, "")
 			f.recordKind(value, t.Elem())
 			f.learnTypeBounds(value, t.Elem())
 			f.learnPureDefs(t.Elem(), value, s.Pos())
 			f.giveElemInvariants(typeKey(typ), value, s.Pos())
+			f.giveStructInvariants(t.Elem(), value, s.Pos())
 		}
 	case *types.Array:
 		n := constTerm(constant.MakeInt64(t.Len()))
 		stepIdx(n, true)
 		if x != "" && key != "" {
 			f.learn(le(key, "len("+x+")", -1))
+		}
+		if s.Value != nil && !isBlank(s.Value) && len(f.structInvariants[typeKey(t.Elem())]) > 0 {
+			value = f.fresh(s.Pos(), 3, "")
+			f.recordKind(value, t.Elem())
+			f.learnTypeBounds(value, t.Elem())
+			f.learnPureDefs(t.Elem(), value, s.Pos())
+			f.giveStructInvariants(t.Elem(), value, s.Pos())
+		}
+	case *types.Map:
+		needMap := f.hasMapInvariants(typ)
+		if needMap || (s.Key != nil && !isBlank(s.Key) && len(f.structInvariants[typeKey(t.Key())]) > 0) {
+			key = f.fresh(s.Pos(), 1, "")
+			f.recordKind(key, t.Key())
+			f.learnTypeBounds(key, t.Key())
+			f.learnPureDefs(t.Key(), key, s.Pos())
+			f.giveStructInvariants(t.Key(), key, s.Pos())
+		}
+		if needMap || (s.Value != nil && !isBlank(s.Value) && len(f.structInvariants[typeKey(t.Elem())]) > 0) {
+			value = f.fresh(s.Pos(), 3, "")
+			f.recordKind(value, t.Elem())
+			f.learnTypeBounds(value, t.Elem())
+			f.learnPureDefs(t.Elem(), value, s.Pos())
+			f.giveStructInvariants(t.Elem(), value, s.Pos())
+		}
+		if needMap {
+			f.giveMapInvariants(typeKey(typ), key, value, nil, s.Pos())
 		}
 	case *types.Basic:
 		if t.Info()&types.IsInteger != 0 {
@@ -2272,6 +2533,8 @@ func (f *fn) stmt(n ast.Node) {
 					zv := f.zeroValue(v)
 					if len(f.varInvariants[v]) > 0 && !f.checkVarInvariants(v, zv, id.Pos()) {
 						zv = f.fresh(id.Pos(), 0, id.Name)
+					} else if f.zeroUnsafeInv[typeKey(v.Type())] {
+						zv = f.fresh(id.Pos(), 1, id.Name)
 					}
 					if f.clean(v) {
 						delete(f.st.env, v)
@@ -2516,22 +2779,18 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	case *ast.IndexExpr:
 		x, i := f.expr(l.X), f.expr(l.Index)
 		f.indexPanics(l, x, i, true)
-		if m, ok := under(f.info.TypeOf(l.X)).(*types.Map); ok {
+		xt := f.info.TypeOf(l.X)
+		if m, ok := under(xt).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
 		}
-		if field := f.invariantFieldOnPath(l); field != "" {
-			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), field, field)
-		}
-		if sl := f.invariantSliceOnPath(l.X); sl != "" {
-			f.report(l.Pos(), "can't modify an element of %s directly because %s has an element invariant; assign the element as a whole", src(l.X), sl)
-		}
-		if v := f.invariantVarOnPath(l); v != "" {
-			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), v, v)
+		if _, isArr := under(xt).(*types.Array); isArr {
+			if o, ok := f.invariantOnPath(l.X); ok {
+				f.report(l.Pos(), "can't modify an element of %s directly because %s has an %s; assign %s as a whole", src(l.X), o.name, o.kind, o.whole)
+			}
 		}
 		tx := term("")
-		xt := f.info.TypeOf(l.X)
 		if sl, ok := under(xt).(*types.Slice); ok && f.hasElemInvariants(xt) {
-			tx = f.fresh(l.Pos(), 0, src(l))
+			tx = f.fresh(l.Lbrack, 0, src(l))
 			f.recordKind(tx, sl.Elem())
 			f.learnTypeBounds(tx, sl.Elem())
 			f.learnPureDefs(sl.Elem(), tx, l.Pos())
@@ -2541,6 +2800,9 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 		next := f.arithTerms(op, l, tx, ty, opPos)
 		if f.hasElemInvariants(xt) {
 			f.checkElemInvariants(typeKey(xt), next, l.Pos(), src(l))
+		}
+		if f.hasMapInvariants(xt) {
+			f.checkMapInvariants(typeKey(xt), i, next, l.Pos(), src(l))
 		}
 	case *ast.StarExpr:
 		x := f.expr(l.X)
@@ -2556,7 +2818,7 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	}
 	if v := f.root(l); f.clean(v) {
 		delete(f.st.env, v)
-		f.st.env[v] = f.fresh(l.Pos(), 0, v.Name())
+		f.st.env[v] = f.fresh(exprPos(l), 700, v.Name())
 		return
 	}
 	f.overwrite(l, pos)
@@ -2596,20 +2858,20 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	case *ast.IndexExpr:
 		x, i := f.expr(l.X), f.expr(l.Index)
 		f.indexPanics(l, x, i, true)
-		if m, ok := under(f.info.TypeOf(l.X)).(*types.Map); ok {
+		xt := f.info.TypeOf(l.X)
+		if m, ok := under(xt).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
 		}
-		if field := f.invariantFieldOnPath(l); field != "" {
-			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), field, field)
+		if _, isArr := under(xt).(*types.Array); isArr {
+			if o, ok := f.invariantOnPath(l.X); ok {
+				f.report(l.Pos(), "can't modify an element of %s directly because %s has an %s; assign %s as a whole", src(l.X), o.name, o.kind, o.whole)
+			}
 		}
-		if sl := f.invariantSliceOnPath(l.X); sl != "" {
-			f.report(l.Pos(), "can't modify an element of %s directly because %s has an element invariant; assign the element as a whole", src(l.X), sl)
-		}
-		if v := f.invariantVarOnPath(l); v != "" {
-			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), v, v)
-		}
-		if xt := f.info.TypeOf(l.X); f.hasElemInvariants(xt) {
+		if f.hasElemInvariants(xt) {
 			f.checkElemInvariants(typeKey(xt), t, l.Pos(), src(l))
+		}
+		if f.hasMapInvariants(xt) {
+			f.checkMapInvariants(typeKey(xt), i, t, l.Pos(), src(l))
 		}
 	case *ast.StarExpr:
 		x := f.expr(l.X)
@@ -2618,7 +2880,7 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	}
 	if v := f.root(l); f.clean(v) { // part of a local variable
 		delete(f.st.env, v)
-		f.st.env[v] = f.fresh(l.Pos(), 0, v.Name())
+		f.st.env[v] = f.fresh(exprPos(l), 700, v.Name())
 		return
 	}
 	f.overwrite(l, pos)
@@ -3393,6 +3655,11 @@ func (f *fn) argIsNoPanic(arg ast.Expr) bool {
 func (c *checker) relevant(root ast.Node) bool {
 	for pos := range c.body {
 		if pos >= root.Pos() && pos < root.End() {
+			return true
+		}
+	}
+	for lp := range c.loopInvs {
+		if lp.Pos() >= root.Pos() && lp.End() <= root.End() {
 			return true
 		}
 	}

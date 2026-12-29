@@ -42,7 +42,7 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 | [`const`](#const) | field | built in | never changes |
 | [`where`](#where) | field | built in | what an abstract token means here |
 | [`guards`](#guards) | field | shorthand | what a lock protects |
-| [`invariant`](#invariant) | field, struct, slice type, local var | built in | facts or comparisons that always hold for a field, local variable, or slice's elements |
+| [`invariant`](#invariant) | field, struct, slice/map type, local var, loop | built in | facts or comparisons that always hold for a field, struct, slice/map elements, local variable, or loop |
 | [`on`](#on) | type | built in | what an operation needs or gives |
 | [`strict`](#strict) | type | built in | every method needs a contract |
 | [`owned`](#owned) | struct type | shorthand | fields need `Own` |
@@ -666,9 +666,11 @@ States that `A` holds for the field's value whenever it is read, and checks `A`
 whenever the field is initialized or assigned. `A` and `C` may mention only the
 field's own name (plus constants, fields, `len`, and [`pure`](#pure) methods).
 `A` may contain only [`fact`](#fact) tokens and comparisons (never permits or
-musts). A single-field invariant may also be placed on the enclosing **struct
-declaration** (`//pact:invariant success > 0` above `type S struct { ... }`),
-naming that field directly.
+musts). An invariant may also be placed on the enclosing **struct declaration**
+(`//pact:invariant success > 0` above `type S struct { ... }`). If it names one
+field, it behaves like an invariant on that field; if it names multiple fields,
+every referenced field must be marked [`const`](#const), and the relation is
+checked on construction and established whenever the struct is read.
 
 Taking the address of a field with an invariant, mutating a subfield or array
 element of it directly, or calling a pointer-receiver method on it is rejected.
@@ -732,6 +734,31 @@ func firstChecked(s CheckedInts) int {
 }
 ```
 
+On a **named map type** (`type M map[K]V`), `//pact:invariant` states that `A`
+holds for every entry's key `k` and value `v`. Two-value lookups (`v, ok := m[k]`
+when `ok` is true) and `for k, v := range m` establish `A`; map literals,
+`m[k] = v`, `m[k] += v`, and `maps.Copy` check `A`. Conversions between `M` and
+`map[K]V` (or other map types) are rejected.
+
+```go
+//pact:invariant len(k) > 0 && v > 0
+type PosMap map[string]int
+
+func putPos(m PosMap, k string) {
+	if len(k) > 0 {
+		m[k] = 1
+	}
+	m[""] = 1 // error: map invariant on m[""] requires 0 < len("")
+}
+
+func getPos(m PosMap, k string) int {
+	if v, ok := m[k]; ok {
+		return 100 / v
+	}
+	return 0
+}
+```
+
 On a **local variable** (`var x T`, `var x = e`, a single-name spec in `var (...)`,
 or a single-variable short declaration `x := e`), `//pact:invariant` states that
 `A` holds whenever `x` is read and checks `A` on initialization and every
@@ -753,6 +780,25 @@ func keepGood(init int, xs []int) int {
 		}
 	}
 	return best
+}
+```
+
+On a **`for` or `range` loop**, `//pact:invariant` states a loop invariant
+checked on loop entry and after every iteration (including `continue`), and
+assumed at the loop header for the body and loop exit.
+
+```go
+//pact:nopanic
+func sumPos(s []int) int {
+	sum := 0
+	//pact:invariant i >= 0 && i <= len(s)
+	//pact:invariant sum >= 0
+	for i := 0; i < len(s); i++ {
+		if v := s[i]; v > 0 && sum < 1000 && v < 1000 {
+			sum += v
+		}
+	}
+	return sum
 }
 ```
 
@@ -997,7 +1043,9 @@ The prelude has contracts for:
   `WithTimeoutCause` / `WithDeadline` / `WithDeadlineCause` (non-nil results,
   and the returned cancel function is known not to call `recover()`)
 - `bytes.Compare`, `bytes.Equal`, `bytes.Clone`, `strings.Compare`,
-  `strings.Clone`, `slices.Clone`, `slices.Clip`, `slices.Reverse`, `time.Now`,
+  `strings.Clone`, `slices.Clone`, `slices.Clip`, `slices.Reverse`,
+  `slices.Grow`, `slices.Delete`, `slices.Concat`, `slices.Repeat`,
+  `slices.Insert`, `slices.Replace`, `maps.Clone`, `maps.Copy`, `time.Now`,
   `time.Since`, `time.Until`, and `encoding/binary` `AppendUint16`/`32`/`64`
 - `errors.New`, `errors.Join`, and `fmt.Errorf`
 - `os.Exit`, `log.Fatal`, `log.Fatalf` and `log.Fatalln` (`noreturn`)

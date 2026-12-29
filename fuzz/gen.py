@@ -97,8 +97,11 @@ def stmt(d,loop,l,sc):
         if not own or noisy():return ['risky()'],False
     elif r<.81:
         k=R.random()
-        if k<.4:return ['if q, e := mke(); e == nil {','\t_ = q','\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'}'],False
-        if k<.7:return ['if q, e := mkeTyped(); e == nil {','\t_ = q','\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'}'],False
+        if k<.3:return ['if q, e := mke(); e == nil {','\t_ = q','\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'}'],False
+        if k<.55:return ['if q, e := mkeTyped(); e == nil {','\t_ = q','\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'}'],False
+        if k<.75 and own:
+            w=R.choice(own); l[w]='D'
+            return ['{','\tok := maybeFail() == nil','\tif ok {','\t\t'+R.choice([f'eat({w})',f'rel({w})',f'eat({w})\n\t\teat({w})']),'\t}','}'],False
         return ['{','\tvar err error','\tvar q int','\tq, err = mkeTyped()','\tif err == nil {','\t\t_ = q','\t\t'+R.choice(['eat(q)','rel(q)','defer rel(q)']),'\t}','}'],False
     elif r<.86:
         if noisy():return [f'syn({v})',f'ack({v})'],False
@@ -149,7 +152,7 @@ def bnd(d,fatal):
         elif r<.74:o+=[f'_ = s[{R.choice(["i","0","1","j"])}:{R.choice(["n","j","","len(s)"])}]']
         elif r<.76:o+=[f't += 10 / {R.choice("ijn")}' if R.random()<.5 else f't %= 7']
         elif r<.92:
-            k=R.randrange(15)
+            k=R.randrange(21)
             if k==0:
                 o+=R.choice([
                     ['{','\tvar x8 int8 = 127','\tif len(s) >= 128 {','\t\ty8 := x8 + 1','\t\tif y8 < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
@@ -284,6 +287,56 @@ def bnd(d,fatal):
                     ['{','\tu := unclosedFieldStruct{ch: make(chan int, 1)}','\tu.ch <- 1','}'],
                     ['{','\tc := &closedFieldStruct{ch: make(chan int, 1)}','\tif b() {','\t\tcloseFieldStruct(c)','\t}','\tc.ch <- 1','}'],
                     ['{','\tsc := make(safeCh, 1)','\tsc <- 1','}'],
+                ])
+            elif k==14:
+                o+=R.choice([
+                    ['{','\tps := invSlice{1, 2}','\tt += 10 / ps[0]','}'],
+                    ['{','\tps := invSlice{1, 2}','\tps[0] = 0','\tt += 10 / ps[0]','}'],
+                    ['{','\tps := invSlice{1, 2}','\tfor _, el := range ps {','\t\tt += 10 / el','\t}','}'],
+                    ['{','\tps := invSlice{1, 2}','\tps = slices.Insert(ps, 0, 3)','\tfor _, el := range ps {','\t\tt += 10 / el','\t}','}'],
+                    ['{','\tps := invSlice{1, 2}','\tps = slices.Insert(ps, 0, 0)','\tfor _, el := range ps {','\t\tt += 10 / el','\t}','}'],
+                    ['{','\tps := invSlice{1, 2}','\tps = slices.Insert(ps, 0, s...)','\tfor _, el := range ps {','\t\tt += 10 / el','\t}','}'],
+                    ['{','\tps := invSlice(s)','\tfor _, el := range ps {','\t\tt += 10 / el','\t}','}'],
+                ])
+            elif k==15:
+                o+=R.choice([
+                    ['{','\tpm := invMap{"a": 2}','\tif v, ok := pm["a"]; ok {','\t\tt += 10 / v','\t}','}'],
+                    ['{','\tpm := invMap{"a": 2}','\tv := pm["z"]','\tt += 10 / v','}'],
+                    ['{','\tpm := invMap{"a": 2}','\tpm["b"] = 0','\tif v, ok := pm["b"]; ok {','\t\tt += 10 / v','\t}','}'],
+                    ['{','\tpm := invMap{"a": 2}','\tfor _, v := range pm {','\t\tt += 10 / v','\t}','}'],
+                    ['{','\tpm := invMap{"a": 2}','\traw := map[string]int{"b": 0}','\tmaps.Copy(pm, raw)','\tif v, ok := pm["b"]; ok {','\t\tt += 10 / v','\t}','}'],
+                    ['{','\tpm := invMap{"a": 2}','\tmc := maps.Clone(pm)','\tif v, ok := mc["a"]; ok {','\t\tt += 10 / v','\t}','}'],
+                ])
+            elif k==16:
+                o+=R.choice([
+                    ['{','\tsp := invSpan{lo: 1, hi: 3}','\tif sp.lo > sp.hi {','\t\tpanic(1)','\t}','}'],
+                    ['{','\tsp := invSpan{lo: 5, hi: 2}','\tif sp.lo > sp.hi {','\t\tpanic(1)','\t}','}'],
+                    ['{','\tbx := invBox{x: 3}','\tt += 10 / bx.Get()','}'],
+                    ['{','\tvar bx invBox','\tt += 10 / bx.Get()','}'],
+                    ['{','\tbx := invBox{x: 3}','\tlo := invBox{x: 2}','\t//pact:assume RGen(bx)','\tcheckRGen(lo)','\t_ = bx','}'],
+                    ['{','\tbx := invBox{x: 2}','\thi := invBox{x: 5}','\t//pact:assume RGen(bx)','\tcheckRGen(hi)','\t_ = bx','}'],
+                ])
+            elif k==17:
+                o+=R.choice([
+                    ['{','\t//pact:invariant d > 0','\td := 1','\tif b() {','\t\td = 2','\t}','\tt += 10 / d','}'],
+                    ['{','\t//pact:invariant d > 0','\td := 1','\tif b() {','\t\td = 0','\t}','\tt += 10 / d','}'],
+                    ['{','\t//pact:invariant idx >= 0 && idx <= len(s)','\tfor idx := 0; idx < len(s); idx++ {','\t\tt += s[idx]','\t}','}'],
+                    ['{','\tk := -1','\t//pact:invariant k >= 0','\tfor idx := 0; idx < len(s); idx++ {','\t\tif k < 0 {','\t\t\tpanic(1)','\t\t}','\t}','}'],
+                    ['{','\tk := 0','\t//pact:invariant k >= 0','\tfor idx := 0; idx < len(s); idx++ {','\t\tif k < 0 {','\t\t\tpanic(1)','\t\t}','\t\tk--','\t}','}'],
+                ])
+            elif k==18:
+                o+=R.choice([
+                    ['{','\t//pact:requires x > 0','\t//pact:provides result0 > 0','\t//pact:nopanic','\tf := func(x int) int { return x }','\tv := f(2)','\tt += 10 / v','}'],
+                    ['{','\t//pact:requires x > 0','\t//pact:provides result0 > 0','\t//pact:nopanic','\tf := func(x int) int { return x }','\tv := f(i)','\tt += 10 / v','}'],
+                    ['{','\t//pact:provides result0 > 0','\t//pact:nopanic','\tf := func() int { return 0 }','\tv := f()','\tt += 10 / v','}'],
+                ])
+            elif k==19:
+                o+=R.choice([
+                    ['{','\tok := maybeFail() == nil','\tif ok {','\t\tt += 10 / i','\t}','}'],
+                    ['{','\tif len(s) > 1 {','\t\tsub := slices.Clone(s)[1:]','\t\tt += sub[0]','\t}','}'],
+                    ['{','\tif len(s) > 1 {','\t\tsub := slices.Clone(s)[1:]','\t\tt += 10 / i','\t\t_ = sub','\t}','}'],
+                    ['{','\tvar dst map[string]int','\tsrc := map[string]int{"a": 1}','\tmaps.Copy(dst, src)','}'],
+                    ['{','\tdst := map[string]int{}','\tsrc := map[string]int{"a": 1}','\tmaps.Copy(dst, src)','}'],
                 ])
             else:
                 h=R.randrange(20)
@@ -529,6 +582,10 @@ L+=['var F = []func(){']+[f'\tF{i},' for i in range(N)]+['}','','var G = []func(
 body='\n'.join(L)
 hdr=['package gen','']
 imps=[]
+if 'maps.' in body:
+    imps.append('"maps"')
+if 'slices.' in body:
+    imps.append('"slices"')
 if 'sync.' in body:
     imps.append('"sync"')
 if 'unsafe.' in body:

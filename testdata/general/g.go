@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/bits"
 	"os"
 	"runtime"
@@ -2454,5 +2455,236 @@ func usePersistTokenRule(a, b persistToken) {
 	}
 	if a.Gen() <= b.Gen() {
 		//pact:assert Persisted(a)
+	}
+}
+
+// ---- semantic refines ----
+
+type refineSpec interface {
+	//pact:requires x > 0
+	//pact:provides result0 > 0
+	Compute(x int) int
+}
+
+type refineImpl struct{}
+
+//pact:requires x >= 0
+//pact:provides result0 > 10
+func (refineImpl) Compute(x int) int {
+	if x < 1000 {
+		return x + 11
+	}
+	return 11
+}
+
+var _ refineSpec = refineImpl{}
+
+//pact:fn cb requires x > 0
+//pact:fn cb provides result0 >= 0
+func callRefineCb(cb func(x int) int) {
+	v := cb(1)
+	//pact:assert v >= 0
+	_ = v
+}
+
+func useRefineCb() {
+	//pact:requires x >= 0
+	//pact:provides result0 > 0
+	f := func(x int) int {
+		if x < 1000 {
+			return x + 1
+		}
+		return 1
+	}
+	callRefineCb(f)
+}
+
+// ---- multi-field const struct invariants ----
+
+//pact:invariant lo <= hi
+type intSpan struct {
+	//pact:const
+	lo int
+	//pact:const
+	hi int
+}
+
+func useMultiFieldStructInv(s intSpan, p *intSpan, rs []dep.DepRange) {
+	//pact:assert s.lo <= s.hi
+	if p != nil {
+		//pact:assert p.lo <= p.hi
+		v := *p
+		//pact:assert v.lo <= v.hi
+		_ = v
+	}
+	built := intSpan{lo: 1, hi: 5}
+	//pact:assert built.lo <= built.hi
+	_ = built
+	var z intSpan
+	//pact:assert z.lo <= z.hi
+	_ = z
+	for _, r := range rs {
+		//pact:assert r.Lo <= r.Hi
+		_ = r
+	}
+	if len(rs) > 0 {
+		r0 := rs[0]
+		//pact:assert r0.Lo <= r0.Hi
+		_ = r0
+	}
+}
+
+// ---- named map invariants ----
+
+//pact:invariant len(k) > 0 && v > 0
+type posMap map[string]int
+
+func useMapInvariants(m posMap, dm dep.DepPosMap, k string) {
+	m2 := posMap{"a": 1, "b": 2}
+	if len(k) > 0 {
+		m2[k] = 5
+		if m2 != nil {
+			m2[k] = 3
+		}
+	}
+	if v, ok := m[k]; ok {
+		//pact:assert v > 0 && len(k) > 0
+		_ = v
+	}
+	for mk, mv := range m {
+		//pact:assert len(mk) > 0 && mv > 0
+		_, _ = mk, mv
+	}
+	for dk, dv := range dm {
+		//pact:assert len(dk) > 0 && dv > 0
+		_, _ = dk, dv
+	}
+	cloned := maps.Clone(m2)
+	if cloned != nil {
+		maps.Copy(cloned, m)
+	}
+}
+
+// ---- stdlib slices and maps awareness ----
+
+//pact:nopanic
+//pact:requires len(s) > 0
+func useStdlibSlicesMaps(s []int, m map[string]int) int {
+	c := slices.Clone(s)
+	//pact:assert len(c) == len(s)
+	cl := slices.Clip(c)
+	//pact:assert len(cl) == len(s)
+	if m != nil {
+		mc := maps.Clone(m)
+		//pact:assert mc != nil
+		maps.Copy(mc, m)
+	}
+	return cl[0]
+}
+
+//pact:requires n >= 0
+func useStdlibRepeatConcatDelete(s []int, n int) {
+	one := []int{1}
+	rep := slices.Repeat(one, n)
+	//pact:assert len(rep) == n
+	_ = rep
+	g := slices.Grow(s, 4)
+	//pact:assert len(g) == len(s)
+	_ = g
+	d := slices.Delete(s, 0, 0)
+	//pact:assert len(d) <= len(s)
+	_ = d
+	cat := slices.Concat(s, one)
+	//pact:assert len(cat) >= len(s) && len(cat) >= len(one)
+	_ = cat
+}
+
+// ---- typed rule cycle detection and chaining ----
+
+//pact:fact CycleA(x int)
+//pact:fact CycleB(x int)
+//pact:rule (x int) CycleA(x) gives CycleB(x)
+//pact:rule (x int) CycleB(x) gives CycleA(x)
+
+//pact:fact Chain1(t persistToken)
+//pact:fact Chain2(t persistToken)
+//pact:fact Chain3(t persistToken)
+//pact:rule (t persistToken) Chain1(t) gives Chain2(t)
+//pact:rule (a, b persistToken) Chain2(b) && a.gen <= b.gen gives Chain3(a)
+
+func useRuleCycleAndChain(x int, hi, lo persistToken) {
+	//pact:assume CycleA(x)
+	//pact:assert CycleB(x)
+	//pact:assert CycleA(x)
+	//pact:assume Chain1(hi)
+	if lo.gen <= hi.gen {
+		//pact:assert Chain3(lo)
+	}
+}
+
+// ---- loop invariants ----
+
+//pact:nopanic
+//pact:requires len(s) > 0
+func useLoopInvariantFor(s []int) int {
+	sum := 0
+	//pact:invariant i >= 0 && i <= len(s)
+	//pact:invariant sum >= 0
+	for i := 0; i < len(s); i++ {
+		v := s[i]
+		if v > 0 && sum < 1000 && v < 1000 {
+			sum += v
+		}
+	}
+	return sum
+}
+
+func useLoopInvariantRange(xs []int, r fakeRoot, ok bool) int {
+	if ok {
+		//pact:assume ValidRoot(r)
+	}
+	total := 0
+	//pact:invariant total >= 0
+	//pact:invariant ValidRoot(r) if ok == true
+	for _, x := range xs {
+		if x > 0 && total < 1000 && x < 1000 {
+			total += x
+		}
+	}
+	if ok {
+		//pact:assert ValidRoot(r)
+	}
+	return total
+}
+
+func useLoopInvariantLabeled(n int) {
+	i := 0
+	//pact:invariant i >= 0
+loop:
+	for i < n {
+		if i < 100 {
+			i++
+		} else {
+			break loop
+		}
+	}
+	//pact:assert i >= 0
+}
+
+// ---- expression fresh-id collision regressions ----
+
+func maybeErr() error { return nil }
+
+//pact:requires Locked(m)
+//pact:provides Locked(m)
+func useExprFreshNoCollision(m *Spin, s []int) {
+	learned := maybeErr() == nil
+	if learned {
+		//pact:assert Locked(m)
+	}
+	if len(s) > 1 {
+		sub := slices.Clone(s)[1:]
+		//pact:assert len(sub) >= 1 && len(sub) < len(s)
+		_ = sub
 	}
 }

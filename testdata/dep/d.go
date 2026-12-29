@@ -298,3 +298,14 @@ type DepReply struct {
 
 //pact:invariant DepValidReply(v)
 type DepValidReplies []DepReply
+
+//pact:invariant Lo <= Hi
+type DepRange struct {
+	//pact:const
+	Lo int
+	//pact:const
+	Hi int
+}
+
+//pact:invariant len(k) > 0 && v > 0
+type DepPosMap map[string]int

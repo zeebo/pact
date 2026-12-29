@@ -377,6 +377,11 @@ func (th *theory) norm(t term) term {
 		}
 		t = u
 	}
+	if inner, ok := strings.CutPrefix(t, "len(c:String\""); ok && strings.HasSuffix(inner, "\")") {
+		if unq, err := strconv.Unquote("\"" + inner[:len(inner)-1]); err == nil {
+			return intTerm(int64(len(unq)))
+		}
+	}
 	return t
 }
 

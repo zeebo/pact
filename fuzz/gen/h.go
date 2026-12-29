@@ -235,3 +235,45 @@ func closeFieldStruct(c *closedFieldStruct) {
 		close(c.ch)
 	}
 }
+
+//pact:invariant v > 0
+type invSlice []int
+
+//pact:invariant len(k) > 0 && v > 0
+type invMap map[string]int
+
+//pact:invariant lo <= hi
+type invSpan struct {
+	//pact:const
+	lo int
+	//pact:const
+	hi int
+}
+
+//pact:invariant x > 0
+type invBox struct {
+	x int
+}
+
+//pact:pure
+//pact:nopanic
+func (b invBox) Get() int { return b.x }
+
+//pact:fact RGen(b invBox)
+//pact:rule (a, b invBox) RGen(b) && a.x <= b.x gives RGen(a)
+
+//pact:assume nopanic
+func maybeFail() error {
+	if b() {
+		return errors.New("fail")
+	}
+	return nil
+}
+
+//pact:requires RGen(b)
+//pact:assume nopanic
+func checkRGen(b invBox) {
+	if b.x <= 0 {
+		panic("bad invBox")
+	}
+}

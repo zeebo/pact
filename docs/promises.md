@@ -54,7 +54,9 @@ the code follows your protocol, not that the protocol is correct.
 - The code in this documentation.
 - Fuzzing. Random functions are generated and checked, and the accepted ones are
   run with random branches and panics. This covers permits, facts, loop and
-  conditional `defer`, `recover`, `select`, closures, narrow-integer and slice
-  bounds, ownership, promoted methods, method expressions, locks, channels and
-  `never`. It doesn't cover `rule`, abstract tokens other than locks, or
-  contracts across packages.
+  conditional `defer`, `recover`, `select`, closures and local closure contracts,
+  narrow-integer and slice bounds, ownership, promoted methods, method
+  expressions, locks, channels, `never`, `pure`, `invariant` (structs, slices,
+  maps, local variables, and loops), `rule`, and stdlib `slices`/`maps` calls.
+  It doesn't cover abstract tokens other than locks, or contracts across
+  packages.
