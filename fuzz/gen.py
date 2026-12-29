@@ -590,13 +590,241 @@ for i in range(N):
     n_flags.append(fl)
     b=nev(R.randint(0,2),deny)
     L+=dirs+[f'func N{i}(p []byte) (res []byte) {{','\tvar q1, q2, q3 []byte','\tvar lh holder','\tvar scratch [4]byte','\t_, _, _, _, _ = q1, q2, q3, lh, scratch']+ind(b)+['\treturn nil','}','']
+
+# ---- confined + guarded anonymous inline structs + iterator views ----
+def c_unl(st):
+    m=st['m']; st['m']=None if m in('w','r') else m
+    if m=='w':
+        st['ba']=st['ma']=st['na']=False
+        return ['cUlk(cs)','cs.mu.Unlock()']
+    if m=='r':
+        st['ba']=st['ma']=st['na']=False
+        return ['cRUlk(cs)','cs.mu.RUnlock()']
+    return []
+
+def conf(d,st):
+    out=[]
+    for _ in range(R.randint(2,5)):
+        r=R.random(); wild=R.random()<Z[0]
+        m=st['m']
+        if d and r<.14:
+            a,e=dict(st),dict(st)
+            p=conf(d-1,a); q=conf(d-1,e) if R.random()<.5 else []
+            if a['m']!=e['m'] and not wild:
+                for s2,l in ((a,p),(e,q)):
+                    if s2['m'] in ('w','r'): l+=c_unl(s2)
+            for k in st: st[k]=a[k] if a[k]==e[k] else (None if k=='m' else False)
+            out+=['if b() {']+ind(p)+(['} else {']+ind(q) if q else [])+['}']
+        elif d and r<.20:
+            a=dict(st); p=conf(d-1,a)
+            if a['m']!=st['m'] and a['m'] in ('w','r') and not wild:
+                p+=c_unl(a)
+            for k in st: st[k]=st[k] if a[k]==st[k] else (None if k=='m' else False)
+            out+=['for range 2 {']+ind(p)+['}']
+        elif r<.32:
+            if m is None or wild:
+                if R.random()<.55:
+                    st['m']='w'; out+=['cs.mu.Lock()','cLk(cs)']
+                    if R.random()<.35:
+                        st['m']='dw'; out+=['defer cs.mu.Unlock()','defer cUlk(cs)']
+                else:
+                    st['m']='r'; out+=['cs.mu.RLock()','cRLk(cs)']
+                    if R.random()<.35:
+                        st['m']='dr'; out+=['defer cs.mu.RUnlock()','defer cRUlk(cs)']
+        elif r<.40:
+            if m in ('w','r'): out+=c_unl(st)
+        elif r<.48:
+            # Guarded anonymous struct reads/writes and reads/writes helpers
+            if m in ('w','dw') or wild:
+                out+=[R.choice(['cs.writeHelper()','cCheckWrite(cs)\n\tcs.mu.n++'])]
+            elif m in ('r','dr'):
+                out+=[R.choice(['_ = cs.readHelper()','cCheckRead(cs)\n\t_ = cs.mu.n'])]
+        elif r<.58:
+            # Read confined fields into local aliases or clone safely
+            if m is not None or wild:
+                k=R.randrange(7)
+                if k==0:
+                    st['ba']=True; out+=['lb = cs.mu.buf','cInspectBuf(lb)']
+                elif k==1:
+                    st['ma']=True; out+=['lm = cs.mu.m','cInspectMap(lm)']
+                elif k==2:
+                    st['na']=True; out+=['ln = cs.mu.node','cInspectNode(ln)']
+                elif k==3:
+                    out+=['retB = bytes.Clone(cs.mu.buf)']
+                elif k==4:
+                    out+=['retM = maps.Clone(cs.mu.m)']
+                elif k==5:
+                    st['ba']=True; out+=['lb = cs.bufView()','cInspectBuf(lb)']
+                else:
+                    st['ba']=True; out+=['if len(cs.mu.buf) > 0 {','\tlb = cs.mu.buf[:1]','\tcInspectBuf(lb)','}']
+        elif r<.68:
+            # Access aliases (valid if live, invalid if unlocked or stale after relock)
+            if st['ba'] or wild:
+                out+=R.choice([
+                    ['cInspectBuf(lb)','_ = cReadBufNoEsc(lb)'],
+                    ['if len(lb) > 0 {','\t_ = lb[0]','}'],
+                    ['cInspectBuf(lb[:len(lb)])'],
+                    ['defer func() {','\tcInspectBuf(lb)','}()'],
+                ])
+            elif st['ma'] or wild:
+                out+=R.choice([
+                    ['cInspectMap(lm)','_ = cReadMapPtrNoEsc(&lm)'],
+                    ['if lm != nil {','\t_ = lm["a"]','}'],
+                ])
+            elif st['na'] or wild:
+                out+=['cInspectNode(ln)','_ = ln.Get()']
+        elif r<.76:
+            # Mutate confined fields / aliases (requires write lock and writable view)
+            if m in ('w','dw') or wild:
+                k=R.randrange(6)
+                if k==0:
+                    out+=['if len(cs.mu.buf) > 0 {','\tcs.mu.buf[0] = \'z\'','}']
+                elif k==1:
+                    out+=['cs.mu.buf = append(cs.mu.buf, \'a\')']
+                elif k==2:
+                    out+=['if cs.mu.m != nil {','\tcs.mu.m["k"] = 3','}']
+                elif k==3:
+                    out+=['if cs.mu.node != nil {','\tcs.mu.node.Set(5)','}']
+                elif k==4:
+                    out+=['_ = append(lb, \'q\')' if wild else 'cs.mu.buf = append(cs.mu.buf[:0], \'q\')']
+                else:
+                    out+=['cWriteBufNoEsc(lb)' if wild else 'cWriteMapPtrNoEsc(&lm)' if (st['ma'] and m in ('w','dw')) else 'cs.mu.buf = []byte("ok")']
+        elif r<.83:
+            # Ingress into confined fields (fresh vs external vs aliased)
+            if m in ('w','dw') or wild:
+                if wild:
+                    out+=R.choice([
+                        ['cs.mu.buf = cExtBuf'],
+                        ['cs.mu.m = cExtMap'],
+                        ['cs.mu.node = cExtNode'],
+                        ['{','\tfb := []byte("leak")','\tcEscBuf = fb','\tcs.mu.buf = fb','}'],
+                        ['{','\tfm := map[string]int{"a": 1}','\tcEscMap = fm','\tcs.mu.m = fm','}'],
+                        ['cs.mu.buf = lb'],
+                    ])
+                else:
+                    out+=R.choice([
+                        ['cs.mu.buf = []byte("fresh")'],
+                        ['cs.mu.buf = bytes.Clone(cExtBuf)'],
+                        ['cs.mu.m = map[string]int{"a": 7}'],
+                        ['cs.mu.m = maps.Clone(cExtMap)'],
+                        ['cs.mu.node = &cNode{v: 3}'],
+                        ['if cs.mu.node != nil {','\t_ = cs.mu.node.Get()','} else {','\tretB = nil','}'],
+                    ])
+        elif r<.92:
+            # Iterator confined read views (both []byte and value struct CMVCCKey)
+            k=R.randrange(6)
+            if k==0:
+                out+=[
+                    'for ok := it.First(); ok; ok = it.Next() {',
+                    '\tk := it.UnsafeKey()',
+                    '\tcInspectBuf(k)',
+                    '\tretB = bytes.Clone(k)',
+                    '\tif stop() {',
+                    '\t\tbreak',
+                    '\t}',
+                    '}',
+                    'it.Close()',
+                ]
+            elif k==1:
+                out+=[
+                    'for ok := it.First(); ok; ok = it.Next() {',
+                    '\tmk := it.UnsafeMVCCKey()',
+                    '\tcInspectBuf(mk.Key)',
+                    '\t_ = mk.TS.Wall',
+                    '\t_ = mk.Clone()',
+                    '\tif stop() {',
+                    '\t\tbreak',
+                    '\t}',
+                    '}',
+                    'it.Close()',
+                ]
+            elif k==2 and wild:
+                # Stale iterator view across loop Next()
+                out+=[
+                    '{',
+                    '\tvar prev []byte',
+                    '\tfor ok := it.First(); ok; ok = it.Next() {',
+                    '\t\tif prev != nil {',
+                    '\t\t\tcInspectBuf(prev)',
+                    '\t\t}',
+                    '\t\tprev = it.UnsafeKey()',
+                    '\t\tif stop() {',
+                    '\t\t\tbreak',
+                    '\t\t}',
+                    '\t}',
+                    '\tit.Close()',
+                    '}',
+                ]
+            elif k==3 and wild:
+                # Stale CMVCCKey across Next() or write to read-only view or closure relock
+                out+=R.choice([
+                    ['if it.First() {','\tmk := it.UnsafeMVCCKey()','\tif it.Next() {','\t\tcInspectBuf(mk.Key)','\t}','\tit.Close()','}'],
+                    ['if it.First() {','\tk := it.UnsafeKey()','\tif len(k) > 0 {','\t\tk[0] = \'!\'','\t}','\tit.Close()','}'],
+                    ['if it.First() {','\tmk := it.UnsafeMVCCKey()','\tif len(mk.Key) > 0 {','\t\tmk.Key[0] = \'!\'','\t}','\tit.Close()','}'],
+                    ['if it.First() {','\tk := it.UnsafeKey()','\tcEscFn = func() byte {','\t\tif it.First() {','\t\t\tcInspectBuf(k)','\t\t\tif len(k) > 0 {','\t\t\t\treturn k[0]','\t\t\t}','\t\t}','\t\treturn 0','\t}','\tit.Close()','}'],
+                ])
+            elif k==4 and wild:
+                # Escape iterator view via return/global/channel/any
+                out+=R.choice([
+                    ['if it.First() {','\tretB = it.UnsafeKey()','\tit.Close()','}'],
+                    ['if it.First() {','\tcEscBuf = it.UnsafeMVCCKey().Key','\tit.Close()','}'],
+                    ['if it.First() {','\tcEscSlice = append(cEscSlice, it.UnsafeKey())','\tit.Close()','}'],
+                    ['if it.First() {','\tcEscAny = it.UnsafeKey()','\tit.Close()','}'],
+                ])
+            else:
+                # Safe timestamp extraction across Next()
+                out+=[
+                    '{',
+                    '\tvar ts CTimestamp',
+                    '\tif it.First() {',
+                    '\t\tmk := it.UnsafeMVCCKey()',
+                    '\t\tts = mk.TS',
+                    '\t\tit.Next()',
+                    '\t\t_ = ts.Wall',
+                    '\t\tit.Close()',
+                    '\t}',
+                    '}',
+                ]
+        else:
+            # Noisy escapes, struct copies, & lvalueAddr bypass attempts
+            if wild:
+                out+=R.choice([
+                    ['cEscBuf = lb'],
+                    ['cEscMap = lm'],
+                    ['cEscNode = ln'],
+                    ['retB = lb'],
+                    ['retM = lm'],
+                    ['cEscSlice = append(cEscSlice, lb)'],
+                    ['select {','case cEscCh <- lb:','default:','}'],
+                    ['cEscAny = lb'],
+                    ['cEscFn = func() byte {','\tcs.mu.RLock()','\tcRLk(cs)','\tdefer cs.mu.RUnlock()','\tdefer cRUlk(cs)','\tcInspectBuf(lb)','\tif len(lb) > 0 {','\t\treturn lb[0]','\t}','\treturn 0','}'],
+                    ['cEscIntP = &cs.mu.arr[0]'],
+                    ['cEscIntP = &cs.mu.arr[:][0]'],
+                    ['cEscIntP = &cs.mu.sub.x'],
+                    ['cEscIntP = &cs.mu.n'],
+                    ['{','\tcs2 := *cs','\t_ = cs2','}'],
+                ])
+            elif m in ('w','dw'):
+                out+=['if cs.mu.node != nil {','\t_ = cs.mu.node.Get()','}']
+    return out
+
+for i in range(N):
+    Z[0]=R.choice([0,.06,.16,.30])
+    st=dict(m=None,ba=False,ma=False,na=False)
+    b=conf(R.randint(0,2),st)
+    if st['m'] in ('w','r'): b+=c_unl(st)
+    L+=[f'func C{i}(cs *CStore, it *CIter) ([]byte, map[string]int) {{','\tvar lb []byte','\tvar lm map[string]int','\tvar ln *cNode','\tvar retB []byte','\tvar retM map[string]int','\t_, _, _ = lb, lm, ln']+ind(b)+['\treturn retB, retM','}','']
+
 L+=['var H = []func(c Ch){']+[f'\tH{i},' for i in range(N)]+['}','','var N = []func(p []byte) []byte{']+[f'\tN{i},' for i in range(N)]+['}','']
+L+=['var C = []func(cs *CStore, it *CIter) ([]byte, map[string]int){']+[f'\tC{i},' for i in range(N)]+['}','']
 L+=['var NFlags = []int{']+[f'\t{fl},' for fl in n_flags]+['}','']
 L+=['var GMayFatal = map[int]bool{']+[f'\t{i}: true,' for i in g_fatal]+['}','']
 L+=['var F = []func(){']+[f'\tF{i},' for i in range(N)]+['}','','var G = []func(s []int, i, j, n int){']+[f'\tG{i},' for i in range(N)]+['}']
 body='\n'.join(L)
 hdr=['package gen','']
 imps=[]
+if 'bytes.' in body:
+    imps.append('"bytes"')
 if 'maps.' in body:
     imps.append('"maps"')
 if 'slices.' in body:

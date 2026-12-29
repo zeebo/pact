@@ -32,6 +32,7 @@ func Reset() {
 	for len(pCh) > 0 {
 		<-pCh
 	}
+	ResetConfined()
 }
 func Check() string {
 	if Err != "" {

@@ -77,4 +77,15 @@ func main() {
 		safely(func() { r = gen.N[i](p) })
 		return gen.CheckNever(p, r, gen.NFlags[i])
 	}, nil)
+	tally("C", len(gen.C), func(i int) string {
+		gen.Reset()
+		cs := gen.NewCStore()
+		it := gen.NewCIter()
+		var rb []byte
+		var rm map[string]int
+		if p := safely(func() { rb, rm = gen.C[i](cs, it) }); p != nil {
+			return fmt.Sprint(p)
+		}
+		return gen.CheckConfined(cs, it, rb, rm, nil)
+	}, nil)
 }
