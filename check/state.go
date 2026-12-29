@@ -147,7 +147,7 @@ func (s *state) clone() *state {
 }
 
 func (s *state) tethersOf(t term) []tether {
-	if t == "" || len(s.tied) == 0 {
+	if t == "" || t == "nil" || len(s.tied) == 0 || s.entails(eq(t, "nil")) {
 		return nil
 	}
 	var out []tether
@@ -172,7 +172,7 @@ func (s *state) tethersOf(t term) []tether {
 }
 
 func (s *state) freshOf(t term) (term, bool) {
-	if t == "" || len(s.fresh) == 0 {
+	if t == "" || t == "nil" || len(s.fresh) == 0 || s.entails(eq(t, "nil")) {
 		return "", false
 	}
 	if a, ok := s.fresh[t]; ok {
@@ -1103,7 +1103,7 @@ func (j *joiner) join(in []*state) *state {
 	}
 	for _, s := range pre {
 		for k, ths := range s.tied {
-			if !bad(k) {
+			if !bad(k) && k != "nil" && !s.entails(eq(k, "nil")) {
 				for _, th := range ths {
 					addTetherTo(out.tied, k, rewriteTether(s, th))
 				}

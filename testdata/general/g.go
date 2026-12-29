@@ -3201,3 +3201,27 @@ func useConfinedStructViews(it *confinedIter, target confinedMVCCKey) (confinedM
 	}
 	return bestKey, bestTS, bestSpan
 }
+
+//pact:owned
+type confinedStaged struct {
+	//pact:confined
+	staged *int
+}
+
+//pact:writes s
+func (s *confinedStaged) resolve() error {
+	if s.staged != nil {
+		_ = *s.staged
+		return nil
+	}
+	return nil
+}
+
+//pact:reads s
+func (s *confinedStaged) returnNilTethered() *int {
+	p := s.staged
+	if p == nil {
+		return p
+	}
+	return nil
+}
