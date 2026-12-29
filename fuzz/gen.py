@@ -795,8 +795,10 @@ def conf(d,st):
                     ['retB = lb'],
                     ['retM = lm'],
                     ['cEscSlice = append(cEscSlice, lb)'],
-                    ['select {','case cEscCh <- lb:','default:','}'],
+                    ['select {','case cEscCh <- cs.mu.buf:','default:','}'] if m is not None else ['select {','case cEscCh <- lb:','default:','}'],
                     ['cEscAny = lb'],
+                    ['{','\tvar bx any = lb','\tswitch v := bx.(type) {','\tcase []byte:','\t\tcEscBuf = v','\t}','}'],
+                    ['if b() {','\tcs.mu.Lock()','\tcLk(cs)','\tdefer func(p []byte) { cEscBuf = p }(cs.mu.buf)','\tcUlk(cs)','\tcs.mu.Unlock()','}'] if m is None else ['cEscBuf = cs.mu.buf'],
                     ['cEscFn = func() byte {','\tcs.mu.RLock()','\tcRLk(cs)','\tdefer cs.mu.RUnlock()','\tdefer cRUlk(cs)','\tcInspectBuf(lb)','\tif len(lb) > 0 {','\t\treturn lb[0]','\t}','\treturn 0','}'],
                     ['cEscIntP = &cs.mu.arr[0]'],
                     ['cEscIntP = &cs.mu.arr[:][0]'],
@@ -808,11 +810,28 @@ def conf(d,st):
                 out+=['if cs.mu.node != nil {','\t_ = cs.mu.node.Get()','}']
     return out
 
+c_single_faults=[
+    ['cs.mu.Lock()','cLk(cs)','select {','case cEscCh <- cs.mu.buf:','default:','}','cUlk(cs)','cs.mu.Unlock()'],
+    ['cs.mu.Lock()','cLk(cs)','var bx any = cs.mu.buf','switch v := bx.(type) {','case []byte:','\tretB = v','}','cUlk(cs)','cs.mu.Unlock()'],
+    ['if it.First() {','\tvar bx any = it.UnsafeKey()','\tswitch v := bx.(type) {','\tcase []byte:','\t\tretB = v','\t}','\tit.Close()','}'],
+    ['if b() {','\tcs.mu.Lock()','\tcLk(cs)','\tdefer cInspectBuf(cs.mu.buf)','\tcUlk(cs)','\tcs.mu.Unlock()','}'],
+    ['for range 2 {','\tcs.mu.Lock()','\tcLk(cs)','\tdefer cInspectBuf(cs.mu.buf)','\tcUlk(cs)','\tcs.mu.Unlock()','}'],
+    ['cs.mu.Lock()','cLk(cs)','lb = cs.mu.buf','cUlk(cs)','cs.mu.Unlock()','cs.mu.Lock()','cLk(cs)','cInspectBuf(lb)','cUlk(cs)','cs.mu.Unlock()'],
+    ['var prev []byte','for ok := it.First(); ok; ok = it.Next() {','\tif prev != nil {','\t\tcInspectBuf(prev)','\t}','\tprev = it.UnsafeKey()','\tif stop() {','\t\tbreak','\t}','}','it.Close()'],
+    ['if it.First() {','\tmk := it.UnsafeMVCCKey()','\tif it.Next() {','\t\tcInspectBuf(mk.Key)','\t}','\tit.Close()','}'],
+    ['if it.First() {','\tk := it.UnsafeKey()','\tcEscFn = func() byte {','\t\tif it.First() {','\t\t\tcInspectBuf(k)','\t\t\tif len(k) > 0 {','\t\t\t\treturn k[0]','\t\t\t}','\t\t}','\t\treturn 0','\t}','\tit.Close()','}'],
+    ['cs.mu.Lock()','cLk(cs)','cEscIntP = &cs.mu.arr[0]','cUlk(cs)','cs.mu.Unlock()'],
+    ['cs.mu.Lock()','cLk(cs)','cEscIntP = &cs.mu.sub.x','cUlk(cs)','cs.mu.Unlock()'],
+]
+
 for i in range(N):
-    Z[0]=R.choice([0,.06,.16,.30])
-    st=dict(m=None,ba=False,ma=False,na=False)
-    b=conf(R.randint(0,2),st)
-    if st['m'] in ('w','r'): b+=c_unl(st)
+    if i < len(c_single_faults):
+        b = c_single_faults[i]
+    else:
+        Z[0]=R.choice([0,.06,.16,.30])
+        st=dict(m=None,ba=False,ma=False,na=False)
+        b=conf(R.randint(0,2),st)
+        if st['m'] in ('w','r'): b+=c_unl(st)
     L+=[f'func C{i}(cs *CStore, it *CIter) ([]byte, map[string]int) {{','\tvar lb []byte','\tvar lm map[string]int','\tvar ln *cNode','\tvar retB []byte','\tvar retM map[string]int','\t_, _, _ = lb, lm, ln']+ind(b)+['\treturn retB, retM','}','']
 
 L+=['var H = []func(c Ch){']+[f'\tH{i},' for i in range(N)]+['}','','var N = []func(p []byte) []byte{']+[f'\tN{i},' for i in range(N)]+['}','']

@@ -671,11 +671,15 @@ shallowly confined to the struct's guard token:
   pointers) to the struct's guard token.
 - Reading through a tethered value requires read access to the guard token;
   writing through it requires write access.
+- Releasing or clearing a non-`fact` guard token (for example `Unlock` or
+  iterator `Next`) expires existing tethers tied to it, so re-acquiring the
+  token later does not revive stale aliases or views.
 - A tethered value cannot escape into globals, other fields, channels,
-  goroutines, returns (unless declared with `confined` on the function), or
-  calls whose parameter does not promise [`noescape`](#noescape) (and
-  `never write` when only read access is held). Cloning with `maps.Clone`,
-  `slices.Clone`, or `bytes.Clone` produces an untethered copy.
+  goroutines, non-inline closures (when the guard is not a `fact`), returns
+  (unless declared with `confined` on the function), or calls whose parameter
+  does not promise [`noescape`](#noescape) (and `never write` when only read
+  access is held). Cloning with `maps.Clone`, `slices.Clone`, or `bytes.Clone`
+  produces an untethered copy.
 - Writing into a confined field requires `nil`, a fresh local allocation
   (which then becomes tethered to the field's guard), or a value already
   tethered to the same field (such as `s.mu.items = append(s.mu.items, x)`).

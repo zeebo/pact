@@ -3251,3 +3251,28 @@ func useConfinedAddrHelpers(s *confinedStore, it *confinedIter) int64 {
 	}
 	return 0
 }
+
+//pact:noescape p
+//pact:never write(p)
+//pact:nopanic
+func readBufNoEsc(p []byte) int { return len(p) }
+
+func useConfinedTypeSwitchAndDefer(s *confinedStore, it *confinedIter, cond bool) []byte {
+	var out []byte
+	if it.First() {
+		var a any = it.Key()
+		switch v := a.(type) {
+		case []byte:
+			out = bytes.Clone(v)
+		case int:
+			_ = v
+		}
+		it.Close()
+	}
+	if cond {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		defer readBufNoEsc(s.mu.buf) // runs before RUnlock (LIFO)
+	}
+	return out
+}

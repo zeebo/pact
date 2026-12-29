@@ -42,6 +42,7 @@ type fn struct {
 	rangeVars       map[*ast.RangeStmt]*types.Var
 	rangeIdxVars    map[*ast.RangeStmt]*types.Var
 	switchVars      map[*ast.SwitchStmt]*types.Var
+	typeSwitchVars  map[*ast.TypeSwitchStmt]*types.Var
 	selectVars      map[ast.Stmt][2]*types.Var
 	intKinds        map[term]types.BasicKind
 	intHeadroom     map[term]int64
@@ -99,9 +100,11 @@ type graph struct {
 	reach       [][]bool          // reach[b][s]: s can run after b
 	site        map[string]int    // the block that creates each id
 	conds       map[ast.Expr]bool // nodes that branch on their value
-	switchTag   map[ast.Expr]*ast.SwitchStmt
-	switchCase  map[ast.Expr]*ast.SwitchStmt
-	selectComm  map[ast.Stmt]*ast.CommClause
+	switchTag        map[ast.Expr]*ast.SwitchStmt
+	switchCase       map[ast.Expr]*ast.SwitchStmt
+	typeSwitchAssign map[*ast.AssignStmt]*ast.TypeSwitchStmt
+	typeSwitchCase   map[*ast.CaseClause]*ast.TypeSwitchStmt
+	selectComm       map[ast.Stmt]*ast.CommClause
 	rangeFunc   map[*ast.RangeStmt]bool
 	inRangeFunc map[*ast.ReturnStmt]*ast.RangeStmt
 	skip        map[ast.Node]bool // nodes handled elsewhere
@@ -133,6 +136,7 @@ func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.S
 		noAddr:  map[*types.Var]bool{},
 		inlined: map[*ast.FuncLit]bool{}, graphs: map[*ast.BlockStmt]*graph{}, resVars: map[*ast.FuncLit][]*types.Var{},
 		rangeVars: map[*ast.RangeStmt]*types.Var{}, rangeIdxVars: map[*ast.RangeStmt]*types.Var{}, switchVars: map[*ast.SwitchStmt]*types.Var{},
+		typeSwitchVars: map[*ast.TypeSwitchStmt]*types.Var{},
 		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, intHeadroom: map[term]int64{}, termTypes: map[term]types.Type{}, dataOf: map[term]term{}, doneOf: map[term]term{}, names: map[string]string{}, loopInvReported: map[token.Pos]bool{},
 	}
 	var root ast.Node = node
@@ -1625,6 +1629,7 @@ func (f *fn) graph(body *ast.BlockStmt) *graph {
 	g := &graph{
 		site: map[string]int{}, conds: map[ast.Expr]bool{},
 		switchTag: map[ast.Expr]*ast.SwitchStmt{}, switchCase: map[ast.Expr]*ast.SwitchStmt{},
+		typeSwitchAssign: map[*ast.AssignStmt]*ast.TypeSwitchStmt{}, typeSwitchCase: map[*ast.CaseClause]*ast.TypeSwitchStmt{},
 		selectComm: map[ast.Stmt]*ast.CommClause{}, rangeFunc: map[*ast.RangeStmt]bool{}, inRangeFunc: map[*ast.ReturnStmt]*ast.RangeStmt{},
 		skip: map[ast.Node]bool{}, marks: map[ast.Node]directive{},
 	}
@@ -1701,6 +1706,12 @@ func (f *fn) graph(body *ast.BlockStmt) *graph {
 			}
 		case *ast.TypeSwitchStmt:
 			clauses(n.Body)
+			if as, ok := n.Assign.(*ast.AssignStmt); ok {
+				g.typeSwitchAssign[as] = n
+				for _, cc := range n.Body.List {
+					g.typeSwitchCase[cc.(*ast.CaseClause)] = n
+				}
+			}
 		case *ast.SelectStmt:
 			clauses(n.Body)
 			for _, cc := range n.Body.List {
@@ -2235,11 +2246,30 @@ func (f *fn) block(g *graph, b *cfg.Block) []*state {
 		f.selectCase(cc.Comm)
 	}
 	if cc, ok := b.Stmt.(*ast.CaseClause); ok && b.Kind == cfg.KindSwitchCaseBody {
-		if v, ok := f.info.Implicits[cc].(*types.Var); ok && !isPtr(v.Type()) {
-			if op := f.op(v.Type(), "copy"); op != nil && op.Never {
-				f.report(cc.Pos(), "a %s must never be copied", f.checker.str(v.Type()))
+		if v, ok := f.info.Implicits[cc].(*types.Var); ok {
+			if !isPtr(v.Type()) {
+				if op := f.op(v.Type(), "copy"); op != nil && op.Never {
+					f.report(cc.Pos(), "a %s must never be copied", f.checker.str(v.Type()))
+				}
+				f.copiedDefs(cc.Pos(), v.Type())
+				f.copiedConfined(cc.Pos(), v.Type())
 			}
-			f.copiedDefs(cc.Pos(), v.Type())
+			if ts := g.typeSwitchCase[cc]; ts != nil {
+				if x := f.st.env[f.typeSwitchVars[ts]]; x != "" && typeContainsConfineable(v.Type()) {
+					if !f.clean(v) {
+						f.checkTetherEscape("storing into "+v.Name(), x, cc.Pos())
+					} else {
+						_, isFresh := f.st.freshOf(x)
+						if len(f.st.tethersOf(x)) > 0 || isFresh {
+							nt := f.fresh(cc.Pos(), 0, v.Name())
+							f.recordKind(nt, v.Type())
+							f.st.env[v] = nt
+							f.propagateTethers(nt, x)
+							f.propagateFresh(nt, x)
+						}
+					}
+				}
+			}
 		}
 	}
 	for i, n := range b.Nodes {
@@ -2577,7 +2607,15 @@ func (f *fn) stmt(n ast.Node) {
 	case *ast.AssignStmt:
 		if len(n.Rhs) == 1 {
 			if ta, ok := ast.Unparen(n.Rhs[0]).(*ast.TypeAssertExpr); ok && ta.Type == nil {
-				f.expr(ta.X)
+				x := f.expr(ta.X)
+				if ts := f.frame().g.typeSwitchAssign[n]; ts != nil && x != "" {
+					v := f.typeSwitchVars[ts]
+					if v == nil {
+						v = types.NewVar(ts.Pos(), f.pkg, "‹tsw›", f.info.TypeOf(ta.X))
+						f.typeSwitchVars[ts] = v
+					}
+					f.st.env[v] = x
+				}
 				return
 			}
 		}
@@ -2742,6 +2780,7 @@ func (f *fn) selectCase(st ast.Stmt) {
 		ch := f.st.env[vs[0]]
 		v := f.st.env[vs[1]]
 		ct := f.info.TypeOf(s.Chan)
+		f.checkTetherEscape("sending "+src(s.Value)+" on "+src(s.Chan), v, s.Pos())
 		if op := f.op(ct, "send"); op != nil {
 			b := binding{{valuePH, v}, {chanPH, ch}}
 			for _, cl := range op.Clauses {

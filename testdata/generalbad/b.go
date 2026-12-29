@@ -3019,3 +3019,39 @@ func badGuardedAddrBypasses(s *badAddrGuarded) {
 	m2 := s.mu.m
 	badMutateMapPtr(&m2) // want "writing through &m2 needs Own.s.mu."
 }
+
+//pact:noescape p
+//pact:never write(p)
+//pact:nopanic
+func badReadBufNoEsc(p []byte) int { return len(p) }
+
+func badConfinedSelectTypeSwitchDefer(s *badConfinedStore, it *badConfinedIter, ch chan []byte, sink func([]byte), cond bool) []byte {
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		select {
+		case ch <- s.mu.buf: // want "sending s.mu.buf on ch would escape its guard Own.s.mu."
+		default:
+		}
+	}()
+
+	if cond {
+		s.mu.Lock()
+		defer sink(s.mu.buf) // want "passing s.mu.buf to sink would escape its guard Own.s.mu."
+		s.mu.Unlock()
+	}
+	for range 2 {
+		s.mu.Lock()
+		defer badReadBufNoEsc(s.mu.buf) // want "reading through s.mu.buf needs read Own.s.mu."
+		s.mu.Unlock()
+	}
+
+	it.First()
+	var a any = it.Key()
+	switch v := a.(type) {
+	case []byte:
+		return v // want "returning v would escape its guard BadIterValid.it."
+	case badConfinedOwned: // want "copying a badConfinedOwned would copy its confined field m"
+	}
+	return nil
+}

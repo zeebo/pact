@@ -975,6 +975,39 @@ func (j *joiner) join(in []*state) *state {
 		}
 	}
 
+	// Helper to rewrite tethers from an incoming state into surviving terms.
+	rewriteTether := func(s *state, th tether) tether {
+		if bad(th.tok.args) {
+			parts := th.tok.terms()
+			lost := false
+			for i, p := range parts {
+				if !bad(p) {
+					continue
+				}
+				if al := alias(s, p); len(al) > 0 {
+					parts[i] = al[0]
+				} else {
+					lost = true
+					break
+				}
+			}
+			if lost {
+				th.tok = tok{name: confinedLostTok}
+				th.owner = ""
+			} else {
+				th.tok.args = strings.Join(parts, "\x00")
+			}
+		}
+		if bad(th.owner) {
+			if al := alias(s, th.owner); len(al) > 0 {
+				th.owner = al[0]
+			} else {
+				th.owner = ""
+			}
+		}
+		return th
+	}
+
 	// Deferred calls.
 	out.defers = nil
 	for lvl := range pre[0].defers {
@@ -1060,59 +1093,72 @@ func (j *joiner) join(in []*state) *state {
 			if bad(ds[i].when.A) || bad(ds[i].when.B) {
 				ds[i].when, ds[i].may = Atom{}, true
 			}
-			if bad(ds[i].args) {
-				var ts []term
-				for _, t := range strings.Split(ds[i].args, "\x00") {
+			args := strings.Split(ds[i].args, "\x00")
+			changed := false
+			for argIdx, t := range args {
+				if t != "‹old?›" && !bad(t) {
+					continue
+				}
+				changed = true
+				resolved := false
+				if t != "‹old?›" {
 					if v := alias(pre[0], t); len(v) > 0 && !ds[i].may && ds[i].when == (Atom{}) {
-						t = v[0]
+						cand := v[0]
+						allEq := true
 						for _, s := range pre {
-							if !s.entails(eq(t, strings.Split(s.defers[lvl][i].args, "\x00")[len(ts)])) {
-								t = "‹old?›"
+							if lvl >= len(s.defers) || i >= len(s.defers[lvl]) {
+								allEq = false
+								break
+							}
+							sArgs := strings.Split(s.defers[lvl][i].args, "\x00")
+							if argIdx >= len(sArgs) || !s.entails(eq(cand, sArgs[argIdx])) {
+								allEq = false
+								break
 							}
 						}
-					} else {
-						t = "‹old?›"
+						if allEq {
+							args[argIdx] = cand
+							resolved = true
+						}
 					}
-					ts = append(ts, t)
 				}
-				ds[i].args = strings.Join(ts, "\x00")
+				if !resolved {
+					var dt term
+					for _, s := range pre {
+						if lvl >= len(s.defers) {
+							continue
+						}
+						for _, d := range s.defers[lvl] {
+							if d.call != ds[i].call {
+								continue
+							}
+							sArgs := strings.Split(d.args, "\x00")
+							if argIdx >= len(sArgs) {
+								continue
+							}
+							for _, th := range s.tethersOf(sArgs[argIdx]) {
+								if dt == "" {
+									dt = prefix + fmt.Sprintf("d%d_%d_%d", lvl, i, argIdx) + idClose
+								}
+								addTetherTo(out.tied, dt, rewriteTether(s, th))
+							}
+						}
+					}
+					if dt != "" {
+						args[argIdx] = dt
+					} else {
+						args[argIdx] = "‹old?›"
+					}
+				}
+			}
+			if changed {
+				ds[i].args = strings.Join(args, "\x00")
 			}
 		}
 		out.defers = append(out.defers, ds)
 	}
 	// Tethers join by sound union: if a value may be tethered on any path,
 	// it stays tethered after the join.
-	rewriteTether := func(s *state, th tether) tether {
-		if bad(th.tok.args) {
-			parts := th.tok.terms()
-			lost := false
-			for i, p := range parts {
-				if !bad(p) {
-					continue
-				}
-				if al := alias(s, p); len(al) > 0 {
-					parts[i] = al[0]
-				} else {
-					lost = true
-					break
-				}
-			}
-			if lost {
-				th.tok = tok{name: confinedLostTok}
-				th.owner = ""
-			} else {
-				th.tok.args = strings.Join(parts, "\x00")
-			}
-		}
-		if bad(th.owner) {
-			if al := alias(s, th.owner); len(al) > 0 {
-				th.owner = al[0]
-			} else {
-				th.owner = ""
-			}
-		}
-		return th
-	}
 	for _, v := range slices.SortedFunc(maps.Keys(out.env), byPos) {
 		outTerm := out.env[v]
 		for _, s := range pre {
