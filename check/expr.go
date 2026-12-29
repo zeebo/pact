@@ -530,13 +530,19 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.giveStructInvariants(sl.Elem(), id, e.Pos())
 			return id
 		}
-		if arr, ok := under(f.info.TypeOf(e.X)).(*types.Array); ok && len(f.structInvariants[typeKey(arr.Elem())]) > 0 {
-			id := f.fresh(e.Lbrack, 0, src(e))
-			f.recordKind(id, arr.Elem())
-			f.learnTypeBounds(id, arr.Elem())
-			f.learnPureDefs(arr.Elem(), id, e.Pos())
-			f.giveStructInvariants(arr.Elem(), id, e.Pos())
-			return id
+		if arr, ok := under(f.info.TypeOf(e.X)).(*types.Array); ok {
+			hasTeth := len(f.st.tethersOf(x)) > 0 && typeContainsConfineable(arr.Elem())
+			if hasTeth || len(f.structInvariants[typeKey(arr.Elem())]) > 0 {
+				id := f.fresh(e.Lbrack, 0, src(e))
+				f.recordKind(id, arr.Elem())
+				f.learnTypeBounds(id, arr.Elem())
+				f.learnPureDefs(arr.Elem(), id, e.Pos())
+				f.giveStructInvariants(arr.Elem(), id, e.Pos())
+				if hasTeth {
+					f.propagateTethers(id, x)
+				}
+				return id
+			}
 		}
 		return ""
 
@@ -2059,6 +2065,16 @@ func (f *fn) pathStepsFull(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Typ
 				f.addTethers(t, f.fieldTethers(curKey, key, stepOwner))
 			} else if addrOnly && !last {
 				pendingConfined = f.fieldTethers(curKey, key, stepOwner)
+			}
+		} else if !ptr && len(f.st.tethersOf(stepOwner)) > 0 && typeContainsConfineable(fd.Type()) {
+			if addrOnly {
+				addrTeth = f.st.tethersOf(stepOwner)
+			} else if !write {
+				if t == "" {
+					t = f.fresh(e.Sel.Pos(), 0, src(e))
+					f.recordKind(t, fd.Type())
+				}
+				f.propagateTethers(t, stepOwner)
 			}
 		}
 		if !write && !addrOnly && len(f.invariants[key]) > 0 {

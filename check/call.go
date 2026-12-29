@@ -120,8 +120,12 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 				}
 			} else if methodPtr && !isPtr(s.Recv()) {
 				valToPtr = true
+				origRecv := recv
 				if f.root(x.X) != nil || recv == "" {
 					recv = f.addr(x.X)
+				}
+				if origRecv != "" && recv != "" && recv != origRecv {
+					f.propagateTethers(recv, origRecv)
 				}
 			} else if !methodPtr && isPtr(s.Recv()) {
 				// Calling a value method on a pointer copies *p at this point.
@@ -492,10 +496,12 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				continue
 			}
 			f.midExprMut++
+			oldTerm := f.st.env[m.v]
 			delete(f.st.env, m.v)
 			nt := f.fresh(e.Lparen, 500+i, m.v.Name())
 			f.recordKind(nt, m.v.Type())
 			f.st.env[m.v] = nt
+			f.propagateTethers(nt, oldTerm)
 			f.learnPureDefs(m.v.Type(), nt, e.Pos())
 		}
 	}

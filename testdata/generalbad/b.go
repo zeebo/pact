@@ -2865,3 +2865,57 @@ func (v *badViewImpl) View() (r map[string]int) { return nil }
 func badConfinedIfaceRefine(v *badViewImpl) { // want "returns a confined result that isn't declared here"
 	var _ badViewIface = v
 }
+
+// Slice-bearing value structs returned from //pact:confined read methods.
+
+type badConfinedTimestamp struct {
+	WallTime int64
+}
+
+type badConfinedMVCCKey struct {
+	Key       []byte
+	Timestamp badConfinedTimestamp
+}
+
+type badConfinedSpan struct {
+	Key, EndKey []byte
+}
+
+type badConfinedRangeStack struct {
+	keys [][]byte
+}
+
+//pact:noescape s
+//pact:never write(s)
+func (s *badConfinedRangeStack) Count() int { return len(s.keys) }
+
+//pact:noescape s
+func (s *badConfinedRangeStack) Clear() { s.keys = nil }
+
+//pact:borrows read BadIterValid(it)
+//pact:confined read r to BadIterValid(it)
+func (it *badConfinedIter) UnsafeKey() (r badConfinedMVCCKey) { return badConfinedMVCCKey{Key: it.key} }
+
+//pact:borrows read BadIterValid(it)
+//pact:confined read r to BadIterValid(it)
+func (it *badConfinedIter) RangeBounds() (r badConfinedSpan) { return badConfinedSpan{Key: it.key, EndKey: it.key} }
+
+//pact:borrows read BadIterValid(it)
+//pact:confined read r to BadIterValid(it)
+func (it *badConfinedIter) RangeKeys() (r badConfinedRangeStack) { return badConfinedRangeStack{} }
+
+func badConfinedStructViewUse(it *badConfinedIter) (badConfinedMVCCKey, []byte) {
+	it.First()
+	k := it.UnsafeKey()
+	k.Key[0] = 1 // want "k.Key is a read-only confined view, so it can't be written through"
+	k.Timestamp = badConfinedTimestamp{WallTime: 5} // must not clear k's tether
+	sp := it.RangeBounds()
+	rk := it.RangeKeys()
+	rk.Clear() // want "rk is a read-only confined view, so it can't be written through"
+	_ = badConfinedSpan{Key: sp.Key} // want "storing sp.Key in Key would escape its guard BadIterValid.it."
+	it.Next()
+	_ = k.Key[0] // want "reading through k.Key needs read BadIterValid.it."
+	_ = sp.EndKey[0] // want "reading through sp.EndKey needs read BadIterValid.it."
+	_ = rk.Count() // want "reading through rk needs read BadIterValid.it."
+	return k, sp.Key // want "returning k would escape its guard BadIterValid.it." "returning sp.Key would escape its guard BadIterValid.it."
+}

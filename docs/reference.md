@@ -682,9 +682,12 @@ shallowly confined to the struct's guard token:
 
 On a **function or method**: `//pact:confined [read] result to Token(args)`
 
-Declares that a returned map, slice, or pointer is tethered to `Token(args)`
-(and read-only if `read` is present), allowing a function to return a borrowed
-view without copying.
+Declares that a returned map, slice, pointer, interface, or struct/array
+containing one is tethered to `Token(args)` (and read-only if `read` is
+present), allowing a function to return a borrowed view without copying.
+Reading a map, slice, pointer, or nested slice-bearing field out of a tethered
+struct propagates the tether; reading plain scalar/value fields (such as a
+timestamp or integer) does not.
 
 ```go
 type Cache struct {

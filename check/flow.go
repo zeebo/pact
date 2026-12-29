@@ -2453,12 +2453,16 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 		if x != "" && key != "" {
 			f.learn(le(key, "len("+x+")", -1))
 		}
-		if s.Value != nil && !isBlank(s.Value) && len(f.structInvariants[typeKey(t.Elem())]) > 0 {
+		hasTeth := len(f.st.tethersOf(x)) > 0 && typeContainsConfineable(t.Elem())
+		if s.Value != nil && !isBlank(s.Value) && (hasTeth || len(f.structInvariants[typeKey(t.Elem())]) > 0) {
 			value = f.fresh(s.Pos(), 3, "")
 			f.recordKind(value, t.Elem())
 			f.learnTypeBounds(value, t.Elem())
 			f.learnPureDefs(t.Elem(), value, s.Pos())
 			f.giveStructInvariants(t.Elem(), value, s.Pos())
+			if hasTeth {
+				f.propagateTethers(value, x)
+			}
 		}
 	case *types.Map:
 		f.checkTetherAccess(s.X, x, s.Pos(), false)
@@ -3015,8 +3019,11 @@ func (f *fn) evalAssignTarget(l ast.Expr, t term, from ast.Expr) {
 func (f *fn) commitAssignTarget(l ast.Expr, pos token.Pos) {
 	if v := f.root(l); f.clean(v) { // part of a local variable
 		f.noteVarMutated(v)
+		oldTerm := f.st.env[v]
 		delete(f.st.env, v)
-		f.st.env[v] = f.fresh(exprPos(l), 700, v.Name())
+		nt := f.fresh(exprPos(l), 700, v.Name())
+		f.st.env[v] = nt
+		f.propagateTethers(nt, oldTerm)
 		return
 	}
 	f.overwrite(l, pos)

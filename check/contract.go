@@ -1454,6 +1454,39 @@ func isConfineableType(t types.Type) bool {
 	return false
 }
 
+func typeContainsConfineable(t types.Type) bool {
+	return typeContainsConfineableSeen(t, nil)
+}
+
+func typeContainsConfineableSeen(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Map, *types.Slice, *types.Pointer, *types.Interface:
+		return true
+	case *types.Struct:
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		for fd := range u.Fields() {
+			if typeContainsConfineableSeen(fd.Type(), seen) {
+				return true
+			}
+		}
+	case *types.Array:
+		return typeContainsConfineableSeen(u.Elem(), seen)
+	}
+	if _, ok := types.Unalias(t).(*types.TypeParam); ok {
+		return true
+	}
+	return false
+}
+
 func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *types.Signature) error {
 	from := k.c.pkg.Path()
 	switch verb {
@@ -1578,8 +1611,8 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		if err != nil || resIdx < 0 || resIdx >= sig.Results().Len() {
 			return fmt.Errorf("no result named %q", word)
 		}
-		if !isConfineableType(sig.Results().At(resIdx).Type()) {
-			return fmt.Errorf("confined result %s must be a map, slice, or pointer", word)
+		if !typeContainsConfineable(sig.Results().At(resIdx).Type()) {
+			return fmt.Errorf("confined result %s must be or contain a map, slice, or pointer", word)
 		}
 		as, err := k.asserts(tokText)
 		if err != nil {

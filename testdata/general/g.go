@@ -3128,3 +3128,76 @@ func useConfinedIter(it *confinedIter) []byte {
 	}
 	return out
 }
+
+// Slice-bearing value structs returned from //pact:confined read methods
+// (like MVCCKey, Span, and opaque RangeKeyStack).
+
+type confinedTimestamp struct {
+	WallTime int64
+	Logical  int32
+}
+
+type confinedMVCCKey struct {
+	Key       []byte
+	Timestamp confinedTimestamp
+}
+
+//pact:noescape k
+//pact:never write(k)
+func (k confinedMVCCKey) Equal(other confinedMVCCKey) bool {
+	return bytes.Equal(k.Key, other.Key) && k.Timestamp == other.Timestamp
+}
+
+//pact:noescape k
+//pact:never write(k)
+func (k confinedMVCCKey) Clone() confinedMVCCKey {
+	return confinedMVCCKey{Key: bytes.Clone(k.Key), Timestamp: k.Timestamp}
+}
+
+type confinedSpan struct {
+	Key, EndKey []byte
+}
+
+type confinedRangeStack struct {
+	keys [][]byte
+}
+
+//pact:noescape s
+//pact:never write(s)
+func (s *confinedRangeStack) Count() int { return len(s.keys) }
+
+//pact:borrows read IterValid(it)
+//pact:confined read r to IterValid(it)
+func (it *confinedIter) UnsafeKey() (r confinedMVCCKey) { return confinedMVCCKey{Key: it.key} }
+
+//pact:borrows read IterValid(it)
+//pact:confined read r to IterValid(it)
+func (it *confinedIter) RangeBounds() (r confinedSpan) { return confinedSpan{Key: it.key, EndKey: it.key} }
+
+//pact:borrows read IterValid(it)
+//pact:confined read r to IterValid(it)
+func (it *confinedIter) RangeKeys() (r confinedRangeStack) { return confinedRangeStack{} }
+
+func useConfinedStructViews(it *confinedIter, target confinedMVCCKey) (confinedMVCCKey, confinedTimestamp, confinedSpan) {
+	var bestKey confinedMVCCKey
+	var bestTS confinedTimestamp
+	var bestSpan confinedSpan
+	for ok := it.First(); ok; ok = it.Next() {
+		k := it.UnsafeKey()
+		if k.Equal(target) {
+			bestKey = k.Clone()
+		}
+		bestTS = k.Timestamp // pure value struct: not tethered
+		if len(k.Key) > 0 {
+			_ = k.Key[0]
+		}
+		sp := it.RangeBounds()
+		if len(sp.Key) > 0 && len(sp.EndKey) > 0 {
+			_ = sp.Key[0] + sp.EndKey[0]
+		}
+		bestSpan = confinedSpan{Key: bytes.Clone(sp.Key), EndKey: bytes.Clone(sp.EndKey)}
+		rk := it.RangeKeys()
+		_ = rk.Count()
+	}
+	return bestKey, bestTS, bestSpan
+}
