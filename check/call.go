@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/types/typeutil"
@@ -80,11 +81,15 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 			}
 			f.method(x, s, recv)
 			if len(s.Index()) > 1 { // promoted: find the embedded value
-				if recv == "" && !isPtr(s.Recv()) {
+				if !isPtr(s.Recv()) && (recv == "" || (methodPtr && f.root(x.X) != nil)) {
 					recv = f.addr(x.X)
 				}
 				if t, embTyp, err := f.fieldPath(recv, s.Recv(), s.Index()[:len(s.Index())-1], methodPtr); err == nil && recv != "" {
-					recv = t
+					if !methodPtr && isPtr(embTyp) {
+						recv = ""
+					} else {
+						recv = t
+					}
 					valToPtr = methodPtr && !isPtr(embTyp)
 				} else {
 					recv = ""
@@ -94,12 +99,21 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 				}
 			} else if methodPtr && !isPtr(s.Recv()) {
 				valToPtr = true
-				if recv == "" {
+				if f.root(x.X) != nil || recv == "" {
 					recv = f.addr(x.X)
 				}
+			} else if !methodPtr && isPtr(s.Recv()) {
+				// Calling a value method on a pointer copies *p at this point.
+				recv = ""
 			}
 			if need {
 				recv = f.named(recv, x.X, 0)
+			}
+			if len(s.Index()) > 1 && !methodPtr {
+				if fk := embedded(s.Recv(), s.Index()[:len(s.Index())-1]); fk != "" && len(f.invariants[fk]) > 0 {
+					recv = f.named(recv, x.X, 0)
+					f.giveFieldInvariants(fk, recv, x.Pos())
+				}
 			}
 			if valToPtr && recv != "" {
 				f.learn(ne(recv, "nil"))
@@ -170,6 +184,12 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 	if shift == 1 && len(out) > 1 {
 		if methodSel != nil && len(e.Args) > 0 {
 			f.methodExprRecv(e.Args[0], methodSel, out[1])
+			if fun != nil && !isPtr(recvType(fun)) && isPtr(methodSel.Recv()) {
+				out[1] = ""
+				if need {
+					out[1] = f.named("", e.Args[0], 0)
+				}
+			}
 		}
 		out = append([]term{out[1]}, out[2:]...)
 	}
@@ -278,7 +298,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	name := src(e.Fun)
 	b := binding{{recvPH, ops[0]}}
 	pre, res := "p", "r"
-	safe := f.neverReturns(e)
+	safe := false
 	if fun == nil { // perhaps one of our own parameters
 		if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
 			if v, ok := f.info.Uses[id].(*types.Var); ok {
@@ -295,12 +315,17 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			}
 		}
 	}
+	isGoExit := ct.has("goexit")
+	if ct.has("noreturn") {
+		safe = true
+	}
 	for i, t := range ops[1:] {
 		b = append(b, [2]string{ph(pre, i), t})
 	}
 	var retBounds []retBound
 	var retNonNil uint64
-	if info, ok := f.checker.inferredNoPanicInfo(fun); ok {
+	if !isGoExit {
+		if info, ok := f.checker.inferredNoPanicInfo(fun); ok {
 		nonNilOK := true
 		if info.NonNil&1 != 0 {
 			nonNilOK = ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
@@ -374,17 +399,20 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				}
 			}
 		}
+		}
 	}
 	places := f.places(e, pre)
 	var lent []tok
 	if ct != nil {
-		safe = safe || ct.has("nopanic")
-		if fun != nil && types.IsInterface(recvType(fun)) {
-			safe = safe && ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
-		} else if fun != nil && isPtr(recvType(fun)) && slices.ContainsFunc(ct.Clauses, func(cl Clause) bool {
-			return cl.Verb == "nopanic" && cl.From == preludePath
-		}) {
-			safe = safe && ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
+		if !isGoExit {
+			safe = safe || ct.has("nopanic")
+			if fun != nil && types.IsInterface(recvType(fun)) {
+				safe = safe && ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
+			} else if fun != nil && isPtr(recvType(fun)) && slices.ContainsFunc(ct.Clauses, func(cl Clause) bool {
+				return cl.Verb == "nopanic" && cl.From == preludePath
+			}) {
+				safe = safe && ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
+			}
 		}
 		f.functionArgs(e, ct, b, name)
 		lent = f.demand(e, ct, b, places, name)
@@ -394,10 +422,23 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 			f.st.toks[t] = hold{}
 		}
 	}
+	resetMutated := func() {
+		for i, m := range f.callMutates[e] {
+			if m.readOnly || !f.clean(m.v) {
+				continue
+			}
+			delete(f.st.env, m.v)
+			nt := f.fresh(e.Pos(), 500+i, m.v.Name())
+			f.recordKind(nt, m.v.Type())
+			f.st.env[m.v] = nt
+			f.learnPureDefs(m.v.Type(), nt, e.Pos())
+		}
+	}
 	if !safe {
 		st := f.st
 		f.st = st.clone()
 		give()
+		resetMutated()
 		if ct != nil {
 			for _, cl := range ct.Clauses {
 				if cl.Verb == "always" {
@@ -407,13 +448,18 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				}
 			}
 		}
-		recoverable := fun == nil || fun.FullName() != "runtime.Goexit"
-		f.mayPanicKind(e.Pos(), name, recoverable)
+		recoverable := !isGoExit && (fun == nil || fun.FullName() != "runtime.Goexit")
+		f.mayPanicKind(e.Pos(), name, recoverable, isGoExit)
 		f.st = st
 	}
 	give()
+	resetMutated()
 
 	out := make([]term, sig.Results().Len())
+	if fun != nil && len(out) == 1 && ops[0] != "" && f.checker.isPure(fun) {
+		out[0] = ops[0] + "." + fun.Name() + "()"
+		f.recordKind(out[0], sig.Results().At(0).Type())
+	}
 	if ct != nil {
 		for i := range out {
 			if out[i] == "" {
@@ -430,6 +476,22 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				for _, a := range f.line(e, cl, b, places) {
 					f.give(a, b.atoms(cl.If), e.Pos())
 				}
+			}
+		}
+	}
+	for i := range out {
+		if out[i] != "" {
+			f.recordKind(out[i], sig.Results().At(i).Type())
+			f.learnPureDefs(sig.Results().At(i).Type(), out[i], e.Pos())
+		}
+	}
+	if fun != nil && ops[0] != "" && len(out) == 1 && out[0] != "" {
+		switch funcKey(fun) {
+		case "context.Context.Done":
+			f.doneOf[out[0]] = ops[0]
+		case "context.Context.Err":
+			if u, ok := f.st.find(mkTok(ctxDoneTok, []term{ops[0]})); ok && f.st.toks[u].certain() {
+				f.learn(ne(out[0], "nil"))
 			}
 		}
 	}
@@ -690,6 +752,17 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 			}
 		}
 	}
+	if typeKey(from) != typeKey(to) {
+		if f.typeHasInvariants(to) {
+			f.checkConvertedInvariants(to, t, e.Pos())
+		} else if pTo, ok := under(to).(*types.Pointer); ok && f.typeHasInvariants(pTo.Elem()) {
+			if !f.info.Types[e.Args[0]].IsNil() && (t == "" || !f.st.entails(eq(t, "nil"))) {
+				if pFrom, ok := under(from).(*types.Pointer); !ok || typeKey(pFrom.Elem()) != typeKey(pTo.Elem()) {
+					f.checkConvertedInvariants(pTo.Elem(), "", e.Pos())
+				}
+			}
+		}
+	}
 	_, tp1 := types.Unalias(to).(*types.TypeParam)
 	_, tp2 := types.Unalias(from).(*types.TypeParam)
 	if tp1 || tp2 {
@@ -744,6 +817,20 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	}
 	if types.Identical(from.Underlying(), to.Underlying()) {
 		return t
+	}
+	if isStringType(to) && isByteSlice(from) || isByteSlice(to) && isStringType(from) {
+		id := f.fresh(e.Pos(), 0, src(e))
+		if t != "" {
+			f.learn(eq("len("+id+")", "len("+t+")"))
+			if tv := f.info.Types[e.Args[0]]; tv.Value != nil && tv.Value.Kind() == constant.String {
+				f.learn(eq("len("+id+")", intTerm(int64(len(constant.StringVal(tv.Value))))))
+			} else if s, ok := strings.CutPrefix(f.st.theory().norm(t), "c:\""); ok {
+				if unq, err := strconv.Unquote("\"" + s); err == nil {
+					f.learn(eq("len("+id+")", intTerm(int64(len(unq)))))
+				}
+			}
+		}
+		return id
 	}
 	if fb, ok1 := under(from).(*types.Basic); ok1 && fb.Info()&types.IsInteger != 0 {
 		if tb, ok2 := under(to).(*types.Basic); ok2 && tb.Info()&types.IsInteger != 0 {
@@ -962,6 +1049,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			}
 			f.made(t, id, e.Pos())
 			if st, ok := t.Underlying().(*types.Struct); ok {
+				f.checkZeroInvariants(t, e.Pos())
 				f.fill(t, st, id, e.Pos(), true)
 				f.fillNested(t, st, id, e.Pos())
 			} else if arr, ok := t.Underlying().(*types.Array); ok && arr.Len() > 0 {

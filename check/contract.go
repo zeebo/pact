@@ -225,7 +225,54 @@ func typeOpEqual(a, b TypeOp) bool {
 }
 
 func ruleEqual(a, b Rule) bool {
-	return a.Becomes == b.Becomes && assertEqual(a.Then, b.Then) && slices.EqualFunc(a.If, b.If, assertEqual)
+	return a.Becomes == b.Becomes && slices.Equal(a.Vars, b.Vars) && assertEqual(a.Then, b.Then) && slices.EqualFunc(a.If, b.If, assertEqual)
+}
+
+func invariantEqual(a, b Invariant) bool {
+	return a.Field == b.Field && slices.EqualFunc(a.A, b.A, assertEqual) && slices.Equal(a.If, b.If)
+}
+
+func invariantKey(inv Invariant) string {
+	var b strings.Builder
+	b.WriteString(inv.Field)
+	b.WriteString("|[")
+	for i, a := range inv.A {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAssertKey(&b, a)
+	}
+	b.WriteString("]|[")
+	for i, c := range inv.If {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAtomKey(&b, c)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func validatePureSig(sig *types.Signature) error {
+	if sig == nil || sig.Recv() == nil {
+		return fmt.Errorf("pure can only be used on a method")
+	}
+	if isPtr(sig.Recv().Type()) {
+		return fmt.Errorf("pure requires a value receiver, not a pointer")
+	}
+	if types.IsInterface(sig.Recv().Type()) {
+		return fmt.Errorf("pure can't be used on an interface method")
+	}
+	if sig.TypeParams().Len() > 0 {
+		return fmt.Errorf("pure methods can't have method type parameters")
+	}
+	if sig.Params().Len() != 0 {
+		return fmt.Errorf("pure methods must take no arguments")
+	}
+	if sig.Results().Len() != 1 {
+		return fmt.Errorf("pure methods must return exactly one value")
+	}
+	return nil
 }
 
 func clauseMentions(cl Clause, s string) bool {
@@ -279,6 +326,10 @@ func (c *Contract) never(param int, op string) bool {
 	return c != nil && slices.ContainsFunc(c.Clauses, func(cl Clause) bool {
 		return cl.Verb == "never" && cl.Op == op && cl.Param == param
 	})
+}
+
+func (c *Contract) noescape(param int) bool {
+	return c.never(param, "store") && c.never(param, "go") && c.never(param, "return")
 }
 
 // merge returns the union of two contracts for the same function. Clauses from
@@ -651,6 +702,38 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 				err = fmt.Errorf("len works on slices, strings and arrays here")
 			}
 			return symbol{t: "len(" + s.t + ")", typ: types.Typ[types.Int]}, err
+		}
+		if sel, ok := e.Fun.(*ast.SelectorExpr); ok && len(e.Args) == 0 {
+			s, err := k.term(sel.X)
+			if err != nil {
+				return symbol{}, err
+			}
+			if s.typ == nil {
+				return symbol{}, fmt.Errorf("%s has no methods", types.ExprString(sel.X))
+			}
+			if isPtr(s.typ) {
+				return symbol{}, fmt.Errorf("can't call %s through a pointer; only value receivers can be pure", types.ExprString(e))
+			}
+			obj, idx, _ := types.LookupFieldOrMethod(s.typ, false, k.c.pkg, sel.Sel.Name)
+			fn, ok := obj.(*types.Func)
+			if !ok {
+				return symbol{}, fmt.Errorf("no value method %s", types.ExprString(e))
+			}
+			if !k.c.isPure(fn) {
+				return symbol{}, fmt.Errorf("%s isn't marked //pact:pure", types.ExprString(e))
+			}
+			t := s.t
+			if len(idx) > 1 {
+				var embTyp types.Type
+				t, embTyp, err = k.c.fieldPath(s.t, s.typ, idx[:len(idx)-1], false)
+				if err != nil {
+					return symbol{}, err
+				}
+				if isPtr(embTyp) {
+					return symbol{}, fmt.Errorf("can't call %s through a pointer; only value receivers can be pure", types.ExprString(e))
+				}
+			}
+			return symbol{t: t + "." + fn.Name() + "()", typ: fn.Signature().Results().At(0).Type()}, nil
 		}
 	case *ast.SelectorExpr:
 		if id, ok := e.X.(*ast.Ident); ok {
@@ -1136,6 +1219,21 @@ func (k *compiler) assert(e ast.Expr) (Assert, error) {
 	}
 	if call, ok := e.(*ast.CallExpr); ok {
 		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "len" {
+			fun, read := cutRead(call.Fun)
+			if !read && len(call.Args) == 0 && k.resolve(fun) == nil {
+				if sel, ok := fun.(*ast.SelectorExpr); ok {
+					isPkg := false
+					if pid, ok := sel.X.(*ast.Ident); ok {
+						if _, err := k.lookup(pid.Name); err != nil && k.pkg(pid.Name) != nil {
+							isPkg = true
+						}
+					}
+					if !isPkg {
+						a, err := k.atom(e)
+						return Assert{Cmp: []Atom{a}}, err
+					}
+				}
+			}
 			return k.token(call)
 		}
 	}
@@ -1287,12 +1385,17 @@ func (c *checker) hasMust(a Assert) bool {
 func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *types.Signature) error {
 	from := k.c.pkg.Path()
 	switch verb {
-	case "nopanic", "free", "noreturn":
+	case "nopanic", "free", "noreturn", "goexit", "pure":
 		if text != "" {
 			return fmt.Errorf("%s takes no arguments", verb)
 		}
 		if verb == "noreturn" && !assume {
 			return fmt.Errorf("noreturn can't be proven: use //pact:assume noreturn")
+		}
+		if verb == "pure" {
+			if err := validatePureSig(sig); err != nil {
+				return err
+			}
 		}
 		ct.Clauses = append(ct.Clauses, Clause{Verb: verb, Assumed: assume, From: from})
 		return nil
@@ -1503,6 +1606,9 @@ func (c *checker) refines(impl, spec *Contract) string {
 	// What an interface only assumes is believed of every implementation.
 	if spec.proves("nopanic") && !impl.has("nopanic") {
 		return "isn't known to be nopanic"
+	}
+	if spec.proves("goexit") && !impl.has("goexit") && !impl.has("noreturn") {
+		return "isn't known to goexit"
 	}
 	for _, cl := range spec.Clauses {
 		if cl.Verb == "never" && !cl.Assumed && !impl.never(cl.Param, cl.Op) {

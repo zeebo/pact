@@ -6,13 +6,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
 	"os"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
+	"testing"
+	"time"
 	"unsafe"
+
+	"github.com/zeebo/pact/testdata/dep"
 )
 
 // ---- a lock that pact has never heard of ----
@@ -1285,4 +1292,370 @@ func usePaddedTallyLocal() {
 	u.incPromoted()
 	u.incExplicit()
 	_ = u.useReadPromoted()
+}
+
+// ---- pure methods and field invariants ----
+
+type fakeRoot struct {
+	version uint64
+}
+
+//pact:fact ValidRoot(r fakeRoot)
+
+//pact:assume provides ValidRoot(r) if err == nil
+func (r fakeRoot) Validate() (err error) { return nil }
+
+//pact:permit FenceGuarded(mu sync.Mutex)
+
+//pact:on new provides FenceGuarded(v.mu)
+//pact:on read borrows read FenceGuarded(v.mu)
+//pact:on write borrows FenceGuarded(v.mu)
+type fakeFence struct {
+	//pact:const
+	//pact:invariant ValidRoot(initial)
+	initial fakeRoot
+
+	//pact:guards FenceGuarded(mu)
+	mu sync.Mutex
+	//pact:invariant ValidRoot(seen.Get()) if seen.IsSome()
+	seen dep.Maybe[fakeRoot]
+}
+
+//pact:requires ValidRoot(init)
+func newFakeFence(init fakeRoot) *fakeFence {
+	return &fakeFence{initial: init}
+}
+
+//pact:provides ValidRoot(root) if ok
+func (f *fakeFence) snapshot() (root fakeRoot, ok bool) {
+	f.mu.Lock()
+	seen := f.seen
+	f.mu.Unlock()
+	if seen.IsSome() {
+		return seen.Get(), true
+	}
+	return f.initial, true
+}
+
+//pact:requires ValidRoot(r)
+func (f *fakeFence) learn(r fakeRoot) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if seen := f.seen; seen.IsNone() || r.version > seen.Get().version {
+		f.seen = dep.Some(r)
+	}
+}
+
+//pact:provides ValidRoot(result0.Get()) if result0.IsSome()
+func maybeValidRoot(r fakeRoot, ok bool) dep.Maybe[fakeRoot] {
+	if !ok {
+		return dep.None[fakeRoot]()
+	}
+	if err := r.Validate(); err != nil {
+		return dep.None[fakeRoot]()
+	}
+	return dep.Some(r)
+}
+
+func (f *fakeFence) storeMaybe(r fakeRoot, ok bool) {
+	m := maybeValidRoot(r, ok)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seen = m
+}
+
+func (f *fakeFence) resetSeen() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var empty dep.Maybe[fakeRoot]
+	f.seen = empty
+	f.seen = dep.None[fakeRoot]()
+}
+
+//pact:fn change requires ValidRoot(current)
+//pact:fn change provides ValidRoot(result0.Get()) if result1 == nil && result0.IsSome()
+//pact:provides ValidRoot(root) if err == nil
+func (f *fakeFence) commit(change func(current fakeRoot) (dep.Maybe[fakeRoot], error)) (root fakeRoot, err error) {
+	cur := f.initial
+	changed, err := change(cur)
+	if err != nil {
+		return fakeRoot{}, err
+	}
+	if changed.IsNone() {
+		return cur, nil
+	}
+	next := changed.Get()
+	f.mu.Lock()
+	f.seen = dep.Some(next)
+	f.mu.Unlock()
+	return next, nil
+}
+
+//pact:provides ValidRoot(root) if err == nil
+func useFakeFenceCommit(f *fakeFence) (root fakeRoot, err error) {
+	return f.commit(func(current fakeRoot) (dep.Maybe[fakeRoot], error) {
+		if current.version == 0 {
+			return dep.None[fakeRoot](), nil
+		}
+		next := fakeRoot{version: current.version + 1}
+		if err := next.Validate(); err != nil {
+			return dep.None[fakeRoot](), err
+		}
+		return dep.Some(next), nil
+	})
+}
+
+func useDepPureAndInvariants() {
+	dep.MarkDepValid(42)
+	h := dep.DepHolder{Val: 42}
+	_ = h.Val
+	var z dep.DepZeroSafeHolder
+	if z.Opt.IsSome() {
+		_ = z.Opt.Get()
+	}
+	r := dep.NewReply(7)
+	if r.IsReply() {
+		//pact:assert r.Reply() == 7
+		_ = r.Reply()
+	}
+	e := dep.Right[int, string]("ok")
+	if !e.IsLeft() {
+		//pact:assert e.Right() == "ok"
+		_ = e.Right()
+	}
+}
+
+type nonNegCounter struct {
+	//pact:invariant n >= 0
+	n int
+	//pact:invariant ValidRoot(buf.Get()) if buf.IsSome()
+	buf dep.Maybe[fakeRoot]
+}
+
+func useNonNegCounter() int {
+	var c nonNegCounter
+	c.n++
+	n := c.n
+	//pact:assert n >= 0
+	return n
+}
+
+type fakeObs struct {
+	Decided dep.Maybe[fakeRoot]
+}
+
+type fakeHandler struct {
+	//pact:invariant ValidRoot(latest.Decided.Get()) if latest.Decided.IsSome()
+	latest fakeObs
+}
+
+// 1. Reading subfield h.latest.Decided directly triggers latest's invariant.
+// 2. Unnamed result0.Get() in provides with defer cancel() uses zero value on recover.
+// 3. Returning dep.Left(latest.Decided) propagates result.Left().IsSome() back to latest.Decided.IsSome().
+//
+//pact:provides ValidRoot(result0.Get()) if err == nil && result0.IsSome()
+func readSubfieldWithDefer(h *fakeHandler, cancel func()) (dep.Maybe[fakeRoot], error) {
+	defer cancel()
+	d := h.latest.Decided
+	if d.IsSome() {
+		return dep.Some(d.Get()), nil
+	}
+	return dep.None[fakeRoot](), nil
+}
+
+//pact:provides ValidRoot(result.Left().Get()) if err == nil && result.IsLeft() && result.Left().IsSome()
+func returnEitherDirect(h *fakeHandler) (result dep.Either[dep.Maybe[fakeRoot], int], err error) {
+	return dep.Left[dep.Maybe[fakeRoot], int](h.latest.Decided), nil
+}
+
+// ---- goexit and prelude additions ----
+
+//pact:goexit
+func mustFail(t testing.TB, msg string) {
+	t.Helper()
+	t.Fatal(msg)
+}
+
+func useTestingGoexit(t *testing.T, b *testing.B, tb testing.TB, n *Node, err error, m dep.Maybe[int]) int {
+	if n == nil {
+		return 0
+	}
+	n.mu.Acquire()
+	defer n.mu.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	//pact:assert err == nil
+	if !m.IsSome() {
+		b.Fatal("empty")
+	}
+	if m.Get() < 0 {
+		tb.SkipNow()
+	}
+	if m.Get() == 0 {
+		mustFail(t, "zero")
+	}
+	return m.Get()
+}
+
+func useRuntimeGoexit(n *Node, err error) {
+	if n == nil {
+		return
+	}
+	n.mu.Acquire()
+	defer n.mu.Release()
+	if err != nil {
+		runtime.Goexit()
+	}
+	//pact:assert err == nil
+}
+
+//pact:nopanic
+//pact:noescape a, b
+//pact:never write(a), write(b)
+func usePreludeHelpers(a, b []byte, s string, err1, err2 error) []byte {
+	_ = errors.Join(err1, err2)
+	ctx1 := context.Background()
+	ctx2 := context.TODO()
+	//pact:assert ctx1 != nil
+	//pact:assert ctx2 != nil
+	_, _ = ctx1, ctx2
+	_ = bytes.Equal(a, b)
+	c := bytes.Clone(a)
+	_ = strings.Clone(s)
+	sc := slices.Clone(a)
+	sc = slices.Clip(sc)
+	_ = sc
+	slices.Reverse(c)
+	t0 := time.Now()
+	_ = time.Since(t0)
+	_ = time.Until(t0)
+	c = binary.LittleEndian.AppendUint16(c, 1)
+	c = binary.LittleEndian.AppendUint32(c, 2)
+	c = binary.LittleEndian.AppendUint64(c, 3)
+	c = binary.BigEndian.AppendUint16(c, 4)
+	c = binary.BigEndian.AppendUint32(c, 5)
+	c = binary.BigEndian.AppendUint64(c, 6)
+	return c
+}
+
+// ---- cross-package typed //pact:rule ----
+
+func useOutcomeCrossPkg(o dep.Outcome) int {
+	if o.IsApplied() {
+		return o.Applied()
+	}
+	if o.IsRejected() {
+		if m := o.Rejected(); m.IsSome() {
+			return m.Get()
+		}
+		return 0
+	}
+	if m := o.Unknown(); m.IsSome() {
+		return m.Get()
+	}
+	return 0
+}
+
+// ---- branch-preserving if A || B { <exits> } ----
+
+//pact:provides ValidRoot(decision.Get()) if err == nil && decision.IsSome()
+func readDisjReturn(h *fakeHandler, cancel func()) (decision dep.Maybe[fakeRoot], err error) {
+	decision, err = readSubfieldWithDefer(h, cancel)
+	if err != nil || decision.IsNone() {
+		return decision, err
+	}
+	return decision, nil
+}
+
+//pact:provides ValidRoot(decision.Get()) if err == nil && decision.IsSome()
+func readNegConjReturn(h *fakeHandler, cancel func()) (decision dep.Maybe[fakeRoot], err error) {
+	decision, err = readSubfieldWithDefer(h, cancel)
+	if !(err == nil && decision.IsSome()) {
+		return decision, err
+	}
+	return decision, nil
+}
+
+// ---- non-escaping &x ----
+
+//pact:noescape r
+func (r *fakeRoot) decodeInPlace(v uint64) {
+	r.version = v
+}
+
+//pact:noescape r
+//pact:never write(r)
+func (r *fakeRoot) inspectInPlace() uint64 {
+	return r.version
+}
+
+//pact:provides ValidRoot(root) if err == nil
+func useNonEscapingMethod(v uint64) (root fakeRoot, err error) {
+	var decoded fakeRoot
+	decoded.decodeInPlace(v)
+	if err := decoded.Validate(); err != nil {
+		return fakeRoot{}, err
+	}
+	// Read-only noescape preserves ValidRoot(decoded).
+	_ = decoded.inspectInPlace()
+	return decoded, nil
+}
+
+//pact:fn change noescape next
+//pact:provides ValidRoot(result0) if err == nil
+func useNonEscapingFnInClosure(f *fakeFence, change func(next *fakeRoot)) (fakeRoot, error) {
+	return f.commit(func(current fakeRoot) (dep.Maybe[fakeRoot], error) {
+		next := current
+		next.version++
+		change(&next)
+		if err := next.Validate(); err != nil {
+			return dep.None[fakeRoot](), err
+		}
+		return dep.Some(next), nil
+	})
+}
+
+// ---- len preservation through string([]byte) and []byte(string) ----
+
+//pact:nopanic
+func useStringBytesLen(s string, b []byte) (string, []byte) {
+	src := string([]byte("abcdef"))
+	_ = src[2:]
+	lit := "abcdef"
+	bLit := []byte(lit)
+	_ = bLit[5]
+	b2 := []byte(s)
+	//pact:assert len(b2) == len(s)
+	s2 := string(b)
+	//pact:assert len(s2) == len(b)
+	return s2, b2
+}
+
+// ---- <-ctx.Done() implies ctx.Err() != nil ----
+
+//pact:provides err != nil
+func waitCtxSelect(ctx context.Context, ch <-chan struct{}) (err error) {
+	for {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+			//pact:assert err != nil
+			return err
+		case <-ch:
+		}
+	}
+}
+
+//pact:provides err != nil
+func waitCtxDirect(ctx context.Context) (err error) {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+//pact:provides err != nil
+func waitCtxSaved(ctx context.Context) (err error) {
+	done := ctx.Done()
+	<-done
+	return ctx.Err()
 }

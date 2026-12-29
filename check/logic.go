@@ -123,6 +123,17 @@ type theory struct {
 	sssp  map[int][]int64
 }
 
+func termBetter(a, b term) bool {
+	ca, cb := isConst(a), isConst(b)
+	if ca != cb {
+		return ca
+	}
+	if len(a) != len(b) {
+		return len(a) < len(b)
+	}
+	return a < b
+}
+
 func newTheory(atoms map[Atom]bool) *theory {
 	th := &theory{ids: map[string]term{}}
 	list := make([]Atom, 0, len(atoms))
@@ -130,30 +141,67 @@ func newTheory(atoms map[Atom]bool) *theory {
 		list = append(list, a)
 	}
 	slices.SortFunc(list, cmpAtom)
+	var queue []Atom
+	addEq := func(a Atom) {
+		x, y := th.norm(a.A), th.norm(a.B)
+		if x == y {
+			return
+		}
+		if atomicID(x) || atomicID(y) {
+			if !atomicID(x) || atomicID(y) && x < y {
+				x, y = y, x
+			}
+			if atomicID(x) && !strings.Contains(y, x) {
+				th.ids[x] = y // neither has a rewritable id left, so there is no cycle
+				kept := th.sub[:0]
+				for _, s := range th.sub {
+					if strings.Contains(s[0], x) || strings.Contains(s[1], x) {
+						queue = append(queue, eq(s[0], s[1]))
+					} else {
+						kept = append(kept, s)
+					}
+				}
+				th.sub = kept
+				return
+			}
+		}
+		if isConst(x) && isConst(y) {
+			th.dead = true
+			return
+		}
+		if termBetter(x, y) {
+			x, y = y, x
+		}
+		if strings.Contains(y, x) {
+			return
+		}
+		kept := th.sub[:0]
+		for _, s := range th.sub {
+			s0, s1 := replaceTerm(s[0], x, y), replaceTerm(s[1], x, y)
+			if s0 != s[0] || s1 != s[1] {
+				queue = append(queue, eq(s0, s1))
+			} else {
+				kept = append(kept, s)
+			}
+		}
+		th.sub = append(kept, [2]term{x, y})
+	}
+	var compound []Atom
 	for _, a := range list {
 		if a.Op != "==" {
 			continue
 		}
-		x, y := th.norm(a.A), th.norm(a.B)
-		if x == y {
-			continue
+		if atomicID(a.A) || atomicID(a.B) {
+			addEq(a)
+		} else {
+			compound = append(compound, a)
 		}
-		if !atomicID(x) || atomicID(y) && x < y {
-			x, y = y, x
-		}
-		switch {
-		case atomicID(x) && !strings.Contains(y, x):
-			th.ids[x] = y // neither has a rewritable id left, so there is no cycle
-		case isConst(x) && isConst(y):
-			th.dead = true
-		default: // two fields, or a field and a constant
-			if isConst(x) {
-				x, y = y, x
-			}
-			if !strings.Contains(y, x) {
-				th.sub = append(th.sub, [2]term{x, y})
-			}
-		}
+	}
+	queue = append(queue, compound...)
+	for steps := 0; len(queue) > 0 && !th.dead && steps < 512; steps++ {
+		a := queue[0]
+		queue = queue[1:]
+		addEq(a)
 	}
 	for _, a := range list {
 		if a.Op == "==" {
@@ -346,8 +394,8 @@ func replaceTerm(t, old, new term) term {
 	if rest, ok := strings.CutPrefix(t, old+"."); ok {
 		return new + "." + rest
 	}
-	if t == "len("+old+")" {
-		return "len(" + new + ")"
+	if inner, ok := strings.CutPrefix(t, "len("); ok && strings.HasSuffix(inner, ")") {
+		return "len(" + replaceTerm(inner[:len(inner)-1], old, new) + ")"
 	}
 	return t
 }

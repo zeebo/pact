@@ -32,14 +32,17 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 | [`borrows`](#borrows) | function | built in | the caller needs this, and keeps it |
 | [`nopanic`](#nopanic) | function | built in | can't panic |
 | [`noreturn`](#noreturn) | function | built in | ends the process |
+| [`goexit`](#goexit) | function | built in | ends the goroutine (runs defers, never returns) |
 | [`never`](#never) | function | built in | what won't be done to a parameter |
 | [`fn`](#fn) | function | built in | a contract for a function parameter |
 | [`free`](#free) | function | built in | has nothing to say |
+| [`pure`](#pure) | method | built in | deterministic value getter usable in contracts |
 | [`reads`](#reads-writes), [`writes`](#reads-writes) | function | shorthand | needs access to owned data |
 | [`noescape`](#noescape) | function | shorthand | doesn't keep a parameter |
 | [`const`](#const) | field | built in | never changes |
 | [`where`](#where) | field | built in | what an abstract token means here |
 | [`guards`](#guards) | field | shorthand | what a lock protects |
+| [`invariant`](#invariant) | field | built in | facts or comparisons that always hold for this field |
 | [`on`](#on) | type | built in | what an operation needs or gives |
 | [`strict`](#strict) | type | built in | every method needs a contract |
 | [`owned`](#owned) | struct type | shorthand | fields need `Own` |
@@ -73,6 +76,7 @@ constant added: `m <= n+1`. A boolean can stand alone: `ok`, `!ok`.
 | `x.f` | if `x` is a pointer, `f` must be marked [`const`](#const) |
 | `&x` | the address of a variable, only inside a body |
 | `len(x)` | for slices, strings and arrays |
+| `x.M()` | a zero-argument [`pure`](#pure) method on a non-pointer value `x` |
 | constants, `nil`, `true`, `false` | including signed numeric literals such as `-1` |
 
 If a name matches more than one slot in a signature (for example, a parameter
@@ -232,8 +236,11 @@ func (l *Library) Use() {
 
 `//pact:rule A && B gives C`
 
-C follows from A and B. A and B are facts or comparisons. C is a fact, or a
-`read` permit. Pact uses the rule on its own whenever it needs C.
+`//pact:rule (x T, ...) A && B gives C`
+
+C follows from A and B. A and B are facts or comparisons. C is a fact, a `read`
+permit, or a comparison (for a typed binder whose type is declared in this
+package). Pact uses the rule on its own whenever it needs C.
 
 ```go
 //pact:fact Applied(n int)
@@ -259,7 +266,9 @@ func example(n int) {
 One token can be exchanged for another, with [`turn`](#turn). A `fact` can't
 become a `permit` or `must`, because a fact can be reused.
 
-Names in a rule stand for any value. Rules are trusted, and appear in the audit.
+Without a typed binder list `(x T, ...)`, names in a rule stand for any value.
+With one, bound names carry their Go type, allowing pure method calls and field
+selections. Rules are trusted, and appear in the audit.
 
 ## Contracts
 
@@ -415,6 +424,18 @@ process if `f` panics.
 The function ends the process, like `os.Exit`. Nothing after a call to it has to
 be checked. It can't be proven, so it needs `assume`.
 
+### `goexit`
+
+`//pact:goexit`
+
+`//pact:assume goexit`
+
+The function terminates the current goroutine, like `runtime.Goexit` or
+`testing.TB.Fatal`. Code after a call to it is unreachable on the normal path,
+while defers run (unrecoverably) and held `must` tokens or borrows are still
+checked for leaks. Without `assume`, pact verifies that the body has no
+reachable normal return.
+
 ### `never`
 
 `//pact:never op(p), op(q), ...`
@@ -502,6 +523,51 @@ the same `fn` lines. Method values aren't supported. Wrap them in a literal.
 The function has nothing to say. It only matters for types marked
 [`strict`](#strict).
 
+### `pure`
+
+`//pact:pure`
+
+Marks a zero-argument, single-result, value-receiver method as a deterministic
+function of its receiver value. Calls to `pure` methods can appear as values in
+contracts (`m.Get()`, `m.IsSome()`, `m.Get().Version`) and as boolean
+conditions (`m.IsSome()`, `!m.IsSome()`).
+
+Pact checks that a `pure` method does not dereference pointers, read package
+variables, index or slice mutable memory (slices or maps), allocate reference
+types, perform channel/concurrency/defer operations, or call non-pure functions.
+Calling a `pure` method through a pointer in a contract is rejected; copy the
+value first.
+
+Single-return `pure` methods are automatically evaluated on zero values so
+importers know facts such as `Maybe[T]{}.IsSome() == false`.
+
+```go
+type Maybe[T any] struct {
+	t  T
+	ok bool
+}
+
+//pact:pure
+func (m Maybe[T]) IsSome() bool { return m.ok }
+
+//pact:pure
+//pact:requires m.IsSome()
+func (m Maybe[T]) Get() T { return m.t }
+
+//pact:provides m.IsSome()
+//pact:provides m.Get() == t
+func Some[T any](t T) (m Maybe[T]) { return Maybe[T]{t, true} }
+
+//pact:provides !result0.IsSome()
+func None[T any]() Maybe[T] { return Maybe[T]{} }
+
+func example(x int) int {
+	m := Some(x)
+	_ = None[int]().Get() // error: None[int].IsSome() == true
+	return m.Get()
+}
+```
+
 ## Fields
 
 These go above a struct field, or after it on the same line.
@@ -556,6 +622,47 @@ It works on embedded fields too. Use the type's name: `where Inside(Mutex) = ...
 
 Shorthand, on a field `mu`, for `where Inside(mu) = A`. See
 [Locks](guide.md#locks).
+
+### `invariant`
+
+`//pact:invariant A`
+`//pact:invariant A if C`
+
+States that `A` holds for the field's value whenever it is read, and checks `A`
+whenever the field is initialized or assigned. `A` and `C` may mention only the
+field's own name (plus constants, fields, `len`, and [`pure`](#pure) methods).
+`A` may contain only [`fact`](#fact) tokens and comparisons (never permits or
+musts).
+
+Taking the address of a field with an invariant, mutating a subfield or array
+element of it directly, or calling a pointer-receiver method on it is rejected.
+If the field's zero value does not satisfy the invariant, zero-constructing the
+enclosing struct (such as `var s S`, `new(S)`, `make([]S, n)`, or omitting the
+field in a literal) is also rejected.
+
+```go
+//pact:fact Valid(n int)
+
+type Box struct {
+	//pact:invariant Valid(v) if v > 0
+	v int
+}
+
+//pact:requires Valid(n)
+func setGood(b *Box, n int) {
+	b.v = n
+}
+
+func setBad(b *Box) {
+	b.v = 5 // error: invariant on b.v requires Valid(5)
+}
+
+//pact:provides Valid(n) if ok
+func get(b *Box) (n int, ok bool) {
+	n = b.v
+	return n, n > 0
+}
+```
 
 ## Types
 
@@ -784,11 +891,15 @@ The prelude has contracts for:
 - `sync.Mutex` and `sync.RWMutex`, including `TryLock`
 - `sync/atomic` typed pointer methods (`Bool`, `Int32`, `Int64`, `Uint32`,
   `Uint64`, `Uintptr`, `Pointer`), which don't panic on non-nil receivers
-- `context.Context.Err` and `context.Context.Done`, which don't panic on
-  non-nil contexts
-- `bytes.Compare` and `strings.Compare`, which don't panic
-- `errors.New` and `fmt.Errorf`, whose results aren't nil
-- `os.Exit`, `log.Fatal`, `log.Fatalf` and `log.Fatalln`, which don't return
+- `context.Background`, `context.TODO` (`nopanic`, non-nil), and
+  `context.Context.Err` / `context.Context.Done` (`nopanic` on non-nil contexts)
+- `bytes.Compare`, `bytes.Equal`, `bytes.Clone`, `strings.Compare`,
+  `strings.Clone`, `slices.Clone`, `slices.Clip`, `slices.Reverse`, `time.Now`,
+  `time.Since`, `time.Until`, and `encoding/binary` `AppendUint16`/`32`/`64`
+- `errors.New`, `errors.Join`, and `fmt.Errorf`
+- `os.Exit`, `log.Fatal`, `log.Fatalf` and `log.Fatalln` (`noreturn`)
+- `runtime.Goexit` and `testing.TB` / `*testing.T` / `*testing.B` / `*testing.F`
+  `Fatal`, `Fatalf`, `FailNow`, `Skip`, `Skipf`, and `SkipNow` (`goexit`)
 - `io.Reader`, `io.Writer`, and the `Read` and `Write` methods of a few common
   types, which don't keep the buffer
 

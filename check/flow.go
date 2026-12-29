@@ -26,10 +26,13 @@ type fn struct {
 	bind     binding   // placeholders to entry values
 	captured map[*types.Var]bool
 
-	assigned map[*types.Var]bool
-	dirty    map[*types.Var]string
-	inlined  map[*ast.FuncLit]bool
-	noAddr   map[*types.Var]bool
+	assigned        map[*types.Var]bool
+	dirty           map[*types.Var]string
+	nonEscapingAddr map[*types.Var]bool
+	callMutates     map[*ast.CallExpr][]callMut
+	outerFns        map[*types.Var]*Contract
+	inlined         map[*ast.FuncLit]bool
+	noAddr          map[*types.Var]bool
 
 	st        *state
 	frames    []*frame
@@ -39,7 +42,9 @@ type fn struct {
 	switchVars map[*ast.SwitchStmt]*types.Var
 	selectVars map[ast.Stmt][2]*types.Var
 	intKinds   map[term]types.BasicKind
+	termTypes  map[term]types.Type
 	dataOf     map[term]term     // unsafe.SliceData/StringData term -> backing slice/string term
+	doneOf     map[term]term     // ctx.Done() channel term -> ctx term
 	names      map[string]string // ids to source text
 	reporting   bool
 	tooBig      bool
@@ -56,6 +61,11 @@ type fn struct {
 	retBounds      []retBoundState // per-result return bounds collected across returns
 	retNonNilInit  bool            // whether retNonNil has seen at least one reachable return
 	retNonNil      uint64          // bit i = result i proven != nil on every reachable return
+}
+
+type callMut struct {
+	v        *types.Var
+	readOnly bool
 }
 
 type lenParamSlot struct {
@@ -91,6 +101,7 @@ type graph struct {
 	inRangeFunc map[*ast.ReturnStmt]*ast.RangeStmt
 	skip        map[ast.Node]bool // nodes handled elsewhere
 	marks       map[ast.Node]directive
+	exitingSub  map[int][]*cfg.Block // block index -> exiting subgraph for disjunctive if-bodies
 }
 
 // A frame is the outermost function or an inlined literal being run.
@@ -103,15 +114,21 @@ type frame struct {
 }
 
 func newFn(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract, name string) *fn {
+	return newFnWithOuter(c, node, body, sig, ct, name, nil)
+}
+
+func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract, name string, outerFns map[*types.Var]*Contract) *fn {
 	if ct == nil {
 		ct = new(Contract)
 	}
 	f := &fn{
 		checker: c, node: node, name: name, sig: sig, contract: ct,
-		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{}, noAddr: map[*types.Var]bool{},
+		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{},
+		nonEscapingAddr: map[*types.Var]bool{}, callMutates: map[*ast.CallExpr][]callMut{}, outerFns: outerFns,
+		noAddr: map[*types.Var]bool{},
 		inlined: map[*ast.FuncLit]bool{}, graphs: map[*ast.BlockStmt]*graph{}, resVars: map[*ast.FuncLit][]*types.Var{},
 		rangeVars: map[*ast.RangeStmt]*types.Var{}, switchVars: map[*ast.SwitchStmt]*types.Var{},
-		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, dataOf: map[term]term{}, names: map[string]string{},
+		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, termTypes: map[term]types.Type{}, dataOf: map[term]term{}, doneOf: map[term]term{}, names: map[string]string{},
 	}
 	var root ast.Node = node
 	if body != nil {
@@ -124,17 +141,51 @@ func newFn(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.Signature,
 // scan finds the variables whose value could change behind the analysis.
 func (f *fn) scan(root ast.Node) {
 	spawned := map[*ast.CallExpr]bool{}
+	deferred := map[*ast.CallExpr]bool{}
+	type argSite struct {
+		call *ast.CallExpr
+		slot int
+	}
+	directArgAddr := map[*ast.UnaryExpr]argSite{}
 	ast.Inspect(root, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.GoStmt:
 			spawned[n.Call] = true
+		case *ast.DeferStmt:
+			deferred[n.Call] = true
 		case *ast.CallExpr:
 			if lit, ok := ast.Unparen(n.Fun).(*ast.FuncLit); ok && !spawned[n] {
 				f.inlined[lit] = true
 			}
+			if !spawned[n] && !deferred[n] && !n.Ellipsis.IsValid() && !f.info.Types[n.Fun].IsType() {
+				if !(len(n.Args) == 1 && isTuple(f.info, n.Args[0])) {
+					shift := 0
+					if sel, ok := called(f.info, n).(*ast.SelectorExpr); ok {
+						if s := f.info.Selections[sel]; s != nil && s.Kind() == types.MethodExpr {
+							shift = 1
+						}
+					}
+					for i, arg := range n.Args {
+						if u, ok := ast.Unparen(arg).(*ast.UnaryExpr); ok && u.Op == token.AND {
+							slot := i
+							if shift == 1 {
+								slot = i - 1
+							}
+							directArgAddr[u] = argSite{call: n, slot: slot}
+						}
+					}
+				}
+			}
 		}
 		return true
 	})
+	type addrCand struct {
+		call *ast.CallExpr
+		slot int
+		v    *types.Var
+	}
+	var cands []addrCand
+	candVars := map[*types.Var]bool{}
 	captured := map[*types.Var]bool{}
 	oldLoops := false
 	for _, file := range f.files {
@@ -184,7 +235,12 @@ func (f *fn) scan(root ast.Node) {
 			case *ast.UnaryExpr:
 				if n.Op == token.AND {
 					if v := f.root(n.X); v != nil {
-						f.dirty[v] = "has its address taken"
+						if a, ok := directArgAddr[n]; ok && len(lits) == 0 {
+							cands = append(cands, addrCand{call: a.call, slot: a.slot, v: v})
+							candVars[v] = true
+						} else {
+							f.dirty[v] = "has its address taken"
+						}
 					}
 				}
 			case *ast.SliceExpr:
@@ -196,7 +252,14 @@ func (f *fn) scan(root ast.Node) {
 			case *ast.CallExpr:
 				// Calling a pointer method on a variable takes its address.
 				if sel, ok := called(f.info, n).(*ast.SelectorExpr); ok {
-					f.implicitAddr(sel)
+					if v := f.implicitAddrVar(sel); v != nil {
+						if !spawned[n] && !deferred[n] && len(lits) == 0 {
+							cands = append(cands, addrCand{call: n, slot: -1, v: v})
+							candVars[v] = true
+						} else {
+							f.dirty[v] = "has its address taken"
+						}
+					}
 				}
 			case *ast.AssignStmt:
 				for _, l := range n.Lhs {
@@ -218,6 +281,43 @@ func (f *fn) scan(root ast.Node) {
 		})
 	}
 	walk(root, nil)
+	calleeContract := func(call *ast.CallExpr) *Contract {
+		if fun, ok := typeutil.Callee(f.info, call).(*types.Func); ok {
+			return f.checker.contract(fun)
+		}
+		if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
+			if pv, ok := f.info.Uses[id].(*types.Var); ok {
+				if f.sig != nil && !f.assigned[pv] && f.dirty[pv] == "" && !candVars[pv] {
+					for i := range f.sig.Params().Len() {
+						if f.sig.Params().At(i) == pv {
+							return f.contract.fn(i)
+						}
+					}
+				}
+				if fc := f.outerFns[pv]; fc != nil && !f.assigned[pv] && f.dirty[pv] == "" && !candVars[pv] {
+					return fc
+				}
+			}
+		}
+		return nil
+	}
+	for _, cand := range cands {
+		if spawned[cand.call] || deferred[cand.call] {
+			f.dirty[cand.v] = "has its address taken"
+			continue
+		}
+		ct := calleeContract(cand.call)
+		if ct != nil && ct.noescape(cand.slot) {
+			ro := ct.never(cand.slot, "write")
+			f.nonEscapingAddr[cand.v] = true
+			if !ro {
+				f.assigned[cand.v] = true
+			}
+			f.callMutates[cand.call] = append(f.callMutates[cand.call], callMut{v: cand.v, readOnly: ro})
+		} else {
+			f.dirty[cand.v] = "has its address taken"
+		}
+	}
 	for v := range f.sig.Results().Variables() {
 		f.assigned[v] = true
 	}
@@ -228,21 +328,19 @@ func (f *fn) scan(root ast.Node) {
 	}
 }
 
-func (f *fn) implicitAddr(sel *ast.SelectorExpr) {
+func (f *fn) implicitAddrVar(sel *ast.SelectorExpr) *types.Var {
 	s := f.info.Selections[sel]
 	if s == nil || s.Kind() != types.MethodVal {
-		return
+		return nil
 	}
 	recv := s.Obj().(*types.Func).Signature().Recv()
 	if _, ptr := types.Unalias(recv.Type()).(*types.Pointer); !ptr {
-		return
+		return nil
 	}
 	if _, ptr := s.Recv().Underlying().(*types.Pointer); ptr {
-		return
+		return nil
 	}
-	if v := f.root(sel.X); v != nil {
-		f.dirty[v] = "has its address taken"
-	}
+	return f.root(sel.X)
 }
 
 func (f *fn) markAssigned(e ast.Expr, define bool) {
@@ -527,9 +625,57 @@ func (f *fn) recordKind(t term, typ types.Type) {
 	if t == "" || isConst(t) || typ == nil {
 		return
 	}
+	if _, exists := f.termTypes[t]; !exists {
+		f.termTypes[t] = typ
+	}
 	if b, ok := under(typ).(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
 		f.intKinds[t] = b.Kind()
 	}
+}
+
+func (f *fn) typeOfTerm(t term) types.Type {
+	return f.typeOfTermDepth(t, 0)
+}
+
+func (f *fn) typeOfTermDepth(t term, depth int) types.Type {
+	if t == "" || isConst(t) || depth > 8 {
+		return nil
+	}
+	if typ := f.termTypes[t]; typ != nil {
+		return typ
+	}
+	if strings.HasSuffix(t, "()") {
+		if dot := strings.LastIndex(t, "."); dot > 0 {
+			base := t[:dot]
+			name := t[dot+1 : len(t)-2]
+			if bt := f.typeOfTermDepth(base, depth+1); bt != nil {
+				if obj, _, _ := types.LookupFieldOrMethod(bt, false, f.pkg, name); obj != nil {
+					if fn, ok := obj.(*types.Func); ok && fn.Signature().Results().Len() == 1 {
+						return fn.Signature().Results().At(0).Type()
+					}
+				}
+			}
+		}
+	} else if dot := strings.LastIndex(t, "."); dot > 0 && !strings.HasSuffix(t, idClose) {
+		base := t[:dot]
+		name := t[dot+1:]
+		if bt := f.typeOfTermDepth(base, depth+1); bt != nil {
+			if obj, _, _ := types.LookupFieldOrMethod(bt, true, f.pkg, name); obj != nil {
+				if v, ok := obj.(*types.Var); ok && v.IsField() {
+					return v.Type()
+				}
+			}
+		}
+	}
+	for v, vt := range f.st.env {
+		if vt == t {
+			return v.Type()
+		}
+	}
+	if nt := f.st.theory().norm(t); nt != t {
+		return f.typeOfTermDepth(nt, depth+1)
+	}
+	return nil
 }
 
 func (f *fn) termKind(t term) types.BasicKind {
@@ -548,7 +694,7 @@ func (f *fn) declare(e ast.Expr, zeroInit bool) {
 	if !ok {
 		return
 	}
-	if f.dirty[v] == "" || f.addrOf(v) == "" {
+	if (f.dirty[v] == "" && !f.nonEscapingAddr[v]) || f.addrOf(v) == "" {
 		if zeroInit {
 			f.madeZero(v.Type(), id.Pos())
 		}
@@ -558,9 +704,10 @@ func (f *fn) declare(e ast.Expr, zeroInit bool) {
 	f.st.env[f.addrs[v]] = t
 	f.learn(ne(t, "nil"))
 	if st, ok := v.Type().Underlying().(*types.Struct); ok {
-		f.zeroConstFields(v.Type(), st, t, id.Pos())
 		if zeroInit {
+			f.zeroConstFields(v.Type(), st, t, id.Pos())
 			f.made(v.Type(), t, id.Pos())
+			f.checkZeroInvariants(v.Type(), id.Pos())
 			f.fill(v.Type(), st, t, id.Pos(), true)
 			f.fillNested(v.Type(), st, t, id.Pos())
 		} else {
@@ -711,6 +858,28 @@ func (f *fn) add(t tok, h hold, pos token.Pos) {
 
 const implied = "‹if›" // a pseudo token: a comparison that holds if its guard does
 
+const ctxDoneTok = "‹ctx.Done›" // a fact token: ctx.Done() has returned
+
+func (f *fn) learnContextDone(ch term) {
+	if ch == "" || len(f.doneOf) == 0 {
+		return
+	}
+	ctx := f.doneOf[ch]
+	if ctx == "" {
+		th := f.st.theory()
+		nc := th.norm(ch)
+		for k, v := range f.doneOf {
+			if th.norm(k) == nc {
+				ctx = v
+				break
+			}
+		}
+	}
+	if ctx != "" {
+		f.st.toks[mkTok(ctxDoneTok, []term{ctx})] = hold{}
+	}
+}
+
 func (f *fn) give(a Assert, cond []Atom, pos token.Pos) {
 	var open []Atom
 	for _, c := range cond {
@@ -727,7 +896,19 @@ func (f *fn) give(a Assert, cond []Atom, pos token.Pos) {
 			f.learn(a.Cmp[0])
 		} else if !h.unknown {
 			x := a.Cmp[0]
-			f.st.toks[mkTok(implied, []term{x.A, x.B, fmt.Sprintf("c:%s:%d", x.Op, x.K)})] = h
+			op := fmt.Sprintf("c:%s:%d", x.Op, x.K)
+			base := mkTok(implied, []term{x.A, x.B, op})
+			if cur, ok := f.st.toks[base]; !ok || cur == h {
+				f.st.toks[base] = h
+			} else {
+				for i := 1; i <= 4; i++ {
+					k := mkTok(implied, []term{x.A, x.B, op, fmt.Sprintf("c:%d", i)})
+					if cur, ok := f.st.toks[k]; !ok || cur == h {
+						f.st.toks[k] = h
+						break
+					}
+				}
+			}
 		}
 		return
 	}
@@ -859,14 +1040,66 @@ func (f *fn) derive(a Assert, depth int) bool {
 		return false
 	}
 	for _, r := range *f.rules {
-		if r.Becomes || r.Then.Token != a.Token {
+		if r.Becomes || r.Then.Token == "" || r.Then.Token != a.Token {
 			continue
 		}
-		if sub, ok := f.unify(r.Then.Args, a.Args, nil); ok && f.hyps(r.If, sub, depth) {
+		if sub, ok := f.unify(r.Then.Args, a.Args, nil); ok && f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
 			return true
 		}
 	}
 	return false
+}
+
+// entails reports whether a follows from known comparisons or comparison rules.
+func (f *fn) entails(a Atom) bool {
+	return f.st.entails(a) || f.deriveCmp(a, 0)
+}
+
+func (f *fn) deriveCmp(want Atom, depth int) bool {
+	if depth > 3 {
+		return false
+	}
+	for _, r := range *f.rules {
+		if r.Becomes || r.Then.Token != "" || len(r.Then.Cmp) != 1 {
+			continue
+		}
+		pat := r.Then.Cmp[0]
+		if pat.Op != want.Op || pat.K != want.K {
+			continue
+		}
+		if sub, ok := f.unify([]term{pat.A, pat.B}, []term{want.A, want.B}, nil); ok && f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+			return true
+		}
+		if pat.Op != "le" {
+			if sub, ok := f.unify([]term{pat.A, pat.B}, []term{want.B, want.A}, nil); ok && f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (f *fn) ruleVarsMatch(r Rule, sub binding) bool {
+	for _, vt := range r.Vars {
+		if vt[1] == "" {
+			continue
+		}
+		var val term
+		for _, s := range sub {
+			if s[0] == vt[0] {
+				val = s[1]
+				break
+			}
+		}
+		if val == "" {
+			return false
+		}
+		got := f.typeOfTerm(val)
+		if got == nil || canonType(got) != vt[1] {
+			return false
+		}
+	}
+	return true
 }
 
 // unify matches pattern terms against real ones.
@@ -876,9 +1109,36 @@ func (f *fn) unify(pat, args []term, sub binding) (binding, bool) {
 		for _, s := range sub {
 			p = strings.ReplaceAll(p, s[0], s[1])
 		}
+		if !strings.Contains(p, patVar) {
+			if !f.st.entails(eq(p, args[i])) {
+				return nil, false
+			}
+			continue
+		}
 		if strings.HasPrefix(p, patVar) && atomicID(p) {
 			sub = append(sub, [2]string{p, args[i]})
-		} else if strings.Contains(p, patVar) || !f.st.entails(eq(p, args[i])) {
+			continue
+		}
+		idx := strings.Index(p, patVar)
+		end := strings.Index(p[idx:], idClose)
+		if end < 0 {
+			return nil, false
+		}
+		pv := p[idx : idx+end+len(idClose)]
+		if strings.Contains(p[idx+len(pv):], patVar) {
+			return nil, false
+		}
+		prefix, suffix := p[:idx], p[idx+len(pv):]
+		matched := false
+		for _, cand := range []term{args[i], f.st.theory().norm(args[i])} {
+			if strings.HasPrefix(cand, prefix) && strings.HasSuffix(cand, suffix) && len(cand) > len(prefix)+len(suffix) {
+				val := cand[len(prefix) : len(cand)-len(suffix)]
+				sub = append(sub, [2]string{pv, val})
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return nil, false
 		}
 	}
@@ -910,7 +1170,7 @@ func (f *fn) hyps(as []Assert, sub binding, depth int) bool {
 	}
 	for _, a := range as {
 		x := sub.assert(a).Cmp[0]
-		if strings.Contains(x.A+x.B, patVar) || !f.st.entails(x) {
+		if strings.Contains(x.A+x.B, patVar) || !(f.st.entails(x) || f.deriveCmp(x, depth+1)) {
 			return false
 		}
 	}
@@ -941,7 +1201,7 @@ func (f *fn) take(a Assert, pos token.Pos, who string) (tok, bool) {
 	case len(a.Or) > 0:
 		return tok{}, f.takeEither(a, pos, who)
 	case len(a.Cmp) > 0:
-		if !f.st.entails(a.Cmp[0]) {
+		if !f.entails(a.Cmp[0]) {
 			f.report(pos, "%s %s, which isn't proven here", who, f.str(a))
 			return tok{}, false
 		}
@@ -964,7 +1224,7 @@ func (f *fn) take(a Assert, pos token.Pos, who string) (tok, bool) {
 func (f *fn) takeEither(a Assert, pos token.Pos, who string) bool {
 	ok := func(x Assert) (certain bool, guard Atom, t tok) {
 		if len(x.Cmp) > 0 {
-			return f.st.entails(x.Cmp[0]), Atom{}, tok{}
+			return f.entails(x.Cmp[0]), Atom{}, tok{}
 		}
 		u, held := f.st.find(mkTok(x.Token, x.Args))
 		if !held || f.st.toks[u].unknown || f.st.toks[u].and[0] != (Atom{}) {
@@ -1056,6 +1316,7 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 		id := f.fresh(f.node.Pos(), 1000+len(f.bind), v.Name())
 		f.recordKind(id, v.Type())
 		f.learnTypeBounds(id, v.Type())
+		f.learnPureDefs(v.Type(), id, f.node.Pos())
 		if f.probe && hasLenForNoPanic(v.Type()) {
 			f.lenParams = append(f.lenParams, lenParamSlot{slot: slot, id: id})
 		}
@@ -1125,7 +1386,11 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 }
 
 func (f *fn) zeroValue(v *types.Var) term {
-	switch t := v.Type().Underlying().(type) {
+	return f.zeroTypeValue(v.Type(), v.Pos(), 0, v.Name())
+}
+
+func (f *fn) zeroTypeValue(typ types.Type, pos token.Pos, idx int, name string) term {
+	switch t := typ.Underlying().(type) {
 	case *types.Basic:
 		switch {
 		case t.Info()&types.IsInteger != 0:
@@ -1136,11 +1401,14 @@ func (f *fn) zeroValue(v *types.Var) term {
 	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature:
 		return "nil"
 	case *types.Interface:
-		if _, tp := types.Unalias(v.Type()).(*types.TypeParam); !tp {
+		if _, tp := types.Unalias(typ).(*types.TypeParam); !tp {
 			return "nil"
 		}
 	}
-	return f.fresh(v.Pos(), 0, v.Name())
+	id := f.fresh(pos, idx, name)
+	f.recordKind(id, typ)
+	f.learnZeroFacts(typ, id, pos)
+	return id
 }
 
 // graph builds the control-flow graph of body, with the directives in it
@@ -1303,18 +1571,103 @@ func (f *fn) graph(body *ast.BlockStmt) *graph {
 			}
 		}
 	}
+	preds := make([][]int, n)
+	for _, b := range g.Blocks {
+		for _, s := range b.Succs {
+			preds[s.Index] = append(preds[s.Index], int(b.Index))
+		}
+	}
+	g.exitingSub = map[int][]*cfg.Block{}
+	for _, b := range g.Blocks {
+		if len(b.Nodes) == 0 || len(b.Succs) != 2 {
+			continue
+		}
+		e, ok := b.Nodes[len(b.Nodes)-1].(ast.Expr)
+		if !ok || !g.conds[e] || !isDisjCond(e) {
+			continue
+		}
+		head := int(b.Succs[0].Index)
+		if len(preds[head]) != 1 || preds[head][0] != int(b.Index) {
+			continue
+		}
+		subSet := map[int]bool{head: true}
+		for u := range n {
+			if g.reach[head][u] {
+				subSet[u] = true
+			}
+		}
+		if len(subSet) > 8 || subSet[int(b.Index)] || subSet[int(b.Succs[1].Index)] {
+			continue
+		}
+		valid := true
+		for u := range subSet {
+			if g.reach[u][u] {
+				valid = false
+				break
+			}
+			if u != head {
+				for _, p := range preds[u] {
+					if !subSet[p] {
+						valid = false
+						break
+					}
+				}
+			}
+			if !valid {
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		inDeg := map[int]int{}
+		for u := range subSet {
+			if u == head {
+				inDeg[u] = 0
+			} else {
+				inDeg[u] = len(preds[u])
+			}
+		}
+		q := []int{head}
+		var order []*cfg.Block
+		for len(q) > 0 {
+			u := q[0]
+			q = q[1:]
+			order = append(order, g.Blocks[u])
+			for _, s := range g.Blocks[u].Succs {
+				si := int(s.Index)
+				inDeg[si]--
+				if inDeg[si] == 0 {
+					q = append(q, si)
+				}
+			}
+		}
+		if len(order) == len(subSet) {
+			g.exitingSub[int(b.Index)] = order
+		}
+	}
 	f.graphs[body] = g
 	return g
 }
 
 // neverReturns recognizes panic, and functions that say they never return. A
-// panic is checked as an exit when it is evaluated. Process death isn't one.
+// panic or goexit is checked as an exit when it is evaluated. Process death
+// isn't one.
 func (f *fn) neverReturns(call *ast.CallExpr) bool {
 	switch obj := typeutil.Callee(f.info, call).(type) {
 	case *types.Builtin:
 		return obj.Name() == "panic"
 	case *types.Func:
-		return f.checker.contract(obj).has("noreturn")
+		ct := f.checker.contract(obj)
+		return ct.has("noreturn") || ct.has("goexit")
+	}
+	if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
+		if v, ok := f.info.Uses[id].(*types.Var); ok {
+			if i := f.paramIndex(v); i >= 0 {
+				ct := f.contract.fn(i)
+				return ct.has("noreturn") || ct.has("goexit")
+			}
+		}
 	}
 	return false
 }
@@ -1408,7 +1761,7 @@ func (f *fn) run(g *graph, entry *state) {
 				return
 			}
 			outs[edge{b, i}] = o
-			if t := int(g.Blocks[b].Succs[i].Index); !queued[t] {
+			if t := int(g.Blocks[b].Succs[i].Index); o != nil && !queued[t] {
 				queued[t] = true
 				work = append(work, t)
 			}
@@ -1432,6 +1785,61 @@ func (f *fn) run(g *graph, entry *state) {
 		if s := in(int(b.Index), true); s != nil {
 			f.st = s
 			f.block(g, b)
+		}
+	}
+}
+
+func (f *fn) runSubgraph(g *graph, sub []*cfg.Block, entry *state) {
+	type edge struct{ from, i int }
+	outs := map[edge]*state{}
+	head := int(sub[0].Index)
+	preds := map[int][]edge{}
+	for _, b := range sub {
+		for i, s := range b.Succs {
+			preds[int(s.Index)] = append(preds[int(s.Index)], edge{int(b.Index), i})
+		}
+	}
+	for _, b := range sub {
+		if f.panicked {
+			return
+		}
+		idx := int(b.Index)
+		var ss []*state
+		if idx == head {
+			ss = append(ss, entry.clone())
+		} else {
+			for _, e := range preds[idx] {
+				if s := outs[e]; s != nil {
+					ss = append(ss, s)
+				}
+			}
+		}
+		if len(ss) == 0 {
+			continue
+		}
+		if len(ss) == 1 {
+			f.st = ss[0].clone()
+		} else {
+			j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), idx)}
+			j.kill = func(string) bool { return false }
+			j.lost = func(s *state, t tok) {
+				if f.reporting {
+					f.st = s
+					pos := f.node.Pos()
+					if st := b.Stmt; st != nil {
+						pos = st.Pos()
+					}
+					f.report(pos, "%s is still held when its value goes out of reach here", f.tokStr(t))
+				}
+			}
+			f.st = j.join(ss)
+			for v, t := range f.st.env {
+				f.recordKind(t, v.Type())
+				addTypeBounds(f.st, t, v.Type())
+			}
+		}
+		for i, o := range f.block(g, b) {
+			outs[edge{idx, i}] = o
 		}
 	}
 }
@@ -1480,6 +1888,28 @@ func (f *fn) block(g *graph, b *cfg.Block) []*state {
 		}
 		if e, ok := n.(ast.Expr); ok {
 			if i == len(b.Nodes)-1 && g.conds[e] && len(b.Succs) == 2 {
+				if sub := g.exitingSub[int(b.Index)]; len(sub) > 0 {
+					ys, no := f.condDisj(e)
+					var live []*state
+					for _, y := range ys {
+						if !y.dead() {
+							live = append(live, y)
+						}
+					}
+					if len(live) <= 4 {
+						savedBlock := f.frame().block
+						for _, y := range live {
+							f.runSubgraph(g, sub, y)
+							if f.panicked {
+								f.frame().block = savedBlock
+								return nil
+							}
+						}
+						f.frame().block = savedBlock
+						return []*state{nil, no}
+					}
+					return []*state{f.merge(e, live...), no}
+				}
 				t, e := f.cond(e)
 				return []*state{t, e}
 			}
@@ -1768,6 +2198,7 @@ func (f *fn) selectCase(st ast.Stmt) {
 						f.madeZero(elemOf(ct), u.Pos())
 					}
 					v, okTerm := f.fresh(u.Pos(), 0, src(u)), f.fresh(u.Pos(), 1, "ok")
+					f.learnContextDone(ch)
 					f.receive(ct, ch, v, okTerm, u.Pos())
 					vals := []term{v, okTerm}
 					if !isBlank(s.Lhs[0]) {
@@ -1860,8 +2291,11 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 			base := f.expr(baseExpr)
 			tx := f.pathSteps(l, baseExpr, recv, idx, base, false, false)
 			ty := evalRHS()
-			f.arithTerms(op, l, tx, ty, opPos)
+			next := f.arithTerms(op, l, tx, ty, opPos)
 			f.pathSteps(l, baseExpr, recv, idx, base, true, false)
+			if key, _ := f.lastField(s); key != "" {
+				f.checkFieldInvariants(key, next, l.Pos(), src(l))
+			}
 		} else {
 			tx := f.expr(l)
 			ty := evalRHS()
@@ -1872,6 +2306,9 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 		f.indexPanics(l, x, i, true)
 		if m, ok := under(f.info.TypeOf(l.X)).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
+		}
+		if field := f.invariantFieldOnPath(l); field != "" {
+			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), field, field)
 		}
 		ty := evalRHS()
 		f.arithTerms(op, l, "", ty, opPos)
@@ -1919,12 +2356,18 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	case *ast.SelectorExpr:
 		if s := f.info.Selections[l]; s != nil {
 			f.path(l, s, true, false)
+			if key, _ := f.lastField(s); key != "" {
+				f.checkFieldInvariants(key, t, l.Pos(), src(l))
+			}
 		}
 	case *ast.IndexExpr:
 		x, i := f.expr(l.X), f.expr(l.Index)
 		f.indexPanics(l, x, i, true)
 		if m, ok := under(f.info.TypeOf(l.X)).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
+		}
+		if field := f.invariantFieldOnPath(l); field != "" {
+			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), field, field)
 		}
 	case *ast.StarExpr:
 		x := f.expr(l.X)
@@ -2068,6 +2511,9 @@ func (f *fn) finish(vals []term, pos token.Pos) {
 	if f.trackRet && !f.st.dead() {
 		f.recordRetBounds(vals)
 	}
+	if f.contract.proves("goexit") {
+		f.report(pos, "%s says goexit, so it must not return normally", f.name)
+	}
 	b := slices.Clone(f.bind)
 	for i, t := range vals {
 		b = append(b, [2]string{ph("r", i), t})
@@ -2101,7 +2547,7 @@ func (f *fn) settle(todo []Clause, b binding, pos token.Pos, splits *int) {
 	cl := todo[0]
 	conds := b.atoms(cl.If)
 	for _, c := range conds {
-		if f.st.entails(c.not()) {
+		if f.entails(c.not()) {
 			f.settle(todo[1:], b, pos, splits)
 			return
 		}
@@ -2110,21 +2556,23 @@ func (f *fn) settle(todo []Clause, b binding, pos token.Pos, splits *int) {
 	yes := st.clone()
 	f.st = yes
 	for _, c := range conds {
-		if !f.st.entails(c) {
-			if *splits <= 0 {
-				f.tooBig = true
-				return
-			}
-			*splits--
-			no := f.st.clone()
-			f.st = no
-			f.learn(c.not())
-			f.settle(todo[1:], b, pos, splits)
-			f.st = yes
+		if f.entails(c) {
 			f.learn(c)
-			if f.st.dead() {
-				return
-			}
+			continue
+		}
+		if *splits <= 0 {
+			f.tooBig = true
+			return
+		}
+		*splits--
+		no := f.st.clone()
+		f.st = no
+		f.learn(c.not())
+		f.settle(todo[1:], b, pos, splits)
+		f.st = yes
+		f.learn(c)
+		if f.st.dead() {
+			return
 		}
 	}
 	if f.st.dead() {
@@ -2309,10 +2757,10 @@ func alwaysRecovers(info *types.Info, body *ast.BlockStmt) bool {
 
 // mayPanic checks the path on which the operation at pos panics.
 func (f *fn) mayPanic(pos token.Pos, why string) {
-	f.mayPanicKind(pos, why, true)
+	f.mayPanicKind(pos, why, true, false)
 }
 
-func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable bool) {
+func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 	if f.st.dead() {
 		return
 	}
@@ -2321,7 +2769,11 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable bool) {
 		return
 	}
 	if f.contract.proves("nopanic") {
-		f.report(pos, "%s is nopanic, but %s may panic", f.name, why)
+		if exits {
+			f.report(pos, "%s is nopanic, but %s exits", f.name, why)
+		} else {
+			f.report(pos, "%s is nopanic, but %s may panic", f.name, why)
+		}
 	}
 	st, frames := f.st, f.frames
 	defer func() { f.st, f.frames = st, frames }()
@@ -2339,7 +2791,15 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable bool) {
 		if mayRec {
 			saved := f.st.clone()
 			fr := f.frame()
-			f.finish(make([]term, fr.sig.Results().Len()), pos)
+			res := fr.sig.Results()
+			vals := make([]term, res.Len())
+			for i := range vals {
+				v := res.At(i)
+				if v.Name() == "" || v.Name() == "_" {
+					vals[i] = f.zeroTypeValue(v.Type(), pos, 100+i, "")
+				}
+			}
+			f.finish(vals, pos)
 			if mustRec {
 				return
 			}
@@ -2349,15 +2809,19 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable bool) {
 			f.st.defers = f.st.defers[:lvl]
 		}
 	}
-	f.returnBorrows(pos, "if "+why+" panics")
+	when := "if " + why + " panics"
+	if exits {
+		when = "if " + why + " exits"
+	}
+	f.returnBorrows(pos, when)
 	for _, cl := range f.contract.Clauses {
 		if cl.Verb == "always" && !cl.Assumed {
 			for _, a := range f.meaning(cl.A) {
-				f.take(a, pos, "if "+why+" panics, "+f.name+" still provides")
+				f.take(a, pos, when+", "+f.name+" still provides")
 			}
 		}
 	}
-	f.leaks(pos, "if "+why+" panics")
+	f.leaks(pos, when)
 }
 
 // inline runs a literal in place.
@@ -2450,7 +2914,23 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 	if !f.probe {
 		f.checker.nevers(lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct)
 	}
-	in := newFn(f.checker, lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct, name)
+	outerFns := map[*types.Var]*Contract{}
+	for v, fc := range f.outerFns {
+		if f.clean(v) && !f.assigned[v] {
+			outerFns[v] = fc
+		}
+	}
+	if f.sig != nil {
+		for i := range f.sig.Params().Len() {
+			v := f.sig.Params().At(i)
+			if f.clean(v) && !f.assigned[v] {
+				if fc := f.contract.fn(i); fc != nil {
+					outerFns[v] = fc
+				}
+			}
+		}
+	}
+	in := newFnWithOuter(f.checker, lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct, name, outerFns)
 	in.probe = f.probe
 	in.st = newState()
 	for v, t := range f.st.env {
@@ -2469,6 +2949,8 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 	}
 	maps.Copy(in.names, f.names)
 	maps.Copy(in.intKinds, f.intKinds)
+	maps.Copy(in.termTypes, f.termTypes)
+	maps.Copy(in.doneOf, f.doneOf)
 	in.start(lit.Body, given, args)
 	if in.panicked {
 		f.panicked = true
@@ -2549,6 +3031,8 @@ func (f *fn) probeLitNoPanic(lit *ast.FuncLit) bool {
 	}
 	maps.Copy(in.names, f.names)
 	maps.Copy(in.intKinds, f.intKinds)
+	maps.Copy(in.termTypes, f.termTypes)
+	maps.Copy(in.doneOf, f.doneOf)
 	maps.Copy(in.dataOf, f.dataOf)
 	in.start(lit.Body, nil, nil)
 	return !in.panicked

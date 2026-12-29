@@ -4,11 +4,15 @@ package generalbad
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math/bits"
 	"os"
 	"sync"
+	"testing"
 	"unsafe"
+
+	"github.com/zeebo/pact/testdata/dep"
 )
 
 type Spin struct{}
@@ -1213,3 +1217,395 @@ type embConstOuter struct {
 
 //pact:requires EmbLeafFact(o.x) // want "field x can change; mark it //pact:const to mention it"
 func badEmbMutableLeafContract(o *embConstOuter) {}
+
+// ---- negative tests for //pact:pure and //pact:invariant ----
+
+var badPureGlobal int
+
+type badPureS struct {
+	p   *int
+	mp  *dep.Maybe[int]
+	b   []byte
+	m   map[int]int
+	ch  chan int
+	arr [4]int
+}
+
+//pact:pure // want "pure can only be used on a method"
+func badPureFunc() int { return 1 }
+
+//pact:pure // want "pure requires a value receiver"
+func (s *badPureS) badPurePtrRecv() int { return 0 }
+
+//pact:pure // want "pure methods must take no arguments"
+func (s badPureS) badPureArgs(x int) int { return x }
+
+//pact:pure // want "pure methods must return exactly one value"
+func (s badPureS) badPureTwoResults() (int, int) { return 0, 1 }
+
+//pact:pure // want "pure methods must return exactly one value"
+func (s badPureS) badPureNoResult() {}
+
+type badPureIface interface {
+	//pact:pure // want "pure can't be used on an interface method"
+	M() int
+}
+
+//pact:pure
+func (s badPureS) badPureDeref() int {
+	return *s.p // want "can't dereference pointer"
+}
+
+//pact:pure
+func (s badPureS) badPureGlobalRead() int {
+	return badPureGlobal // want "can't read variable badPureGlobal"
+}
+
+//pact:pure
+func (s badPureS) badPureSliceIndex() byte {
+	return s.b[0] // want "can't index s.b"
+}
+
+//pact:pure
+func (s badPureS) badPureMapIndex() int {
+	return s.m[0] // want "can't index s.m"
+}
+
+//pact:pure
+func (s badPureS) badPureMapLen() int {
+	return len(s.m) // want "can't call len on mutable s.m"
+}
+
+//pact:pure
+func (s badPureS) badPureAlloc() []byte {
+	return make([]byte, 1) // want "can't call builtin make"
+}
+
+//pact:pure
+func (s badPureS) badPureAddr() *int {
+	x := 1
+	return &x // want "can't take address"
+}
+
+//pact:pure
+func (s badPureS) badPureCallNonPure() int {
+	return badPureFunc() // want "can't call non-pure"
+}
+
+//pact:pure
+func (s badPureS) badPureThroughPtr() bool {
+	return s.mp.IsSome() // want "can't call s.mp.IsSome.. through a pointer"
+}
+
+//pact:pure
+func (s badPureS) badPureBytesToString() string {
+	return string(s.b) // want "can't convert between"
+}
+
+//pact:pure
+func (s badPureS) badPureUnsafe() unsafe.Pointer {
+	return unsafe.Pointer(s.p) // want "can't convert with unsafe.Pointer"
+}
+
+//pact:pure
+func (s badPureS) badPureRangeSlice() int {
+	n := 0
+	for range s.b { // want "can't range over s.b"
+		n++
+	}
+	return n
+}
+
+func (s badPureS) notPureMethod() bool { return true }
+
+//pact:requires m.IsSome() // want "can't call m.IsSome.. through a pointer"
+func badPureContractPtr(m *dep.Maybe[int]) {}
+
+//pact:requires s.notPureMethod() // want "s.notPureMethod.. isn't marked //pact:pure"
+func badNonPureInContract(s badPureS) {}
+
+func badPureMutatePtr(mp *dep.Maybe[int]) int {
+	if mp.IsSome() {
+		*mp = dep.None[int]()
+		return mp.Get() // want "mp.Get requires mp.IsSome.. == true"
+	}
+	return 0
+}
+
+func badPureReassign() int {
+	m := dep.Some(1)
+	m = dep.None[int]()
+	return m.Get() // want "m.Get requires m.IsSome.. == true"
+}
+
+type invMutableHolder struct {
+	seen dep.Maybe[int]
+}
+
+func badPureMutableField(h *invMutableHolder) int {
+	if h.seen.IsSome() {
+		return h.seen.Get() // want "h.seen.Get requires h.seen.IsSome.. == true"
+	}
+	return 0
+}
+
+//pact:permit InvPermit(x int)
+//pact:fact InvFact(x int)
+
+type badInvDecls struct {
+	//pact:invariant InvPermit(a) // want "an invariant can only hold facts and comparisons, not the permit"
+	a int
+	//pact:invariant InvFact(a) // want "unknown name a"
+	b int
+	//pact:assume invariant InvFact(c) // want "invariant can't be assumed"
+	c int
+}
+
+type invRoot struct {
+	ver int
+}
+
+//pact:fact InvValidRoot(r invRoot)
+
+type invBox struct {
+	//pact:invariant InvValidRoot(r)
+	r invRoot
+	//pact:invariant InvValidRoot(seen.Get()) if seen.IsSome()
+	seen dep.Maybe[invRoot]
+	//pact:invariant n >= 0
+	n int
+	//pact:invariant InvFact(arr[0]) // want "isn't a value a contract can name"
+	badArr [2]int
+}
+
+type invArrBox struct {
+	//pact:invariant len(arr) > 0
+	arr [2]int
+}
+
+func badInvLitOmit() invBox {
+	return invBox{} // want "invariant on invBox.r requires InvValidRoot"
+}
+
+func badInvLitInvalid() invBox {
+	return invBox{r: invRoot{ver: 1}} // want "invariant on invBox.r requires InvValidRoot"
+}
+
+func badInvWrite(b *invBox) {
+	b.r = invRoot{ver: 2}         // want "invariant on b.r requires InvValidRoot"
+	b.seen = dep.Some(invRoot{})  // want "invariant on b.seen requires InvValidRoot"
+	b.n--                         // want "invariant on b.n requires"
+	b.r.ver = 3                   // want "can't modify a field of b.r.ver directly because r has an invariant"
+	_ = &b.seen                   // want "a pointer to b.seen could break the invariant on seen"
+	_ = &b.r.ver                  // want "a pointer to b.r.ver could break the invariant on r"
+	b.seen.Clear()                // want "calling Clear on b.seen takes its address and could break the invariant on seen"
+}
+
+func badInvArrElem(a *invArrBox) {
+	a.arr[0] = 1  // want "can't modify an element of a.arr directly because arr has an invariant"
+	_ = &a.arr[0] // want "a pointer to a.arr.0. could break the invariant on arr"
+}
+
+func badInvZeroSites(m map[string]invBox, ch chan invBox) {
+	var b invBox // want "invariant on invBox.r requires InvValidRoot"
+	_ = b
+	_ = new(invBox)            // want "invariant on invBox.r requires InvValidRoot"
+	_ = make([]invBox, 1)      // want "invariant on invBox.r requires InvValidRoot"
+	_ = m["k"]                 // want "invariant on invBox.r requires InvValidRoot"
+	_ = <-ch                   // want "invariant on invBox.r requires InvValidRoot"
+	_ = dep.GenericZero[invBox]() // want "invariant on invBox.r requires InvValidRoot"
+	var dh dep.DepHolder       // want "invariant on dep.DepHolder.Val requires dep.DepValid"
+	_ = dh
+}
+
+type invSimple struct {
+	//pact:invariant InvValidRoot(r)
+	r invRoot
+}
+
+type invSimpleClone struct {
+	r invRoot
+}
+
+func badInvConvert(c invSimpleClone) invSimple {
+	return invSimple(c) // want "invariant on invSimple.r requires InvValidRoot"
+}
+
+func badInvPtrConvert(c *invSimpleClone) *invSimple {
+	return (*invSimple)(c) // want "invariant on invSimple.r requires InvValidRoot"
+}
+
+type badObs struct {
+	Decided dep.Maybe[invRoot]
+}
+
+type badObsHandler struct {
+	//pact:invariant InvValidRoot(latest.Decided.Get()) if latest.Decided.IsSome()
+	latest badObs
+}
+
+func badSubfieldTwoReads(h *badObsHandler) invRoot {
+	if h.latest.Decided.IsSome() {
+		return h.latest.Decided.Get() // want "h.latest.Decided.Get requires .*IsSome.. == true"
+	}
+	return invRoot{}
+}
+
+//pact:provides InvValidRoot(result0) if err == nil
+func badDeferRecoverZeroUnnamed(cancel func(), f func()) (invRoot, error) {
+	defer cancel()
+	f() // want "when result1 == nil, badDeferRecoverZeroUnnamed provides InvValidRoot"
+	return invRoot{}, errors.New("fail")
+}
+
+// ---- goexit negative tests ----
+
+//pact:goexit
+func badGoexitReturns(t *testing.T, cond bool) {
+	if cond {
+		t.Fatal("boom")
+	}
+} // want "badGoexitReturns says goexit, so it must not return normally"
+
+//pact:requires Ready(n)
+func badGoexitLeak(t *testing.T, n int) {
+	if t == nil {
+		consumeReady(n)
+		return
+	}
+	t.Fatal("leak") // want "Ready.n. is still held if t.Fatal exits"
+}
+
+//pact:requires Ready(n)
+func badGoexitUnrecoverableLeak(t *testing.T, n int) {
+	if t == nil {
+		consumeReady(n)
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			consumeReady(n)
+		}
+	}()
+	t.Fatal("leak") // want "Ready.n. is still held on some paths if t.Fatal exits"
+}
+
+//pact:nopanic
+func badNoPanicCallsGoexit(t *testing.T) {
+	if t == nil {
+		return
+	}
+	t.Fatal("nope") // want "badNoPanicCallsGoexit is nopanic, but t.Fatal exits"
+}
+
+//pact:never return(b)
+func badAppendUintReturn(b []byte) []byte {
+	return binary.LittleEndian.AppendUint64(b, 1) // want "b is never to be returned"
+}
+
+// ---- typed //pact:rule negative tests ----
+
+//pact:rule (o dep.Outcome) !o.IsApplied() gives o.IsUnknown() // want "a comparison rule must conclude about a type declared in this package"
+
+type fakeLocalOutcome struct{ tag int }
+
+//pact:pure
+func (o fakeLocalOutcome) IsApplied() bool { return o.tag == 1 }
+
+//pact:pure
+func (o fakeLocalOutcome) IsRejected() bool { return o.tag == 2 }
+
+//pact:pure
+func (o fakeLocalOutcome) IsUnknown() bool { return o.tag == 3 }
+
+//pact:requires o.IsUnknown()
+func needFakeUnknown(o fakeLocalOutcome) {}
+
+func badTypedRuleWrongType(o fakeLocalOutcome) {
+	if o.IsApplied() || o.IsRejected() {
+		return
+	}
+	needFakeUnknown(o) // want "needFakeUnknown requires o.IsUnknown.. == true"
+}
+
+func badOutcomeMissingBranch(o dep.Outcome) {
+	if o.IsApplied() {
+		return
+	}
+	_ = o.Unknown() // want "o.Unknown requires o.IsUnknown.. == true"
+}
+
+// ---- branch-preserving if A || B negative test ----
+
+//pact:provides InvValidRoot(result0.Get()) if err == nil && result0.IsSome()
+func badDisjReturnWrongErr(d dep.Maybe[invRoot], inErr error) (dep.Maybe[invRoot], error) {
+	if inErr != nil || d.IsNone() {
+		return d, nil // want "when result1 == nil && result0.IsSome.. == true, badDisjReturnWrongErr provides InvValidRoot"
+	}
+	return dep.None[invRoot](), nil
+}
+
+// ---- non-escaping &x negative tests ----
+
+//pact:noescape r
+func (r *invRoot) mutateInPlace(v int) {
+	r.ver = v
+}
+
+var escapedInvRoot *invRoot
+
+func escapeInvRoot(r *invRoot) {
+	escapedInvRoot = r
+}
+
+//pact:provides InvValidRoot(result0)
+func badMutateAfterValidate(r invRoot) invRoot {
+	//pact:assume InvValidRoot(r)
+	r.mutateInPlace(1)
+	return r // want "badMutateAfterValidate provides InvValidRoot"
+}
+
+//pact:provides InvValidRoot(result0)
+func badEscapingAddrValidate(r invRoot) invRoot {
+	escapeInvRoot(&r)
+	if r.ver > 0 {
+		//pact:assume InvValidRoot(r) // want "r has its address taken"
+		return r // want "badEscapingAddrValidate provides InvValidRoot"
+	}
+	return r // want "badEscapingAddrValidate provides InvValidRoot"
+}
+
+// ---- len preservation negative tests ----
+
+//pact:nopanic
+func badStringBytesSliceOOB() string {
+	src := string([]byte("ab"))
+	return src[3:] // want "badStringBytesSliceOOB is nopanic, but slicing src may panic"
+}
+
+//pact:nopanic
+func badStringRunesLen(r []rune) {
+	s := string(r)
+	if len(r) >= 4 {
+		_ = s[3] // want "badStringRunesLen is nopanic, but indexing s.3. may panic"
+	}
+}
+
+// ---- <-ctx.Done() negative tests ----
+
+//pact:provides err != nil
+func badCtxErrWrongCase(ctx context.Context, ch <-chan struct{}) (err error) {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ch:
+		return ctx.Err() // want "badCtxErrWrongCase provides err != nil"
+	}
+}
+
+//pact:provides err != nil
+func badCtxErrReassigned(ctx context.Context) (err error) {
+	<-ctx.Done()
+	ctx = context.Background()
+	return ctx.Err() // want "badCtxErrReassigned provides err != nil"
+}

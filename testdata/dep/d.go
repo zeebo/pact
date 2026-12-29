@@ -75,3 +75,169 @@ func NewDepSecret(v int) DepSecret {
 	//pact:assume DepSecretToken()
 	return DepSecret{V: v}
 }
+
+type Maybe[T any] struct {
+	t  T
+	ok bool
+}
+
+//pact:provides m.IsSome()
+//pact:provides m.Get() == t
+func Some[T any](t T) (m Maybe[T]) { return Maybe[T]{t, true} }
+
+//pact:provides !result0.IsSome()
+func None[T any]() Maybe[T] { return Maybe[T]{} }
+
+//pact:pure
+func (m Maybe[T]) IsSome() bool { return m.ok }
+
+//pact:pure
+//pact:provides !m.IsSome() if ok
+//pact:provides m.IsSome() if !ok
+func (m Maybe[T]) IsNone() bool { return !m.ok }
+
+//pact:pure
+//pact:requires m.IsSome()
+func (m Maybe[T]) Get() T { return m.t }
+
+func (m *Maybe[T]) Clear() {
+	var zero T
+	m.t = zero
+	m.ok = false
+}
+
+type Either[L, R any] struct {
+	l     L
+	r     R
+	right bool
+}
+
+//pact:provides e.IsLeft()
+//pact:provides !e.IsRight()
+//pact:provides e.Left() == l
+func Left[L, R any](l L) (e Either[L, R]) { return Either[L, R]{l: l, right: false} }
+
+//pact:provides e.IsRight()
+//pact:provides !e.IsLeft()
+//pact:provides e.Right() == r
+func Right[L, R any](r R) (e Either[L, R]) { return Either[L, R]{r: r, right: true} }
+
+//pact:pure
+//pact:provides !e.IsRight() if ok
+//pact:provides e.IsRight() if !ok
+func (e Either[L, R]) IsLeft() bool { return !e.right }
+
+//pact:pure
+//pact:provides !e.IsLeft() if ok
+//pact:provides e.IsLeft() if !ok
+func (e Either[L, R]) IsRight() bool { return e.right }
+
+//pact:pure
+//pact:requires e.IsLeft()
+func (e Either[L, R]) Left() L { return e.l }
+
+//pact:pure
+//pact:requires e.IsRight()
+func (e Either[L, R]) Right() R { return e.r }
+
+type Response struct {
+	resp Either[int, string]
+}
+
+//pact:provides result0.IsReply()
+//pact:provides result0.Reply() == n
+func NewReply(n int) Response { return Response{resp: Left[int, string](n)} }
+
+//pact:pure
+func (r Response) IsReply() bool { return r.resp.IsLeft() }
+
+//pact:pure
+//pact:requires r.IsReply()
+func (r Response) Reply() int { return r.resp.l }
+
+//pact:fact DepValid(n int)
+
+//pact:assume provides DepValid(n)
+func MarkDepValid(n int) {}
+
+type DepHolder struct {
+	//pact:invariant DepValid(Val)
+	Val int
+	//pact:invariant DepValid(Opt.Get()) if Opt.IsSome()
+	Opt Maybe[int]
+}
+
+type DepZeroSafeHolder struct {
+	//pact:invariant DepValid(Opt.Get()) if Opt.IsSome()
+	Opt Maybe[int]
+}
+
+// ---- Outcome: struct-literal field projection, && pure defs, typed rules ----
+
+type unappliedOutcome struct {
+	observed Maybe[int]
+	definite bool
+}
+
+type Outcome struct {
+	result Either[unappliedOutcome, int]
+}
+
+//pact:rule (o Outcome) !o.IsApplied() && !o.IsRejected() gives o.IsUnknown()
+//pact:rule (o Outcome) !o.IsApplied() && !o.IsUnknown() gives o.IsRejected()
+//pact:rule (o Outcome) !o.IsRejected() && !o.IsUnknown() gives o.IsApplied()
+
+//pact:provides o.IsApplied()
+//pact:provides o.Applied() == d
+func AppliedOutcome(d int) (o Outcome) {
+	return Outcome{Right[unappliedOutcome, int](d)}
+}
+
+//pact:provides o.IsRejected()
+//pact:provides o.Rejected() == observed
+func RejectedOutcome(observed Maybe[int]) (o Outcome) {
+	return Outcome{Left[unappliedOutcome, int](unappliedOutcome{observed: observed, definite: true})}
+}
+
+//pact:provides o.IsUnknown()
+//pact:provides o.Unknown() == observed
+func UnknownOutcome(observed Maybe[int]) (o Outcome) {
+	return Outcome{Left[unappliedOutcome, int](unappliedOutcome{observed: observed})}
+}
+
+//pact:pure
+func (o Outcome) IsApplied() bool { return o.result.IsRight() }
+
+//pact:pure
+func (o Outcome) IsRejected() bool { return o.result.IsLeft() && o.result.Left().definite }
+
+//pact:pure
+func (o Outcome) IsUnknown() bool { return o.result.IsLeft() && !o.result.Left().definite }
+
+//pact:pure
+//pact:requires o.IsApplied()
+func (o Outcome) Applied() int { return o.result.r }
+
+//pact:pure
+//pact:requires o.IsRejected()
+func (o Outcome) Rejected() Maybe[int] { return o.result.l.observed }
+
+//pact:pure
+//pact:requires o.IsUnknown()
+func (o Outcome) Unknown() Maybe[int] { return o.result.l.observed }
+
+func (o Outcome) Describe() int {
+	if o.IsApplied() {
+		return o.Applied()
+	}
+	if o.IsRejected() {
+		if m := o.Rejected(); m.IsSome() {
+			return m.Get()
+		}
+		return 0
+	}
+	if m := o.Unknown(); m.IsSome() {
+		return m.Get()
+	}
+	return 0
+}

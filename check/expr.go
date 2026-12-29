@@ -1,10 +1,12 @@
 package check
 
 import (
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -50,6 +52,9 @@ func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) 
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, pos)
 	}
+	if typeKey(from) != typeKey(to) && f.typeHasInvariants(to) {
+		f.checkConvertedInvariants(to, t, pos)
+	}
 	if e != nil {
 		f.copied(e, from)
 		f.copiedExprDefs(e, from)
@@ -71,8 +76,13 @@ func (f *fn) implicitNew(e ast.Expr, to types.Type, t term) {
 		return
 	}
 	from := f.info.TypeOf(e)
-	if from != nil && f.newReq(to) != nil && typeKey(from) != typeKey(to) {
-		f.madeReqTop(to, t, e.Pos())
+	if from != nil && typeKey(from) != typeKey(to) {
+		if f.newReq(to) != nil {
+			f.madeReqTop(to, t, e.Pos())
+		}
+		if f.typeHasInvariants(to) {
+			f.checkConvertedInvariants(to, t, e.Pos())
+		}
 	}
 }
 
@@ -152,6 +162,7 @@ func (f *fn) tuple(e ast.Expr, n int, discardFirst bool) []term {
 			f.madeZero(elemOf(ct), e.Pos())
 		}
 		v, ok := f.fresh(e.Pos(), 0, src(e)), f.fresh(e.Pos(), 1, "ok")
+		f.learnContextDone(ch)
 		f.receive(ct, ch, v, ok, e.Pos())
 		out = []term{v, ok}
 	case *ast.TypeAssertExpr:
@@ -396,6 +407,23 @@ func (f *fn) unary(e *ast.UnaryExpr) term {
 		}
 		f.learn(ne(id, "nil"))
 		return id
+	case token.NOT:
+		x := f.expr(e.X)
+		if x == "" {
+			return ""
+		}
+		if f.st.entails(eq(x, "true")) {
+			return "false"
+		}
+		if f.st.entails(eq(x, "false")) {
+			return "true"
+		}
+		id := f.fresh(e.Pos(), 0, src(e))
+		f.give(Assert{Cmp: []Atom{eq(x, "false")}}, []Atom{eq(id, "true")}, e.Pos())
+		f.give(Assert{Cmp: []Atom{eq(x, "true")}}, []Atom{eq(id, "false")}, e.Pos())
+		f.give(Assert{Cmp: []Atom{eq(id, "false")}}, []Atom{eq(x, "true")}, e.Pos())
+		f.give(Assert{Cmp: []Atom{eq(id, "true")}}, []Atom{eq(x, "false")}, e.Pos())
+		return id
 	}
 	f.expr(e.X)
 	return ""
@@ -406,6 +434,7 @@ func (f *fn) recvUnary(e *ast.UnaryExpr, ch term, discard bool) term {
 	if !discard && !f.chanNeverClosed(e.X) {
 		f.madeZero(elemOf(ct), e.Pos())
 	}
+	f.learnContextDone(ch)
 	op := f.op(ct, "recv")
 	if op == nil {
 		return ""
@@ -447,6 +476,9 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 		if op := f.op(t, "addr"); op != nil && op.Never {
 			f.report(x.Pos(), "a %s must never have its address taken", f.checker.str(t))
 		}
+	}
+	if field := f.invariantFieldOnPath(x); field != "" {
+		f.report(x.Pos(), "a pointer to %s could break the invariant on %s", src(x), field)
 	}
 	switch x := x.(type) {
 	case *ast.Ident:
@@ -510,15 +542,72 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 	switch e.Op {
 	case token.LAND, token.LOR:
 		t, fl := f.cond(e)
-		f.st = f.merge(e, t, fl)
-		return ""
+		if t.dead() {
+			f.st = fl
+			return "false"
+		}
+		if fl.dead() {
+			f.st = t
+			return "true"
+		}
+		id := f.fresh(e.Pos(), 0, src(e))
+		merged := f.merge(e, t, fl)
+		addBranch := func(branch, other *state, val term) {
+			n := 0
+			for _, a := range slices.SortedFunc(maps.Keys(branch.atoms), cmpAtom) {
+				if n >= 8 {
+					break
+				}
+				if atomicBool(a) && !merged.entails(a) && !other.entails(a) {
+					merged.toks[mkTok(implied, []term{a.A, a.B, fmt.Sprintf("c:%s:%d", a.Op, a.K)})] = when(eq(id, val))
+					n++
+				}
+			}
+		}
+		addBranch(t, fl, "true")
+		addBranch(fl, t, "false")
+		f.st = merged
+		return id
 	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
-		f.expr(e.X)
-		f.expr(e.Y)
+		x, y := f.expr(e.X), f.expr(e.Y)
 		if e.Op == token.EQL || e.Op == token.NEQ {
 			f.comparePanics(e.X, e.Y)
 		}
-		return ""
+		if x == "" || y == "" || !f.simple(e.X, e.Y) {
+			return ""
+		}
+		var a Atom
+		switch e.Op {
+		case token.EQL:
+			a = eq(x, y)
+		case token.NEQ:
+			a = ne(x, y)
+		case token.LSS:
+			a = le(x, y, -1)
+		case token.LEQ:
+			a = le(x, y, 0)
+		case token.GTR:
+			a = le(y, x, -1)
+		case token.GEQ:
+			a = le(y, x, 0)
+		}
+		if a.Op == "le" {
+			if b, ok := under(f.info.TypeOf(e.X)).(*types.Basic); !ok || b.Info()&types.IsInteger == 0 {
+				return ""
+			}
+		}
+		if f.st.entails(a) {
+			return "true"
+		}
+		if f.st.entails(a.not()) {
+			return "false"
+		}
+		id := f.fresh(e.Pos(), 0, src(e))
+		f.give(Assert{Cmp: []Atom{a}}, []Atom{eq(id, "true")}, e.Pos())
+		f.give(Assert{Cmp: []Atom{a.not()}}, []Atom{eq(id, "false")}, e.Pos())
+		f.give(Assert{Cmp: []Atom{eq(id, "true")}}, []Atom{a}, e.Pos())
+		f.give(Assert{Cmp: []Atom{eq(id, "false")}}, []Atom{a.not()}, e.Pos())
+		return id
 	}
 	return f.arith(e.Op, e.X, e.Y, e.OpPos)
 }
@@ -783,6 +872,45 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 	return id
 }
 
+func isDisjCond(e ast.Expr) bool {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.BinaryExpr:
+		return e.Op == token.LOR
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			if b, ok := ast.Unparen(e.X).(*ast.BinaryExpr); ok && b.Op == token.LAND {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// condDisj evaluates a condition while keeping disjunctive true-branches
+// separate instead of merging them.
+func (f *fn) condDisj(e ast.Expr) (yes []*state, no *state) {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.BinaryExpr:
+		if e.Op == token.LOR {
+			y1, f1 := f.condDisj(e.X)
+			f.st = f1
+			y2, f2 := f.condDisj(e.Y)
+			return append(y1, y2...), f2
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			if b, ok := ast.Unparen(e.X).(*ast.BinaryExpr); ok && b.Op == token.LAND {
+				t1, f1 := f.cond(b.X)
+				f.st = t1
+				t2, f2 := f.cond(b.Y)
+				return []*state{f1, f2}, t2
+			}
+		}
+	}
+	t, fl := f.cond(e)
+	return []*state{t}, fl
+}
+
 // cond evaluates a condition and returns the states where it holds and not.
 func (f *fn) cond(e ast.Expr) (yes, no *state) {
 	switch e := ast.Unparen(e).(type) {
@@ -883,6 +1011,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 	}
 	st, isStruct := t.(*types.Struct)
 	fields := map[string]term{}
+	fieldPos := map[string]token.Pos{}
 	keyed := false
 	for i, el := range e.Elts {
 		var to types.Type
@@ -914,7 +1043,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		case *types.Map:
 			to = t.Elem()
 		}
-		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.special[typeKey(f.info.TypeOf(inner))] && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
+		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.isSpecialType(f.info.TypeOf(inner)) && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
 			// Nothing can refer to this element again, so learn nothing about it.
 			was := f.quiet
 			f.quiet = true
@@ -925,6 +1054,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		v := f.coerce(f.expr(el), el, to)
 		if isStruct {
 			fields[name] = f.named(v, el, 0)
+			fieldPos[name] = el.Pos()
 		}
 	}
 	if m, ok := t.(*types.Map); ok && !hashable(m.Key()) {
@@ -940,20 +1070,29 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 			fd := st.Field(i)
 			key := fieldKey(typ, fd)
 			v, set := fields[fd.Name()]
-			if !set {
+			fpos := e.Pos()
+			if set {
+				fpos = fieldPos[fd.Name()]
+			} else {
 				v = f.zeroField(e, i, fd)
+				f.learnZeroFacts(fd.Type(), v, e.Pos())
 				if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
 					f.zeroConstFields(fd.Type(), fst, id+"."+fd.Name(), e.Pos())
 					f.made(fd.Type(), id+"."+fd.Name(), e.Pos())
+					f.checkZeroInvariants(fd.Type(), e.Pos())
 					f.fill(fd.Type(), fst, id+"."+fd.Name(), e.Pos(), true)
 					f.fillNested(fd.Type(), fst, id+"."+fd.Name(), e.Pos())
 				} else if arr, ok := fd.Type().Underlying().(*types.Array); ok && arr.Len() > 0 {
 					f.madeZero(arr.Elem(), e.Pos())
 				}
 			}
+			f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name())
 			if f.consts[key] || !addr {
 				f.learn(eq(id+"."+fd.Name(), v))
 			}
+		}
+		if !addr {
+			f.learnPureDefs(typ, id, e.Pos())
 		}
 		if addr {
 			f.made(typ, id, e.Pos())
@@ -1024,6 +1163,7 @@ func (f *fn) fillNested(typ types.Type, st *types.Struct, id term, pos token.Pos
 		if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
 			sub := id + "." + fd.Name()
 			f.made(fd.Type(), sub, pos)
+			f.checkZeroInvariants(fd.Type(), pos)
 			f.fill(fd.Type(), fst, sub, pos, true)
 			f.fillNested(fd.Type(), fst, sub, pos)
 		} else if arr, ok := fd.Type().Underlying().(*types.Array); ok && arr.Len() > 0 {
@@ -1115,6 +1255,9 @@ func (f *fn) madeZeroWalk(t types.Type, pos token.Pos, seen map[*types.Named]boo
 		return
 	}
 	f.madeReqTop(t, "", pos)
+	if !isPtr(t) && f.zeroUnsafeInv[typeKey(t)] {
+		f.checkZeroInvariants(t, pos)
+	}
 	t = types.Unalias(t)
 	if n, ok := t.(*types.Named); ok {
 		if seen[n] {
@@ -1199,6 +1342,7 @@ func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool)
 
 func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, idx []int, x term, write, addrOnly bool) term {
 	t := x
+	snap := term("")
 	private := f.isPrivate(baseExpr)
 	behindPtr := false
 	if !isPtr(typ) && t == "" {
@@ -1212,6 +1356,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 		p, ptr := typ.Underlying().(*types.Pointer)
 		if ptr {
 			behindPtr = true
+			snap = ""
 			base = p.Elem()
 			if i == 0 {
 				f.deref(baseExpr, t)
@@ -1242,6 +1387,9 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 			private = false
 		}
 		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
+		if !last && write && isInlineStruct && len(f.invariants[key]) > 0 {
+			f.report(e.Pos(), "can't modify a field of %s directly because %s has an invariant; assign %s as a whole", src(e), fd.Name(), fd.Name())
+		}
 		if last && !addrOnly && behindPtr && isInlineStruct && f.hasAccess(fd.Type()) {
 			sub := ""
 			if t != "" {
@@ -1254,7 +1402,33 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 		} else {
 			t = ""
 		}
+		if snap != "" {
+			snap += "." + fd.Name()
+		}
+		if !write && !addrOnly && len(f.invariants[key]) > 0 {
+			if last {
+				if t == "" {
+					if snap != "" {
+						t = snap
+					} else {
+						t = f.fresh(e.Pos(), 0, src(e))
+						f.recordKind(t, fd.Type())
+					}
+				}
+				f.giveFieldInvariants(key, t, e.Pos())
+			} else if t != "" && (isConst || !behindPtr) {
+				f.giveFieldInvariants(key, t, e.Pos())
+			} else if isInlineStruct && behindPtr {
+				if snap == "" {
+					snap = f.fresh(e.Pos(), 50+i, fd.Name())
+				}
+				f.giveFieldInvariants(key, snap, e.Pos())
+			}
+		}
 		typ = fd.Type()
+	}
+	if t == "" && snap != "" {
+		return snap
 	}
 	return t
 }
@@ -1384,6 +1558,28 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 	} else if !ptr && ptrRecv {
 		if op := f.op(cur, "addr"); op != nil && op.Never {
 			f.report(e.Pos(), "a %s must never have its address taken", f.checker.str(cur))
+		}
+		if len(idx) == 1 {
+			if field := f.invariantFieldOnPath(e.X); field != "" {
+				f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), field)
+			}
+		} else {
+			c2 := s.Recv()
+			for _, k := range idx[:len(idx)-1] {
+				if p, ok := c2.Underlying().(*types.Pointer); ok {
+					c2 = p.Elem()
+				}
+				st, ok := c2.Underlying().(*types.Struct)
+				if !ok {
+					break
+				}
+				fd := st.Field(k)
+				if len(f.invariants[fieldKey(c2, fd)]) > 0 {
+					f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), fd.Name())
+					break
+				}
+				c2 = fd.Type()
+			}
 		}
 	}
 }

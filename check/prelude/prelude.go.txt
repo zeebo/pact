@@ -7,14 +7,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
+	"time"
 )
 
 // ---- ownership ----
@@ -86,6 +91,9 @@ var _ = (*sync.RWMutex).RUnlock
 //pact:assume provides err != nil
 var _ = errors.New
 
+//pact:assume nopanic
+var _ = errors.Join
+
 //pact:assume provides err != nil
 var _ = fmt.Errorf
 
@@ -101,17 +109,134 @@ var _ = log.Fatalf
 //pact:assume noreturn
 var _ = log.Fatalln
 
+//pact:assume goexit
+var _ = runtime.Goexit
+
+//pact:assume goexit
+var _ = testing.TB.Fatal
+
+//pact:assume goexit
+var _ = testing.TB.Fatalf
+
+//pact:assume goexit
+var _ = testing.TB.FailNow
+
+//pact:assume goexit
+var _ = testing.TB.Skip
+
+//pact:assume goexit
+var _ = testing.TB.Skipf
+
+//pact:assume goexit
+var _ = testing.TB.SkipNow
+
+//pact:assume goexit
+var _ = (*testing.T).Fatal
+
+//pact:assume goexit
+var _ = (*testing.T).Fatalf
+
+//pact:assume goexit
+var _ = (*testing.T).FailNow
+
+//pact:assume goexit
+var _ = (*testing.T).Skip
+
+//pact:assume goexit
+var _ = (*testing.T).Skipf
+
+//pact:assume goexit
+var _ = (*testing.T).SkipNow
+
 //pact:assume nopanic
 var _ = bytes.Compare
 
 //pact:assume nopanic
+//pact:assume noescape a, b
+//pact:assume never write(a), write(b)
+var _ = bytes.Equal
+
+//pact:assume nopanic
+//pact:assume noescape b
+//pact:assume never write(b)
+var _ = bytes.Clone
+
+//pact:assume nopanic
 var _ = strings.Compare
+
+//pact:assume nopanic
+var _ = strings.Clone
+
+//pact:assume nopanic
+//pact:assume never store(s), go(s), write(s)
+var _ = slices.Clone[[]int]
+
+//pact:assume nopanic
+//pact:assume never store(s), go(s), write(s)
+var _ = slices.Clip[[]int]
+
+//pact:assume nopanic
+//pact:assume noescape s
+var _ = slices.Reverse[[]int]
+
+//pact:assume nopanic
+//pact:assume provides result0 != nil
+var _ = context.Background
+
+//pact:assume nopanic
+//pact:assume provides result0 != nil
+var _ = context.TODO
 
 //pact:assume nopanic
 var _ = context.Context.Err
 
 //pact:assume nopanic
 var _ = context.Context.Done
+
+//pact:assume nopanic
+var _ = time.Now
+
+//pact:assume nopanic
+var _ = time.Since
+
+//pact:assume nopanic
+var _ = time.Until
+
+//pact:assume nopanic
+//pact:assume never store(b), go(b)
+var _ = binary.LittleEndian.AppendUint16
+
+//pact:assume nopanic
+//pact:assume never store(b), go(b)
+var _ = binary.LittleEndian.AppendUint32
+
+//pact:assume nopanic
+//pact:assume never store(b), go(b)
+var _ = binary.LittleEndian.AppendUint64
+
+//pact:assume nopanic
+//pact:assume never store(b), go(b)
+var _ = binary.BigEndian.AppendUint16
+
+//pact:assume nopanic
+//pact:assume never store(b), go(b)
+var _ = binary.BigEndian.AppendUint32
+
+//pact:assume nopanic
+//pact:assume never store(b), go(b)
+var _ = binary.BigEndian.AppendUint64
+
+//pact:assume nopanic
+//pact:assume never store(arg0), go(arg0)
+var _ = binary.AppendByteOrder.AppendUint16
+
+//pact:assume nopanic
+//pact:assume never store(arg0), go(arg0)
+var _ = binary.AppendByteOrder.AppendUint32
+
+//pact:assume nopanic
+//pact:assume never store(arg0), go(arg0)
+var _ = binary.AppendByteOrder.AppendUint64
 
 // ---- atomics ----
 

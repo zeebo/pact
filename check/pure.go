@@ -1,0 +1,1175 @@
+package check
+
+import (
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"maps"
+	"slices"
+	"strings"
+
+	"golang.org/x/tools/go/types/typeutil"
+)
+
+// invariant compiles one //pact:invariant directive on field v of struct n.
+func (c *checker) invariant(n *types.Named, v *types.Var, d directive) {
+	if strings.TrimSpace(d.text) == "" {
+		c.errorf(d.pos, "invariant needs something after it")
+		return
+	}
+	fk := fieldKey(n, v)
+	if fk == "" {
+		c.errorf(d.pos, "invariant on field %s needs a package-level struct type", v.Name())
+		return
+	}
+	k := &compiler{c: c, pos: d.pos, lookup: func(name string) (symbol, error) {
+		if name == v.Name() {
+			return symbol{t: valuePH, typ: v.Type()}, nil
+		}
+		return symbol{}, fmt.Errorf("unknown name %s (an invariant on %s can only name %s)", name, v.Name(), v.Name())
+	}}
+	text := d.text
+	var cond []Atom
+	if body, condText, ok := splitKeyword(text, "if", true); ok {
+		as, err := k.asserts(condText)
+		if err != nil {
+			c.errorf(d.pos, "invariant: %v", err)
+			return
+		}
+		for _, a := range as {
+			if len(a.Cmp) != 1 {
+				c.errorf(d.pos, "invariant: conditions are comparisons joined by &&")
+				return
+			}
+			cond = append(cond, a.Cmp[0])
+		}
+		slices.SortFunc(cond, cmpAtom)
+		text = body
+	}
+	as, err := k.asserts(text)
+	if err != nil {
+		c.errorf(d.pos, "invariant: %v", err)
+		return
+	}
+	bad := false
+	for _, a := range as {
+		if len(a.Or) > 0 {
+			c.errorf(d.pos, "an invariant can't offer a choice")
+			bad = true
+		}
+		if a.Token != "" && c.kind(a.Token) != Fact {
+			c.errorf(d.pos, "an invariant can only hold facts and comparisons, not the %s %s", c.kind(a.Token), c.show(a))
+			bad = true
+		}
+	}
+	if bad {
+		return
+	}
+	inv := Invariant{Field: fk, A: as, If: cond}
+	c.addInvariant(inv)
+	if c.reading != "" {
+		c.sideInvariants[fk] = true
+	}
+}
+
+// analyzePure verifies every non-assumed //pact:pure method body in this
+// package, records intra-package defining equations for single-return pure
+// getters, and evaluates pure methods on zero receivers.
+func (c *checker) analyzePure(decls map[*ast.FuncDecl]*Contract) {
+	type pureMethod struct {
+		fd   *ast.FuncDecl
+		fn   *types.Func
+		recv *types.Var
+		key  string
+	}
+	var methods []pureMethod
+	for _, file := range c.files {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fn, ok := c.info.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			ct := decls[fd]
+			if ct == nil || !ct.has("pure") {
+				continue
+			}
+			if validatePureSig(fn.Signature()) != nil {
+				continue
+			}
+			key := funcKey(fn)
+			if key == "" {
+				continue
+			}
+			if ct.proves("pure") {
+				if !c.checkPureBody(fd, fn) {
+					continue
+				}
+			}
+			var recvVar *types.Var
+			if fd.Recv != nil && len(fd.Recv.List) == 1 && len(fd.Recv.List[0].Names) == 1 {
+				recvVar, _ = c.info.Defs[fd.Recv.List[0].Names[0]].(*types.Var)
+			}
+			methods = append(methods, pureMethod{fd: fd, fn: fn, recv: recvVar, key: key})
+			if pd, ok := c.extractPureDef(fd, fn, recvVar); ok {
+				tk := typeKey(fn.Signature().Recv().Type())
+				if tk != "" {
+					c.pureDefs[tk] = append(c.pureDefs[tk], pd)
+				}
+			}
+		}
+	}
+	// Fixed-point evaluation of pure methods on the zero value of their receiver.
+	for range len(methods) + 1 {
+		changed := false
+		for _, m := range methods {
+			if _, have := c.pureZero[m.key]; have {
+				continue
+			}
+			if val, ok := c.evalZeroPure(m.fd, m.fn, m.recv); ok {
+				c.pureZero[m.key] = val
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+func isUnsafeType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if b, ok := types.Unalias(t).(*types.Basic); ok && b.Kind() == types.UnsafePointer {
+		return true
+	}
+	if n := namedOf(t); n != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "unsafe" {
+		return true
+	}
+	return false
+}
+
+func isByteSlice(t types.Type) bool {
+	sl, ok := under(t).(*types.Slice)
+	if !ok {
+		return false
+	}
+	b, ok := under(sl.Elem()).(*types.Basic)
+	return ok && b.Kind() == types.Byte
+}
+
+func isByteOrRuneSlice(t types.Type) bool {
+	sl, ok := under(t).(*types.Slice)
+	if !ok {
+		return false
+	}
+	b, ok := under(sl.Elem()).(*types.Basic)
+	return ok && (b.Kind() == types.Byte || b.Kind() == types.Rune)
+}
+
+func isStringType(t types.Type) bool {
+	b, ok := under(t).(*types.Basic)
+	return ok && b.Info()&types.IsString != 0
+}
+
+// checkPureBody verifies that a //pact:pure method is a deterministic function
+// of its receiver value: no pointer derefs, no mutable globals/slices/maps/chans,
+// no allocations of reference types, no side effects, and only calls to pure
+// methods or pure builtins.
+func (c *checker) checkPureBody(fd *ast.FuncDecl, fn *types.Func) bool {
+	ok := true
+	bad := func(pos token.Pos, format string, args ...any) {
+		ok = false
+		c.errorf(pos, "pure method %s "+format, append([]any{fn.Name()}, args...)...)
+	}
+	var walkExpr func(e ast.Expr)
+	var walkStmt func(s ast.Stmt)
+
+	selHasPtr := func(s *types.Selection, limit int) bool {
+		cur := s.Recv()
+		for _, k := range s.Index()[:limit] {
+			if isPtr(cur) {
+				return true
+			}
+			st, isSt := cur.Underlying().(*types.Struct)
+			if !isSt {
+				return true
+			}
+			cur = st.Field(k).Type()
+		}
+		return isPtr(cur)
+	}
+
+	walkExpr = func(e ast.Expr) {
+		if e == nil {
+			return
+		}
+		if tv := c.info.Types[e]; tv.IsType() {
+			return
+		}
+		switch e := e.(type) {
+		case *ast.ParenExpr:
+			walkExpr(e.X)
+		case *ast.BasicLit:
+		case *ast.Ident:
+			if obj := c.info.Uses[e]; obj != nil {
+				switch obj := obj.(type) {
+				case *types.Var:
+					if !obj.IsField() && (obj.Pos() < fd.Pos() || obj.Pos() >= fd.End()) {
+						bad(e.Pos(), "can't read variable %s", e.Name)
+					}
+				case *types.Func:
+					bad(e.Pos(), "can't reference function %s", e.Name)
+				}
+			}
+		case *ast.UnaryExpr:
+			switch e.Op {
+			case token.AND:
+				bad(e.Pos(), "can't take address %s", src(e))
+			case token.ARROW:
+				bad(e.Pos(), "can't receive from channel %s", src(e))
+			default:
+				walkExpr(e.X)
+			}
+		case *ast.BinaryExpr:
+			walkExpr(e.X)
+			walkExpr(e.Y)
+		case *ast.StarExpr:
+			bad(e.Pos(), "can't dereference pointer %s", src(e))
+		case *ast.SelectorExpr:
+			s := c.info.Selections[e]
+			if s == nil {
+				if id, isID := e.X.(*ast.Ident); isID {
+					if pn, isPkg := c.info.Uses[id].(*types.PkgName); isPkg && pn.Imported().Path() == "unsafe" {
+						bad(e.Pos(), "can't use package unsafe")
+						return
+					}
+				}
+				switch c.info.Uses[e.Sel].(type) {
+				case *types.Const, *types.TypeName, nil:
+				case *types.Var:
+					bad(e.Pos(), "can't read package variable %s", src(e))
+				default:
+					bad(e.Pos(), "can't reference %s", src(e))
+				}
+				return
+			}
+			if s.Kind() != types.FieldVal {
+				bad(e.Pos(), "can't create method value %s", src(e))
+				return
+			}
+			// Walk field selection: reject if any step dereferences a pointer.
+			cur := s.Recv()
+			for _, k := range s.Index() {
+				if isPtr(cur) {
+					bad(e.Pos(), "can't dereference pointer in %s", src(e))
+					return
+				}
+				st, isSt := cur.Underlying().(*types.Struct)
+				if !isSt {
+					bad(e.Pos(), "can't select %s", src(e))
+					return
+				}
+				cur = st.Field(k).Type()
+			}
+			walkExpr(e.X)
+		case *ast.IndexExpr:
+			u := under(c.info.TypeOf(e.X))
+			if _, isArr := u.(*types.Array); !isArr && !isStringType(u) {
+				bad(e.Pos(), "can't index %s", src(e.X))
+			}
+			walkExpr(e.X)
+			walkExpr(e.Index)
+		case *ast.IndexListExpr:
+			// Generic instantiation only appears inside CallExpr.Fun; reject standalone.
+			bad(e.Pos(), "can't reference %s", src(e))
+		case *ast.SliceExpr:
+			if !isStringType(c.info.TypeOf(e.X)) {
+				bad(e.Pos(), "can't slice %s", src(e.X))
+			}
+			walkExpr(e.X)
+			walkExpr(e.Low)
+			walkExpr(e.High)
+			walkExpr(e.Max)
+		case *ast.TypeAssertExpr:
+			walkExpr(e.X)
+		case *ast.CompositeLit:
+			switch under(c.info.TypeOf(e)).(type) {
+			case *types.Struct:
+				for _, el := range e.Elts {
+					if kv, isKV := el.(*ast.KeyValueExpr); isKV {
+						walkExpr(kv.Value)
+					} else {
+						walkExpr(el)
+					}
+				}
+			case *types.Array:
+				for _, el := range e.Elts {
+					if kv, isKV := el.(*ast.KeyValueExpr); isKV {
+						walkExpr(kv.Key)
+						walkExpr(kv.Value)
+					} else {
+						walkExpr(el)
+					}
+				}
+			default:
+				bad(e.Pos(), "can't allocate %s", src(e))
+			}
+		case *ast.FuncLit:
+			bad(e.Pos(), "can't contain a function literal")
+		case *ast.CallExpr:
+			if tv := c.info.Types[e.Fun]; tv.IsType() {
+				to := tv.Type
+				from := c.info.TypeOf(e.Args[0])
+				if isUnsafeType(to) || isUnsafeType(from) {
+					bad(e.Pos(), "can't convert with unsafe.Pointer")
+				} else if isStringType(to) && isByteOrRuneSlice(from) || isByteOrRuneSlice(to) && isStringType(from) {
+					bad(e.Pos(), "can't convert between %s and %s", from, to)
+				}
+				walkExpr(e.Args[0])
+				return
+			}
+			callee := typeutil.Callee(c.info, e)
+			if b, isB := callee.(*types.Builtin); isB {
+				switch b.Name() {
+				case "len":
+					if len(e.Args) == 1 && !fixedLen(c.info.TypeOf(e.Args[0])) {
+						bad(e.Pos(), "can't call len on mutable %s", src(e.Args[0]))
+					}
+				case "cap":
+					if len(e.Args) == 1 {
+						switch under(c.info.TypeOf(e.Args[0])).(type) {
+						case *types.Slice, *types.Array:
+						default:
+							bad(e.Pos(), "can't call cap on %s", src(e.Args[0]))
+						}
+					}
+				case "min", "max", "complex", "real", "imag", "panic":
+				default:
+					bad(e.Pos(), "can't call builtin %s", b.Name())
+				}
+				for _, a := range e.Args {
+					walkExpr(a)
+				}
+				return
+			}
+			cf := calleeFunc(c.info, e)
+			if cf != nil && c.isPure(cf) {
+				if sel, isSel := called(c.info, e).(*ast.SelectorExpr); isSel {
+					if s := c.info.Selections[sel]; s != nil {
+						if s.Kind() == types.MethodVal {
+							if selHasPtr(s, len(s.Index())-1) {
+								bad(e.Pos(), "can't call %s through a pointer", src(e))
+							}
+							walkExpr(sel.X)
+							return
+						}
+						if s.Kind() == types.MethodExpr && len(e.Args) == 1 {
+							if selHasPtr(s, len(s.Index())-1) {
+								bad(e.Pos(), "can't call %s through a pointer", src(e))
+							}
+							walkExpr(e.Args[0])
+							return
+						}
+					}
+				}
+			}
+			bad(e.Pos(), "can't call non-pure %s", src(e.Fun))
+		}
+	}
+
+	walkStmt = func(s ast.Stmt) {
+		if s == nil {
+			return
+		}
+		switch s := s.(type) {
+		case *ast.BlockStmt:
+			for _, st := range s.List {
+				walkStmt(st)
+			}
+		case *ast.EmptyStmt, *ast.BranchStmt:
+		case *ast.LabeledStmt:
+			walkStmt(s.Stmt)
+		case *ast.ExprStmt:
+			walkExpr(s.X)
+		case *ast.ReturnStmt:
+			for _, r := range s.Results {
+				walkExpr(r)
+			}
+		case *ast.AssignStmt:
+			for _, l := range s.Lhs {
+				walkExpr(l)
+			}
+			for _, r := range s.Rhs {
+				walkExpr(r)
+			}
+		case *ast.IncDecStmt:
+			walkExpr(s.X)
+		case *ast.DeclStmt:
+			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, sp := range gd.Specs {
+					for _, v := range sp.(*ast.ValueSpec).Values {
+						walkExpr(v)
+					}
+				}
+			}
+		case *ast.IfStmt:
+			walkStmt(s.Init)
+			walkExpr(s.Cond)
+			walkStmt(s.Body)
+			walkStmt(s.Else)
+		case *ast.ForStmt:
+			walkStmt(s.Init)
+			walkExpr(s.Cond)
+			walkStmt(s.Post)
+			walkStmt(s.Body)
+		case *ast.RangeStmt:
+			u := under(c.info.TypeOf(s.X))
+			isInt := false
+			if b, ok := u.(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+				isInt = true
+			}
+			if _, isArr := u.(*types.Array); !isArr && !isStringType(u) && !isInt {
+				bad(s.Pos(), "can't range over %s", src(s.X))
+			}
+			walkExpr(s.X)
+			walkStmt(s.Body)
+		case *ast.SwitchStmt:
+			walkStmt(s.Init)
+			walkExpr(s.Tag)
+			for _, cc := range s.Body.List {
+				cl := cc.(*ast.CaseClause)
+				for _, e := range cl.List {
+					walkExpr(e)
+				}
+				for _, st := range cl.Body {
+					walkStmt(st)
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			walkStmt(s.Init)
+			walkStmt(s.Assign)
+			for _, cc := range s.Body.List {
+				for _, st := range cc.(*ast.CaseClause).Body {
+					walkStmt(st)
+				}
+			}
+		case *ast.GoStmt:
+			bad(s.Pos(), "can't start a goroutine")
+		case *ast.DeferStmt:
+			bad(s.Pos(), "can't use defer")
+		case *ast.SendStmt:
+			bad(s.Pos(), "can't send on a channel")
+		case *ast.SelectStmt:
+			bad(s.Pos(), "can't use select")
+		}
+	}
+
+	walkStmt(fd.Body)
+	return ok
+}
+
+// extractPureDef extracts a defining term equation from a trivial single-return
+// pure method body (e.g. "return m.ok", "return !m.ok", "return m.t",
+// "return r.resp.IsLeft()").
+func (c *checker) extractPureDef(fd *ast.FuncDecl, fn *types.Func, recv *types.Var) (pureDef, bool) {
+	if fd.Body == nil || len(fd.Body.List) != 1 {
+		return pureDef{}, false
+	}
+	ret, ok := fd.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return pureDef{}, false
+	}
+	var toTerm func(e ast.Expr) (term, bool)
+	toTerm = func(e ast.Expr) (term, bool) {
+		e = ast.Unparen(e)
+		if tv := c.info.Types[e]; tv.Value != nil {
+			return constTerm(tv.Value), true
+		} else if tv.IsNil() {
+			return "nil", true
+		}
+		switch e := e.(type) {
+		case *ast.Ident:
+			if recv != nil && c.info.Uses[e] == recv {
+				return recvPH, true
+			}
+		case *ast.SelectorExpr:
+			s := c.info.Selections[e]
+			if s == nil || s.Kind() != types.FieldVal {
+				return "", false
+			}
+			base, ok := toTerm(e.X)
+			if !ok {
+				return "", false
+			}
+			cur := s.Recv()
+			t := base
+			for _, k := range s.Index() {
+				if isPtr(cur) {
+					return "", false
+				}
+				st, isSt := cur.Underlying().(*types.Struct)
+				if !isSt {
+					return "", false
+				}
+				fd := st.Field(k)
+				t += "." + fd.Name()
+				cur = fd.Type()
+			}
+			return t, true
+		case *ast.CallExpr:
+			if b, ok := typeutil.Callee(c.info, e).(*types.Builtin); ok && b.Name() == "len" && len(e.Args) == 1 && fixedLen(c.info.TypeOf(e.Args[0])) {
+				if a, ok := toTerm(e.Args[0]); ok {
+					return "len(" + a + ")", true
+				}
+			}
+			if cf := calleeFunc(c.info, e); cf != nil && c.isPure(cf) {
+				if sel, isSel := called(c.info, e).(*ast.SelectorExpr); isSel {
+					if s := c.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+						base, ok := toTerm(sel.X)
+						if !ok {
+							return "", false
+						}
+						cur := s.Recv()
+						t := base
+						for _, k := range s.Index()[:len(s.Index())-1] {
+							if isPtr(cur) {
+								return "", false
+							}
+							st, isSt := cur.Underlying().(*types.Struct)
+							if !isSt {
+								return "", false
+							}
+							fd := st.Field(k)
+							t += "." + fd.Name()
+							cur = fd.Type()
+						}
+						if isPtr(cur) {
+							return "", false
+						}
+						return t + "." + cf.Name() + "()", true
+					}
+				}
+			}
+		}
+		return "", false
+	}
+	toBoolAtom := func(e ast.Expr) (pureBoolAtom, bool) {
+		e = ast.Unparen(e)
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.NOT {
+			if rhs, ok := toTerm(u.X); ok {
+				return pureBoolAtom{rhs: rhs, negated: true}, true
+			}
+			return pureBoolAtom{}, false
+		}
+		if rhs, ok := toTerm(e); ok {
+			return pureBoolAtom{rhs: rhs}, true
+		}
+		return pureBoolAtom{}, false
+	}
+	res := ast.Unparen(ret.Results[0])
+	if bin, ok := res.(*ast.BinaryExpr); ok && (bin.Op == token.LAND || bin.Op == token.LOR) {
+		a, oka := toBoolAtom(bin.X)
+		b, okb := toBoolAtom(bin.Y)
+		if oka && okb {
+			if bin.Op == token.LAND {
+				return pureDef{method: fn.Name(), conj: []pureBoolAtom{a, b}}, true
+			}
+			return pureDef{method: fn.Name(), disj: []pureBoolAtom{a, b}}, true
+		}
+		return pureDef{}, false
+	}
+	if u, ok := res.(*ast.UnaryExpr); ok && u.Op == token.NOT {
+		if rhs, ok := toTerm(u.X); ok {
+			return pureDef{method: fn.Name(), rhs: rhs, negated: true}, true
+		}
+		return pureDef{}, false
+	}
+	if rhs, ok := toTerm(res); ok {
+		return pureDef{method: fn.Name(), rhs: rhs}, true
+	}
+	return pureDef{}, false
+}
+
+const zeroSentinel = "‹zero›"
+
+func zeroConstOf(t types.Type) (term, bool) {
+	if t == nil {
+		return "", false
+	}
+	if _, tp := types.Unalias(t).(*types.TypeParam); tp {
+		return "", false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsBoolean != 0:
+			return "false", true
+		case u.Info()&types.IsInteger != 0:
+			return zero, true
+		case u.Info()&types.IsString != 0:
+			return constTerm(constant.MakeString("")), true
+		}
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature, *types.Interface:
+		return "nil", true
+	case *types.Struct, *types.Array:
+		return zeroSentinel, true
+	}
+	return "", false
+}
+
+// evalZeroPure evaluates a single-return pure method on the zero value of its
+// receiver type, returning a constant term if determinable.
+func (c *checker) evalZeroPure(fd *ast.FuncDecl, fn *types.Func, recv *types.Var) (term, bool) {
+	if fd.Body == nil || len(fd.Body.List) != 1 {
+		return "", false
+	}
+	ret, ok := fd.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return "", false
+	}
+	var eval func(e ast.Expr) (term, bool)
+	eval = func(e ast.Expr) (term, bool) {
+		e = ast.Unparen(e)
+		if tv := c.info.Types[e]; tv.Value != nil {
+			return constTerm(tv.Value), true
+		} else if tv.IsNil() {
+			return "nil", true
+		}
+		switch e := e.(type) {
+		case *ast.Ident:
+			if recv != nil && c.info.Uses[e] == recv {
+				return zeroConstOf(recv.Type())
+			}
+		case *ast.SelectorExpr:
+			s := c.info.Selections[e]
+			if s == nil || s.Kind() != types.FieldVal {
+				return "", false
+			}
+			v, ok := eval(e.X)
+			if !ok || v != zeroSentinel {
+				return "", false
+			}
+			cur := s.Recv()
+			for _, k := range s.Index() {
+				if isPtr(cur) {
+					return "", false
+				}
+				st, isSt := cur.Underlying().(*types.Struct)
+				if !isSt {
+					return "", false
+				}
+				cur = st.Field(k).Type()
+			}
+			return zeroConstOf(cur)
+		case *ast.UnaryExpr:
+			v, ok := eval(e.X)
+			if !ok || !isConst(v) {
+				return "", false
+			}
+			switch e.Op {
+			case token.NOT:
+				if v == "true" {
+					return "false", true
+				}
+				if v == "false" {
+					return "true", true
+				}
+			case token.SUB:
+				if n, ok := intConst(v); ok {
+					return intTerm(-n), true
+				}
+			}
+		case *ast.BinaryExpr:
+			switch e.Op {
+			case token.LAND:
+				x, ok := eval(e.X)
+				if !ok {
+					return "", false
+				}
+				if x == "false" {
+					return "false", true
+				}
+				if x == "true" {
+					return eval(e.Y)
+				}
+			case token.LOR:
+				x, ok := eval(e.X)
+				if !ok {
+					return "", false
+				}
+				if x == "true" {
+					return "true", true
+				}
+				if x == "false" {
+					return eval(e.Y)
+				}
+			case token.EQL, token.NEQ:
+				x, ok1 := eval(e.X)
+				y, ok2 := eval(e.Y)
+				if ok1 && ok2 && isConst(x) && isConst(y) {
+					same := x == y
+					if e.Op == token.NEQ {
+						same = !same
+					}
+					if same {
+						return "true", true
+					}
+					return "false", true
+				}
+			case token.LSS, token.LEQ, token.GTR, token.GEQ:
+				x, ok1 := eval(e.X)
+				y, ok2 := eval(e.Y)
+				if ok1 && ok2 {
+					nx, okx := intConst(x)
+					ny, oky := intConst(y)
+					if okx && oky {
+						var res bool
+						switch e.Op {
+						case token.LSS:
+							res = nx < ny
+						case token.LEQ:
+							res = nx <= ny
+						case token.GTR:
+							res = nx > ny
+						case token.GEQ:
+							res = nx >= ny
+						}
+						if res {
+							return "true", true
+						}
+						return "false", true
+					}
+				}
+			}
+		case *ast.CallExpr:
+			if b, ok := typeutil.Callee(c.info, e).(*types.Builtin); ok && b.Name() == "len" && len(e.Args) == 1 {
+				v, ok := eval(e.Args[0])
+				if !ok {
+					return "", false
+				}
+				switch u := under(c.info.TypeOf(e.Args[0])).(type) {
+				case *types.Slice:
+					if v == "nil" {
+						return zero, true
+					}
+				case *types.Basic:
+					if u.Info()&types.IsString != 0 && v == constTerm(constant.MakeString("")) {
+						return zero, true
+					}
+				case *types.Array:
+					return intTerm(u.Len()), true
+				}
+			}
+			if cf := calleeFunc(c.info, e); cf != nil && c.isPure(cf) {
+				if sel, isSel := called(c.info, e).(*ast.SelectorExpr); isSel {
+					if s := c.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+						v, ok := eval(sel.X)
+						if !ok || v != zeroSentinel {
+							return "", false
+						}
+						if pz, ok := c.pureZero[funcKey(cf)]; ok {
+							return pz, true
+						}
+					}
+				}
+			}
+		}
+		return "", false
+	}
+	val, ok := eval(ret.Results[0])
+	if !ok || !isConst(val) {
+		return "", false
+	}
+	return val, true
+}
+
+// computeZeroUnsafeInvariants checks every struct type declared in this package
+// that has field invariants and marks those whose zero value fails an invariant.
+func (c *checker) computeZeroUnsafeInvariants() {
+	if len(c.invariants) == 0 {
+		return
+	}
+	for _, file := range c.files {
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts := spec.(*ast.TypeSpec)
+				obj := c.info.Defs[ts.Name]
+				if obj == nil {
+					continue
+				}
+				n, _ := types.Unalias(obj.Type()).(*types.Named)
+				if n == nil {
+					continue
+				}
+				st, ok := n.Underlying().(*types.Struct)
+				if !ok {
+					continue
+				}
+				tk := typeKey(n)
+				if tk == "" {
+					continue
+				}
+				for fd := range st.Fields() {
+					fk := fieldKey(n, fd)
+					for _, inv := range c.invariants[fk] {
+						if !c.zeroSatisfiesInvariant(fd.Type(), inv) {
+							c.zeroUnsafeInv[tk] = true
+							if c.reading != "" {
+								c.sideZeroUnsafeInv[tk] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func (c *checker) populateZeroState(st *state, t types.Type, id term, depth int) {
+	if t == nil || id == "" || depth > 4 {
+		return
+	}
+	if _, tp := types.Unalias(t).(*types.TypeParam); tp {
+		return
+	}
+	if tk := typeKey(t); tk != "" && !isPtr(t) {
+		prefix := tk + "."
+		for _, k := range slices.Sorted(maps.Keys(c.pureZero)) {
+			if rest, ok := strings.CutPrefix(k, prefix); ok && !strings.Contains(rest, ".") {
+				st.learn(eq(id+"."+rest+"()", c.pureZero[k]))
+			}
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsBoolean != 0:
+			st.learn(eq(id, "false"))
+		case u.Info()&types.IsInteger != 0:
+			st.learn(eq(id, zero))
+		case u.Info()&types.IsString != 0:
+			st.learn(eq(id, constTerm(constant.MakeString(""))))
+			st.learn(eq("len("+id+")", zero))
+		}
+	case *types.Pointer, *types.Map, *types.Chan, *types.Signature, *types.Interface:
+		st.learn(eq(id, "nil"))
+	case *types.Slice:
+		st.learn(eq(id, "nil"))
+		st.learn(eq("len("+id+")", zero))
+	case *types.Array:
+		st.learn(eq("len("+id+")", intTerm(u.Len())))
+	case *types.Struct:
+		for fd := range u.Fields() {
+			c.populateZeroState(st, fd.Type(), id+"."+fd.Name(), depth+1)
+		}
+	}
+}
+
+func (c *checker) zeroSatisfiesInvariant(fieldType types.Type, inv Invariant) bool {
+	st := newState()
+	z := idOpen + "z" + idClose
+	c.populateZeroState(st, fieldType, z, 0)
+	b := binding{{valuePH, z}}
+	for _, cond := range b.atoms(inv.If) {
+		if st.entails(cond.not()) {
+			return true
+		}
+	}
+	for _, a := range inv.A {
+		a = b.assert(a)
+		if len(a.Cmp) != 1 || !st.entails(a.Cmp[0]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *checker) typeHasInvariants(t types.Type) bool {
+	if len(c.invariants) == 0 || t == nil || isPtr(t) {
+		return false
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for fd := range st.Fields() {
+		if len(c.invariants[fieldKey(t, fd)]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fn) learnPureDefs(t types.Type, id term, pos token.Pos) {
+	if len(f.pureDefs) == 0 || t == nil || id == "" || isConst(id) || isPtr(t) {
+		return
+	}
+	f.learnPureDefsDepth(t, id, pos, 0)
+}
+
+func (f *fn) learnPureDefsDepth(t types.Type, id term, pos token.Pos, depth int) {
+	if t == nil || id == "" || isPtr(t) || depth > 4 {
+		return
+	}
+	if tk := typeKey(t); tk != "" {
+		boolAtom := func(a pureBoolAtom) Atom {
+			r := replaceInTerm(a.rhs, recvPH, id)
+			if a.negated {
+				return eq(r, "false")
+			}
+			return eq(r, "true")
+		}
+		for _, pd := range f.pureDefs[tk] {
+			lhs := id + "." + pd.method + "()"
+			switch {
+			case len(pd.conj) == 2:
+				a, b := boolAtom(pd.conj[0]), boolAtom(pd.conj[1])
+				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{a, b}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{a.not()}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{b.not()}, pos)
+				f.give(Assert{Cmp: []Atom{a}}, []Atom{eq(lhs, "true")}, pos)
+				f.give(Assert{Cmp: []Atom{b}}, []Atom{eq(lhs, "true")}, pos)
+				f.give(Assert{Cmp: []Atom{b.not()}}, []Atom{eq(lhs, "false"), a}, pos)
+				f.give(Assert{Cmp: []Atom{a.not()}}, []Atom{eq(lhs, "false"), b}, pos)
+			case len(pd.disj) == 2:
+				a, b := boolAtom(pd.disj[0]), boolAtom(pd.disj[1])
+				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{a.not(), b.not()}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{a}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{b}, pos)
+				f.give(Assert{Cmp: []Atom{a.not()}}, []Atom{eq(lhs, "false")}, pos)
+				f.give(Assert{Cmp: []Atom{b.not()}}, []Atom{eq(lhs, "false")}, pos)
+				f.give(Assert{Cmp: []Atom{b}}, []Atom{eq(lhs, "true"), a.not()}, pos)
+				f.give(Assert{Cmp: []Atom{a}}, []Atom{eq(lhs, "true"), b.not()}, pos)
+			case pd.negated:
+				rhs := replaceInTerm(pd.rhs, recvPH, id)
+				f.give(Assert{Cmp: []Atom{eq(rhs, "false")}}, []Atom{eq(lhs, "true")}, pos)
+				f.give(Assert{Cmp: []Atom{eq(rhs, "true")}}, []Atom{eq(lhs, "false")}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{eq(rhs, "true")}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{eq(rhs, "false")}, pos)
+			default:
+				rhs := replaceInTerm(pd.rhs, recvPH, id)
+				f.learn(eq(lhs, rhs))
+			}
+		}
+	}
+	if st, ok := t.Underlying().(*types.Struct); ok {
+		for fd := range st.Fields() {
+			if !isPtr(fd.Type()) {
+				f.learnPureDefsDepth(fd.Type(), id+"."+fd.Name(), pos, depth+1)
+			}
+		}
+	}
+}
+
+func (f *fn) learnZeroFacts(t types.Type, id term, pos token.Pos) {
+	if t == nil || id == "" {
+		return
+	}
+	if id == "nil" {
+		if _, ok := under(t).(*types.Slice); ok {
+			f.learn(eq("len(nil)", zero))
+		}
+		return
+	}
+	if isConst(id) {
+		return
+	}
+	f.learnZeroFactsDepth(t, id, pos, 0)
+	f.learnPureDefs(t, id, pos)
+}
+
+func (f *fn) learnZeroFactsDepth(t types.Type, id term, pos token.Pos, depth int) {
+	if t == nil || id == "" || depth > 4 {
+		return
+	}
+	if _, tp := types.Unalias(t).(*types.TypeParam); tp {
+		return
+	}
+	if tk := typeKey(t); tk != "" && !isPtr(t) {
+		prefix := tk + "."
+		for _, k := range slices.Sorted(maps.Keys(f.pureZero)) {
+			if rest, ok := strings.CutPrefix(k, prefix); ok && !strings.Contains(rest, ".") {
+				f.learn(eq(id+"."+rest+"()", f.pureZero[k]))
+			}
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsBoolean != 0:
+			f.learn(eq(id, "false"))
+		case u.Info()&types.IsInteger != 0:
+			f.learn(eq(id, zero))
+		case u.Info()&types.IsString != 0:
+			f.learn(eq(id, constTerm(constant.MakeString(""))))
+			f.learn(eq("len("+id+")", zero))
+		}
+	case *types.Pointer, *types.Map, *types.Chan, *types.Signature, *types.Interface:
+		f.learn(eq(id, "nil"))
+	case *types.Slice:
+		f.learn(eq(id, "nil"))
+		f.learn(eq("len("+id+")", zero))
+	case *types.Array:
+		f.learn(eq("len("+id+")", intTerm(u.Len())))
+	case *types.Struct:
+		for fd := range u.Fields() {
+			f.learnZeroFactsDepth(fd.Type(), id+"."+fd.Name(), pos, depth+1)
+		}
+	}
+}
+
+func (f *fn) giveFieldInvariants(fk string, val term, pos token.Pos) {
+	invs := f.invariants[fk]
+	if len(invs) == 0 || val == "" {
+		return
+	}
+	b := binding{{valuePH, val}}
+	for _, inv := range invs {
+		cond := b.atoms(inv.If)
+		for _, a := range inv.A {
+			f.give(b.assert(a), cond, pos)
+		}
+	}
+}
+
+func (f *fn) checkFieldInvariants(fk string, val term, pos token.Pos, label string) {
+	invs := f.invariants[fk]
+	if len(invs) == 0 {
+		return
+	}
+	if val == "" {
+		val = f.fresh(pos, 600, label)
+	}
+	b := binding{{valuePH, val}}
+	for _, inv := range invs {
+		conds := b.atoms(inv.If)
+		skip := false
+		for _, c := range conds {
+			if f.entails(c.not()) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		st := f.st
+		f.st = st.clone()
+		for _, c := range conds {
+			f.learn(c)
+		}
+		if !f.st.dead() {
+			who := "invariant on " + label + " requires"
+			if len(inv.If) > 0 {
+				var parts []string
+				for _, c := range inv.If {
+					parts = append(parts, showAtom(c, func(t term) string {
+						return plainTerm(strings.ReplaceAll(t, valuePH, label))
+					}))
+				}
+				who = "when " + strings.Join(parts, " && ") + ", " + who
+			}
+			for _, a := range inv.A {
+				f.take(b.assert(a), pos, who)
+			}
+		}
+		f.st = st
+	}
+}
+
+func (f *fn) checkZeroInvariants(t types.Type, pos token.Pos) {
+	if len(f.invariants) == 0 || t == nil || isPtr(t) {
+		return
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	for i := range st.NumFields() {
+		fd := st.Field(i)
+		fk := fieldKey(t, fd)
+		if len(f.invariants[fk]) == 0 {
+			continue
+		}
+		v := f.zeroFieldPos(pos, i, fd)
+		saved := f.st
+		f.st = saved.clone()
+		f.learnZeroFacts(fd.Type(), v, pos)
+		f.checkFieldInvariants(fk, v, pos, f.checker.str(t)+"."+fd.Name())
+		f.st = saved
+	}
+}
+
+func (f *fn) checkConvertedInvariants(t types.Type, val term, pos token.Pos) {
+	if len(f.invariants) == 0 || t == nil || isPtr(t) {
+		return
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	for i := range st.NumFields() {
+		fd := st.Field(i)
+		fk := fieldKey(t, fd)
+		if len(f.invariants[fk]) == 0 {
+			continue
+		}
+		fv := term("")
+		if val != "" {
+			fv = val + "." + fd.Name()
+		}
+		f.checkFieldInvariants(fk, fv, pos, f.checker.str(t)+"."+fd.Name())
+	}
+}
+
+// invariantFieldOnPath reports the name of a field with an invariant if e
+// refers to that field or a by-value subfield / array element of it.
+func (f *fn) invariantFieldOnPath(e ast.Expr) string {
+	if len(f.invariants) == 0 || e == nil {
+		return ""
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.IndexExpr:
+		if _, ok := under(f.info.TypeOf(x.X)).(*types.Array); ok {
+			return f.invariantFieldOnPath(x.X)
+		}
+	case *ast.SelectorExpr:
+		s := f.info.Selections[x]
+		if s == nil || s.Kind() != types.FieldVal {
+			return ""
+		}
+		cur := s.Recv()
+		idx := s.Index()
+		for i, k := range idx {
+			if p, ok := cur.Underlying().(*types.Pointer); ok {
+				cur = p.Elem()
+			}
+			st, ok := cur.Underlying().(*types.Struct)
+			if !ok {
+				break
+			}
+			fd := st.Field(k)
+			last := i == len(idx)-1
+			_, isInline := fd.Type().Underlying().(*types.Struct)
+			if len(f.invariants[fieldKey(cur, fd)]) > 0 && (last || isInline) {
+				return fd.Name()
+			}
+			cur = fd.Type()
+		}
+		if !isPtr(s.Recv()) {
+			return f.invariantFieldOnPath(x.X)
+		}
+	}
+	return ""
+}

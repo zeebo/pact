@@ -134,14 +134,17 @@ var prelude string
 // including those of its imports, but not those that are visible everywhere.
 // Slices are sorted, so encoding is stable.
 type exports struct {
-	Contracts []named[Contract]
-	Tokens    []named[TokenDecl]
-	Defs      []named[Def]    // by token@field
-	Ops       []named[TypeOp] // by type#operation
-	Rules     []Rule
-	Consts    []string
-	Owned     []string
-	Recovers  []string
+	Contracts     []named[Contract]
+	Tokens        []named[TokenDecl]
+	Defs          []named[Def]    // by token@field
+	Ops           []named[TypeOp] // by type#operation
+	Invariants    []Invariant
+	ZeroUnsafeInv []string
+	PureZero      []named[string]
+	Rules         []Rule
+	Consts        []string
+	Owned         []string
+	Recovers      []string
 }
 
 type named[T any] struct {
@@ -208,9 +211,31 @@ type TypeOp struct {
 // A Rule derives one assert from others, or turns one into another. Its terms
 // are pattern variables.
 type Rule struct {
+	Vars    [][2]string // optional typed binders: [patVar, canonType]
 	If      []Assert
 	Then    Assert
 	Becomes bool
+}
+
+// An Invariant is a fact or comparison that always holds for a struct field's
+// value, over ‹v›.
+type Invariant struct {
+	Field string // pkgpath.Type.Field
+	A     []Assert
+	If    []Atom
+}
+
+type pureBoolAtom struct {
+	rhs     term
+	negated bool
+}
+
+type pureDef struct {
+	method  string
+	rhs     term           // over recvPH, when len(conj) == 0 && len(disj) == 0
+	negated bool           // true when body is "return !<rhs>"
+	conj    []pureBoolAtom // non-empty when body is "return a && b"
+	disj    []pureBoolAtom // non-empty when body is "return a || b"
 }
 
 const (
@@ -225,23 +250,30 @@ type checker struct {
 	info  *types.Info
 	files []*ast.File
 
-	contracts map[string]*Contract
-	tokens    map[string]*TokenDecl
-	defs      map[string]*Def
-	ops       map[string]*TypeOp
-	rules     *[]Rule
-	consts    map[string]bool
-	owned     map[string]bool
-	recovers  map[string]bool
-	special   map[string]bool // types with operations or marked fields
+	contracts     map[string]*Contract
+	tokens        map[string]*TokenDecl
+	defs          map[string]*Def
+	ops           map[string]*TypeOp
+	invariants    map[string][]Invariant // by fieldKey
+	zeroUnsafeInv map[string]bool        // struct typeKeys whose zero value breaks an invariant
+	pure          map[string]bool        // pure method funcKeys
+	pureDefs      map[string][]pureDef   // intra-package pure defining equations by receiver typeKey
+	pureZero      map[string]term        // constant result of pure method on zero receiver, by funcKey
+	rules         *[]Rule
+	consts        map[string]bool
+	owned         map[string]bool
+	recovers      map[string]bool
+	special       map[string]bool // types with operations or marked fields
 
-	side       map[string]*types.Package // packages whose contracts apply everywhere
-	sidePaths  map[string]bool
-	sideDefs   map[string]bool
-	sideOps    map[string]bool
-	sideConsts map[string]bool
-	sideOwned  map[string]bool
-	distrust   map[string]bool
+	side              map[string]*types.Package // packages whose contracts apply everywhere
+	sidePaths         map[string]bool
+	sideDefs          map[string]bool
+	sideOps           map[string]bool
+	sideConsts        map[string]bool
+	sideOwned         map[string]bool
+	sideInvariants    map[string]bool
+	sideZeroUnsafeInv map[string]bool
+	distrust          map[string]bool
 	workspace  string
 	reading    string // the side package being read, or ""
 
@@ -271,7 +303,7 @@ type directive struct {
 	text   string
 }
 
-var contractVerbs = []string{"requires", "provides", "always", "borrows", "reads", "writes", "nopanic", "noreturn", "noescape", "never", "fn", "free"}
+var contractVerbs = []string{"requires", "provides", "always", "borrows", "reads", "writes", "nopanic", "noreturn", "goexit", "noescape", "never", "fn", "free", "pure"}
 
 func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
 	for _, g := range groups {
@@ -304,10 +336,13 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 	}
 	c := &checker{
 		pass: pass, pkg: pass.Pkg, info: pass.TypesInfo, files: pass.Files, workspace: workspace, auditMode: auditMode,
-		contracts: map[string]*Contract{}, tokens: map[string]*TokenDecl{}, defs: map[string]*Def{}, ops: map[string]*TypeOp{}, rules: new([]Rule),
+		contracts: map[string]*Contract{}, tokens: map[string]*TokenDecl{}, defs: map[string]*Def{}, ops: map[string]*TypeOp{},
+		invariants: map[string][]Invariant{}, zeroUnsafeInv: map[string]bool{}, pure: map[string]bool{}, pureDefs: map[string][]pureDef{}, pureZero: map[string]term{},
+		rules:  new([]Rule),
 		consts: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
 		side: map[string]*types.Package{}, sidePaths: map[string]bool{},
 		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideOwned: map[string]bool{},
+		sideInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
 		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, neverClosed: map[*types.Var]bool{},
@@ -349,23 +384,36 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		for i := range e.Contracts {
 			k := e.Contracts[i].Key
 			c.contracts[k] = c.contracts[k].merge(&e.Contracts[i].V)
+			if c.contracts[k].has("pure") {
+				c.pure[k] = true
+			}
 		}
 		merge(c, at, "declarations", c.tokens, e.Tokens, tokenDeclEqual)
 		merge(c, at, "definitions", c.defs, e.Defs, defEqual)
 		merge(c, at, "type rules", c.ops, e.Ops, typeOpEqual)
+		for _, inv := range e.Invariants {
+			c.addInvariant(inv)
+		}
+		for _, pz := range e.PureZero {
+			c.pureZero[pz.Key] = pz.V
+		}
 		for _, r := range e.Rules {
 			c.addRule(r)
 		}
 		for _, l := range []struct {
 			from []string
 			to   map[string]bool
-		}{{e.Consts, c.consts}, {e.Owned, c.owned}, {e.Recovers, c.recovers}} {
+		}{{e.Consts, c.consts}, {e.Owned, c.owned}, {e.Recovers, c.recovers}, {e.ZeroUnsafeInv, c.zeroUnsafeInv}} {
 			for _, s := range l.from {
 				l.to[s] = true
 			}
 		}
 	}
 	decls := c.collect()
+	if !c.auditMode {
+		c.analyzePure(decls)
+	}
+	c.computeZeroUnsafeInvariants()
 	c.export()
 	for k := range c.distrust {
 		if ct := c.contracts[k]; ct != nil {
@@ -376,6 +424,9 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 				}
 			}
 			c.contracts[k] = out
+			if !out.has("pure") {
+				delete(c.pure, k)
+			}
 		}
 	}
 	for k := range c.owned {
@@ -383,6 +434,12 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 	}
 	for k := range c.consts {
 		c.special[k[:strings.LastIndex(k, ".")]] = true
+	}
+	for k := range c.invariants {
+		c.special[k[:strings.LastIndex(k, ".")]] = true
+	}
+	if len(c.zeroUnsafeInv) > 0 {
+		c.hasAnyNewReq = true
 	}
 	for k, op := range c.ops {
 		c.special[k[:strings.Index(k, "#")]] = true
@@ -522,16 +579,52 @@ func (c *checker) export() {
 			e.Ops = append(e.Ops, x)
 		}
 	}
+	for _, k := range slices.Sorted(maps.Keys(c.invariants)) {
+		if c.sideInvariants[k] {
+			continue
+		}
+		invs := slices.Clone(c.invariants[k])
+		slices.SortFunc(invs, func(a, b Invariant) int {
+			return strings.Compare(invariantKey(a), invariantKey(b))
+		})
+		e.Invariants = append(e.Invariants, invs...)
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.zeroUnsafeInv)) {
+		if !c.sideZeroUnsafeInv[k] {
+			e.ZeroUnsafeInv = append(e.ZeroUnsafeInv, k)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.pureZero)) {
+		e.PureZero = append(e.PureZero, named[string]{Key: k, V: c.pureZero[k]})
+	}
 	for _, r := range *c.rules {
 		if !fromSide(strings.TrimPrefix(r.Then.Token, readPrefix)) {
 			e.Rules = append(e.Rules, r)
 		}
 	}
 	if len(e.Contracts) == 0 && len(e.Tokens) == 0 && len(e.Defs) == 0 && len(e.Ops) == 0 &&
+		len(e.Invariants) == 0 && len(e.ZeroUnsafeInv) == 0 && len(e.PureZero) == 0 &&
 		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 {
 		return
 	}
 	c.pass.ExportPackageFact(e)
+}
+
+func (c *checker) addInvariant(inv Invariant) {
+	if !slices.ContainsFunc(c.invariants[inv.Field], func(o Invariant) bool { return invariantEqual(o, inv) }) {
+		c.invariants[inv.Field] = append(c.invariants[inv.Field], inv)
+	}
+}
+
+func (c *checker) isPure(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	k := funcKey(fn)
+	if k == "" {
+		return false
+	}
+	return c.pure[k]
 }
 
 func (c *checker) addRule(r Rule) {
@@ -1187,6 +1280,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 		d directive
 	}
 	var wheres []fieldMark
+	var invs []fieldMark
 	var ops []typeMark
 	type strictMark struct {
 		n   *types.Named
@@ -1276,19 +1370,74 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 				}
 				for _, f := range st.Fields.List {
 					for _, d := range parseDirectives(f.Doc, f.Comment) {
-						if d.verb != "const" && d.verb != "guards" && d.verb != "where" {
+						if d.verb == "assume" {
+							if v, _ := cutWord(d.text); v == "invariant" {
+								c.used[d.pos] = true
+								c.errorf(d.pos, "invariant can't be assumed")
+							}
+							continue
+						}
+						if d.verb != "const" && d.verb != "guards" && d.verb != "where" && d.verb != "invariant" {
 							continue
 						}
 						c.used[d.pos] = true
 						for _, v := range c.fieldVars(n, f) {
-							if d.verb == "const" {
+							switch d.verb {
+							case "const":
 								fk := fieldKey(n, v)
 								c.consts[fk] = true
 								if c.reading != "" {
 									c.sideConsts[fk] = true
 								}
-							} else {
+							case "invariant":
+								invs = append(invs, fieldMark{n, v, d})
+							default:
 								wheres = append(wheres, fieldMark{n, v, d})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Pre-register //pact:pure methods so contracts, invariants, rules, and
+	// token definitions anywhere in the package can reference them regardless of
+	// declaration order.
+	for _, file := range c.files {
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				fn, ok := c.info.Defs[d.Name].(*types.Func)
+				if !ok {
+					continue
+				}
+				for _, dir := range parseDirectives(d.Doc) {
+					if dir.verb == "pure" && validatePureSig(fn.Signature()) == nil {
+						if k := funcKey(fn); k != "" {
+							c.pure[k] = true
+						}
+					}
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs := spec.(*ast.ValueSpec)
+					groups := []*ast.CommentGroup{vs.Doc}
+					if !d.Lparen.IsValid() {
+						groups = append(groups, d.Doc)
+					}
+					if len(vs.Names) != 1 || vs.Names[0].Name != "_" || len(vs.Values) != 1 {
+						continue
+					}
+					for _, dir := range parseDirectives(groups...) {
+						if dir.verb == "pure" {
+							if fn := c.funcRef(vs.Values[0]); fn != nil && validatePureSig(fn.Signature()) == nil {
+								if k := funcKey(fn); k != "" {
+									c.pure[k] = true
+								}
 							}
 						}
 					}
@@ -1372,6 +1521,9 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	}
 	for _, td := range sortedKeys(defs, func(t *TokenDecl) string { return t.Key }) {
 		defs[td]()
+	}
+	for _, inv := range invs {
+		c.invariant(inv.st, inv.f, inv.d)
 	}
 	for _, o := range ops {
 		if err := c.typeOp(o.n, o.d); err != nil {
@@ -1766,7 +1918,7 @@ func (c *checker) hasNewReqWalk(t types.Type, seen map[*types.Named]bool) bool {
 	if t == nil {
 		return false
 	}
-	if c.newReq(t) != nil {
+	if c.newReq(t) != nil || (!isPtr(t) && c.zeroUnsafeInv[typeKey(t)]) {
 		return true
 	}
 	t = types.Unalias(t)
@@ -1863,7 +2015,7 @@ func (c *checker) typeContainsNewReqWalk(t types.Type, seen map[types.Type]bool)
 		return false
 	}
 	seen[t] = true
-	if c.newReq(t) != nil {
+	if c.newReq(t) != nil || (!isPtr(t) && c.zeroUnsafeInv[typeKey(t)]) {
 		return true
 	}
 	t = types.Unalias(t)
@@ -2376,12 +2528,65 @@ func (c *checker) hasAccess(t types.Type) bool {
 	return c.op(t, "read") != nil || c.op(t, "write") != nil
 }
 
-// rule parses "A && B gives C" or "A becomes B".
+// rule parses "[(x T, ...)] A && B gives C" or "A becomes B".
 func (c *checker) rule(d directive, last bool) (Rule, error) {
-	lhs, rhs, ok := splitKeyword(d.text, "gives", false)
+	text := strings.TrimSpace(d.text)
 	r := Rule{}
+	vars := map[string]symbol{}
+	varTypes := map[string]types.Type{}
+	if strings.HasPrefix(text, "(") {
+		depth := 0
+		end := -1
+		for i := 0; i < len(text); i++ {
+			switch text[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					end = i
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end > 0 {
+			if e, err := parser.ParseExpr("func" + text[:end+1]); err == nil {
+				if ft, ok := e.(*ast.FuncType); ok && ft.Params != nil && len(ft.Params.List) > 0 {
+					allNamed := true
+					for _, field := range ft.Params.List {
+						if len(field.Names) == 0 {
+							allNamed = false
+							break
+						}
+					}
+					if allNamed {
+						info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}}
+						if err := types.CheckExpr(c.pass.Fset, c.pkg, d.pos, e, info); err != nil && c.reading == "" {
+							return r, err
+						}
+						if sig, ok := info.TypeOf(e).(*types.Signature); ok {
+							for v := range sig.Params().Variables() {
+								pv := idOpen + "x_" + v.Name() + idClose
+								vars[v.Name()] = symbol{t: pv, typ: v.Type()}
+								varTypes[pv] = v.Type()
+								wantType := ""
+								if !types.IsInterface(v.Type()) && v.Type() != types.Typ[types.Invalid] {
+									wantType = canonType(v.Type())
+								}
+								r.Vars = append(r.Vars, [2]string{pv, wantType})
+							}
+							text = strings.TrimSpace(text[end+1:])
+						}
+					}
+				}
+			}
+		}
+	}
+	lhs, rhs, ok := splitKeyword(text, "gives", false)
 	if !ok {
-		lhs, rhs, ok = splitKeyword(d.text, "becomes", false)
+		lhs, rhs, ok = splitKeyword(text, "becomes", false)
 		r.Becomes = true
 	}
 	if !ok {
@@ -2390,6 +2595,9 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 	k := &compiler{c: c, pos: d.pos, free: true, lookup: func(n string) (symbol, error) {
 		if n == "nil" || n == "true" || n == "false" {
 			return symbol{}, fmt.Errorf("a constant")
+		}
+		if s, ok := vars[n]; ok {
+			return s, nil
 		}
 		return symbol{t: idOpen + "x_" + n + idClose}, nil
 	}}
@@ -2405,11 +2613,11 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 		return r, err
 	}
 	r.If = as
-	if len(then) != 1 || then[0].Token == "" {
-		return r, fmt.Errorf("the conclusion must be one token")
-	}
-	r.Then = then[0]
 	if r.Becomes {
+		if len(then) != 1 || then[0].Token == "" {
+			return r, fmt.Errorf("the conclusion must be one token")
+		}
+		r.Then = then[0]
 		if len(as) != 1 || as[0].Token == "" {
 			return r, fmt.Errorf("only one token can become another")
 		}
@@ -2418,8 +2626,28 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 		}
 		return r, nil
 	}
-	if c.kind(r.Then.Token) != Fact && !strings.HasPrefix(r.Then.Token, readPrefix) {
-		return r, fmt.Errorf("a rule can't give the permit %s, because it could be used again and again", c.show(r.Then))
+	if len(then) != 1 || (then[0].Token == "" && len(then[0].Cmp) != 1) {
+		return r, fmt.Errorf("the conclusion must be one token or comparison")
+	}
+	r.Then = then[0]
+	if r.Then.Token != "" {
+		if c.kind(r.Then.Token) != Fact && !strings.HasPrefix(r.Then.Token, readPrefix) {
+			return r, fmt.Errorf("a rule can't give the permit %s, because it could be used again and again", c.show(r.Then))
+		}
+	} else if !last {
+		owned := false
+		cmp := r.Then.Cmp[0]
+		for pv, vt := range varTypes {
+			if n := namedOf(vt); n != nil && n.Obj().Pkg() == c.pkg {
+				if strings.Contains(cmp.A, pv) || strings.Contains(cmp.B, pv) {
+					owned = true
+					break
+				}
+			}
+		}
+		if !owned {
+			return r, fmt.Errorf("a comparison rule must conclude about a type declared in this package")
+		}
 	}
 	for _, a := range as {
 		if len(a.Or) > 0 || a.Token != "" && c.kind(a.Token) != Fact {
@@ -2756,6 +2984,7 @@ func (c *checker) packageVars(d *ast.GenDecl) {
 					f.learn(ne(t, "nil"))
 					f.zeroConstFields(v.Type(), st, t, id.Pos())
 					f.made(v.Type(), t, id.Pos())
+					f.checkZeroInvariants(v.Type(), id.Pos())
 					f.fill(v.Type(), st, t, id.Pos(), true)
 					f.fillNested(v.Type(), st, t, id.Pos())
 				} else {
