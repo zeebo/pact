@@ -1,3 +1,4 @@
-// Go 1.28 with GOEXPERIMENT=vetfiles. Copy this line into your own module's
-// go.vet to run pact under go test. It has not been tried yet.
+// Go 1.28 with GOEXPERIMENT=vetfiles.
+//
+// Copy this line into your own module's go.vet to run pact under go test.
 enable ./... github.com/zeebo/pact/check.Analyzer
