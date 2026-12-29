@@ -1768,3 +1768,87 @@ func deferCancelThenReassign(ctx context.Context, r fakeRoot) (fakeRoot, error) 
 	//pact:assume ValidRoot(r)
 	return r, nil
 }
+
+// ---- comparisons in //pact:pure defining equations ----
+
+type tagState byte
+
+const (
+	tagUnknown tagState = iota
+	tagApplied
+	tagRejected
+)
+
+type taggedOutcome struct {
+	decision dep.Maybe[int]
+	state    tagState
+}
+
+//pact:pure
+func (o taggedOutcome) IsApplied() bool { return o.state == tagApplied }
+
+//pact:pure
+func (o taggedOutcome) IsRejected() bool { return o.state == tagRejected }
+
+//pact:pure
+func (o taggedOutcome) IsUnknown() bool { return o.state != tagApplied && o.state != tagRejected }
+
+//pact:pure
+func (o taggedOutcome) IsResolved() bool { return o.state == tagApplied || o.state == tagRejected }
+
+//pact:pure
+//pact:requires o.IsApplied()
+func (o taggedOutcome) Applied() dep.Maybe[int] { return o.decision }
+
+//pact:provides result0.IsApplied() && !result0.IsRejected() && !result0.IsUnknown() && result0.IsResolved()
+func newTaggedApplied(v int) taggedOutcome {
+	return taggedOutcome{decision: dep.Some(v), state: tagApplied}
+}
+
+//pact:provides !result0.IsApplied() && result0.IsRejected() && !result0.IsUnknown() && result0.IsResolved()
+func newTaggedRejected() taggedOutcome {
+	return taggedOutcome{state: tagRejected}
+}
+
+//pact:provides !result0.IsApplied() && !result0.IsRejected() && result0.IsUnknown() && !result0.IsResolved()
+func newTaggedUnknown() taggedOutcome {
+	return taggedOutcome{}
+}
+
+func useTaggedOutcome(o taggedOutcome) int {
+	if o.IsApplied() {
+		//pact:assert !o.IsRejected()
+		//pact:assert !o.IsUnknown()
+		//pact:assert o.IsResolved()
+		if m := o.Applied(); m.IsSome() {
+			return m.Get()
+		}
+		return 1
+	} else if o.IsRejected() {
+		//pact:assert !o.IsUnknown()
+		//pact:assert o.IsResolved()
+		return -1
+	} else {
+		//pact:assert o.IsUnknown()
+		//pact:assert !o.IsResolved()
+		return 0
+	}
+}
+
+type boundedRange struct {
+	n int
+}
+
+//pact:pure
+func (b boundedRange) Valid() bool { return b.n > 0 && b.n <= 10 }
+
+//pact:provides result0.Valid()
+func makeBoundedRange() boundedRange { return boundedRange{n: 5} }
+
+//pact:provides result0 > 0 && result0 <= 10
+func readBoundedRange(b boundedRange) int {
+	if !b.Valid() {
+		return 1
+	}
+	return b.n
+}

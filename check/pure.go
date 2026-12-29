@@ -560,39 +560,117 @@ func (c *checker) extractPureDef(fd *ast.FuncDecl, fn *types.Func, recv *types.V
 		}
 		return "", false
 	}
-	toBoolAtom := func(e ast.Expr) (pureBoolAtom, bool) {
+	simpleType := func(t types.Type) bool {
+		switch t := under(t).(type) {
+		case *types.Basic:
+			return t.Info()&(types.IsInteger|types.IsString|types.IsBoolean) != 0
+		case *types.Pointer, *types.Chan:
+			return true
+		}
+		return false
+	}
+	simplePair := func(x, y ast.Expr) bool {
+		if c.info.Types[x].IsNil() || c.info.Types[y].IsNil() {
+			return true
+		}
+		return simpleType(c.info.TypeOf(x)) && simpleType(c.info.TypeOf(y))
+	}
+	var toBoolAtom func(e ast.Expr) (Atom, bool)
+	toBoolAtom = func(e ast.Expr) (Atom, bool) {
 		e = ast.Unparen(e)
 		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.NOT {
-			if rhs, ok := toTerm(u.X); ok {
-				return pureBoolAtom{rhs: rhs, negated: true}, true
+			if a, ok := toBoolAtom(u.X); ok {
+				return a.not(), true
 			}
-			return pureBoolAtom{}, false
+			return Atom{}, false
+		}
+		if bin, ok := e.(*ast.BinaryExpr); ok {
+			switch bin.Op {
+			case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+				if !simplePair(bin.X, bin.Y) {
+					return Atom{}, false
+				}
+				x, okx := toTerm(bin.X)
+				y, oky := toTerm(bin.Y)
+				if !okx || !oky {
+					return Atom{}, false
+				}
+				switch bin.Op {
+				case token.EQL:
+					return eq(x, y), true
+				case token.NEQ:
+					return ne(x, y), true
+				case token.LSS, token.LEQ, token.GTR, token.GEQ:
+					b, ok := under(c.info.TypeOf(bin.X)).(*types.Basic)
+					if !ok || b.Info()&types.IsInteger == 0 {
+						return Atom{}, false
+					}
+					switch bin.Op {
+					case token.LSS:
+						return le(x, y, -1), true
+					case token.LEQ:
+						return le(x, y, 0), true
+					case token.GTR:
+						return le(y, x, -1), true
+					case token.GEQ:
+						return le(y, x, 0), true
+					}
+				}
+			}
+			return Atom{}, false
 		}
 		if rhs, ok := toTerm(e); ok {
-			return pureBoolAtom{rhs: rhs}, true
+			if b, ok := under(c.info.TypeOf(e)).(*types.Basic); ok && b.Info()&types.IsBoolean != 0 {
+				return eq(rhs, "true"), true
+			}
 		}
-		return pureBoolAtom{}, false
+		return Atom{}, false
+	}
+	var collectChain func(e ast.Expr, op token.Token) ([]Atom, bool)
+	collectChain = func(e ast.Expr, op token.Token) ([]Atom, bool) {
+		e = ast.Unparen(e)
+		if bin, ok := e.(*ast.BinaryExpr); ok && bin.Op == op {
+			l, okl := collectChain(bin.X, op)
+			r, okr := collectChain(bin.Y, op)
+			if !okl || !okr || len(l)+len(r) > len(hold{}.and) {
+				return nil, false
+			}
+			return append(l, r...), true
+		}
+		a, ok := toBoolAtom(e)
+		if !ok {
+			return nil, false
+		}
+		return []Atom{a}, true
 	}
 	res := ast.Unparen(ret.Results[0])
 	if bin, ok := res.(*ast.BinaryExpr); ok && (bin.Op == token.LAND || bin.Op == token.LOR) {
-		a, oka := toBoolAtom(bin.X)
-		b, okb := toBoolAtom(bin.Y)
-		if oka && okb {
+		if atoms, ok := collectChain(bin, bin.Op); ok {
 			if bin.Op == token.LAND {
-				return pureDef{method: fn.Name(), conj: []pureBoolAtom{a, b}}, true
+				return pureDef{method: fn.Name(), conj: atoms}, true
 			}
-			return pureDef{method: fn.Name(), disj: []pureBoolAtom{a, b}}, true
+			return pureDef{method: fn.Name(), disj: atoms}, true
 		}
 		return pureDef{}, false
 	}
 	if u, ok := res.(*ast.UnaryExpr); ok && u.Op == token.NOT {
-		if rhs, ok := toTerm(u.X); ok {
-			return pureDef{method: fn.Name(), rhs: rhs, negated: true}, true
+		if bin, ok := ast.Unparen(u.X).(*ast.BinaryExpr); ok && (bin.Op == token.LAND || bin.Op == token.LOR) {
+			if atoms, ok := collectChain(bin, bin.Op); ok {
+				for i, a := range atoms {
+					atoms[i] = a.not()
+				}
+				if bin.Op == token.LOR {
+					return pureDef{method: fn.Name(), conj: atoms}, true
+				}
+				return pureDef{method: fn.Name(), disj: atoms}, true
+			}
 		}
-		return pureDef{}, false
 	}
 	if rhs, ok := toTerm(res); ok {
 		return pureDef{method: fn.Name(), rhs: rhs}, true
+	}
+	if cmp, ok := toBoolAtom(res); ok {
+		return pureDef{method: fn.Name(), cmp: cmp}, true
 	}
 	return pureDef{}, false
 }
@@ -923,40 +1001,53 @@ func (f *fn) learnPureDefsDepth(t types.Type, id term, pos token.Pos, depth int)
 		return
 	}
 	if tk := typeKey(t); tk != "" {
-		boolAtom := func(a pureBoolAtom) Atom {
-			r := replaceInTerm(a.rhs, recvPH, id)
-			if a.negated {
-				return eq(r, "false")
-			}
-			return eq(r, "true")
-		}
 		for _, pd := range f.pureDefs[tk] {
 			lhs := id + "." + pd.method + "()"
 			switch {
-			case len(pd.conj) == 2:
-				a, b := boolAtom(pd.conj[0]), boolAtom(pd.conj[1])
-				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{a, b}, pos)
-				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{a.not()}, pos)
-				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{b.not()}, pos)
+			case len(pd.conj) >= 2:
+				atoms := make([]Atom, len(pd.conj))
+				for i, c := range pd.conj {
+					atoms[i] = c.replace(recvPH, id)
+				}
+				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, atoms, pos)
+				for i, a := range atoms {
+					f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{a.not()}, pos)
+					f.give(Assert{Cmp: []Atom{a}}, []Atom{eq(lhs, "true")}, pos)
+					cond := make([]Atom, 0, len(atoms))
+					cond = append(cond, eq(lhs, "false"))
+					for j, b := range atoms {
+						if j != i {
+							cond = append(cond, b)
+						}
+					}
+					f.give(Assert{Cmp: []Atom{a.not()}}, cond, pos)
+				}
+			case len(pd.disj) >= 2:
+				atoms := make([]Atom, len(pd.disj))
+				notAtoms := make([]Atom, len(pd.disj))
+				for i, c := range pd.disj {
+					atoms[i] = c.replace(recvPH, id)
+					notAtoms[i] = atoms[i].not()
+				}
+				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, notAtoms, pos)
+				for i, a := range atoms {
+					f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{a}, pos)
+					f.give(Assert{Cmp: []Atom{a.not()}}, []Atom{eq(lhs, "false")}, pos)
+					cond := make([]Atom, 0, len(atoms))
+					cond = append(cond, eq(lhs, "true"))
+					for j, nb := range notAtoms {
+						if j != i {
+							cond = append(cond, nb)
+						}
+					}
+					f.give(Assert{Cmp: []Atom{a}}, cond, pos)
+				}
+			case pd.cmp != (Atom{}):
+				a := pd.cmp.replace(recvPH, id)
 				f.give(Assert{Cmp: []Atom{a}}, []Atom{eq(lhs, "true")}, pos)
-				f.give(Assert{Cmp: []Atom{b}}, []Atom{eq(lhs, "true")}, pos)
-				f.give(Assert{Cmp: []Atom{b.not()}}, []Atom{eq(lhs, "false"), a}, pos)
-				f.give(Assert{Cmp: []Atom{a.not()}}, []Atom{eq(lhs, "false"), b}, pos)
-			case len(pd.disj) == 2:
-				a, b := boolAtom(pd.disj[0]), boolAtom(pd.disj[1])
-				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{a.not(), b.not()}, pos)
-				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{a}, pos)
-				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{b}, pos)
 				f.give(Assert{Cmp: []Atom{a.not()}}, []Atom{eq(lhs, "false")}, pos)
-				f.give(Assert{Cmp: []Atom{b.not()}}, []Atom{eq(lhs, "false")}, pos)
-				f.give(Assert{Cmp: []Atom{b}}, []Atom{eq(lhs, "true"), a.not()}, pos)
-				f.give(Assert{Cmp: []Atom{a}}, []Atom{eq(lhs, "true"), b.not()}, pos)
-			case pd.negated:
-				rhs := replaceInTerm(pd.rhs, recvPH, id)
-				f.give(Assert{Cmp: []Atom{eq(rhs, "false")}}, []Atom{eq(lhs, "true")}, pos)
-				f.give(Assert{Cmp: []Atom{eq(rhs, "true")}}, []Atom{eq(lhs, "false")}, pos)
-				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{eq(rhs, "true")}, pos)
-				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{eq(rhs, "false")}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "true")}}, []Atom{a}, pos)
+				f.give(Assert{Cmp: []Atom{eq(lhs, "false")}}, []Atom{a.not()}, pos)
 			default:
 				rhs := replaceInTerm(pd.rhs, recvPH, id)
 				f.learn(eq(lhs, rhs))

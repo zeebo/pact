@@ -225,17 +225,12 @@ type Invariant struct {
 	If    []Atom
 }
 
-type pureBoolAtom struct {
-	rhs     term
-	negated bool
-}
-
 type pureDef struct {
-	method  string
-	rhs     term           // over recvPH, when len(conj) == 0 && len(disj) == 0
-	negated bool           // true when body is "return !<rhs>"
-	conj    []pureBoolAtom // non-empty when body is "return a && b"
-	disj    []pureBoolAtom // non-empty when body is "return a || b"
+	method string
+	rhs    term   // over recvPH, when cmp is zero and conj/disj are empty
+	cmp    Atom   // non-zero when body is a single comparison or !x
+	conj   []Atom // non-empty when body is "return a && b ..."
+	disj   []Atom // non-empty when body is "return a || b ..."
 }
 
 const (

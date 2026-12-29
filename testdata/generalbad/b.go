@@ -1680,3 +1680,34 @@ func badDeferJoinedCancelFunc(ctx context.Context, cond bool, r invRoot) (invRoo
 	//pact:assume InvValidRoot(r)
 	return r, nil
 }
+
+// ---- comparisons in //pact:pure negative tests ----
+
+type badTagState byte
+
+const (
+	badTagUnknown badTagState = iota
+	badTagApplied
+	badTagRejected
+)
+
+type badTaggedOutcome struct {
+	state badTagState
+	f     float64
+}
+
+//pact:pure
+func (o badTaggedOutcome) IsApplied() bool { return o.state == badTagApplied }
+
+//pact:pure
+func (o badTaggedOutcome) IsZeroFloat() bool { return o.f == 0 }
+
+//pact:provides result0.IsApplied()
+func badNewTaggedWrongState() badTaggedOutcome {
+	return badTaggedOutcome{state: badTagRejected} // want "badNewTaggedWrongState provides .*IsApplied.. == true"
+}
+
+//pact:provides result0.IsZeroFloat()
+func badPureFloatEq() badTaggedOutcome {
+	return badTaggedOutcome{f: 0} // want "badPureFloatEq provides .*IsZeroFloat.. == true"
+}
