@@ -2,6 +2,7 @@
 package generalbad
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -3093,4 +3094,180 @@ func badAssumeNoPanicScope(s *badConfinedStore) {
 
 	// Trailing //pact:assume nopanic with no statement after it.
 	//pact:assume nopanic // want "//pact:assume nopanic inside a function must be on a statement, block, or function literal"
+}
+
+// 01_lockread: writes to array elements and pointer-receiver methods on value fields under RLock / freeze.
+type badLockReadStats struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		hist [4]int
+		buf  bytes.Buffer
+	}
+}
+
+func (s *badLockReadStats) badArrayInc(i int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.mu.hist[i&3]++ // want "writing s.mu.hist needs Own.s.mu."
+}
+
+func (s *badLockReadStats) badPtrRecvUnderRLock(b byte) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.mu.buf.WriteByte(b) // want "writing s.mu.buf needs Own.s.mu."
+}
+
+//pact:owned
+type badFrozenMsg struct {
+	arr   [4]int
+	items [2]struct{ x int }
+}
+
+func badFrozenArrWrite() {
+	m := &badFrozenMsg{}
+	//pact:freeze m
+	m.arr[0] = 5 // want "writing m.arr needs Own.m."
+}
+
+func badFrozenArrStructWrite() {
+	m := &badFrozenMsg{}
+	//pact:freeze m
+	m.items[1].x = 7 // want "writing m.items needs Own.m."
+}
+
+// 04_zerovalue: zero values via recovered panic, reslicing into capacity, and inline FuncLit named results.
+type badPos struct {
+	//pact:invariant v > 0
+	v int
+}
+
+var badPosHook = func() {}
+
+func badPosViaRecover() badPos {
+	defer func() { recover() }()
+	badPosHook() // want "invariant on badPos.v requires 0 < 0"
+	panic("x")   // want "invariant on badPos.v requires 0 < 0"
+}
+
+func badPosViaCap(p badPos) badPos {
+	s := append([]badPos(nil), p, p)
+	s = s[:cap(s)] // want "invariant on badPos.v requires 0 < 0"
+	return s[len(s)-1]
+}
+
+func badPosViaInlineLit() badPos {
+	return func() (p badPos) { return }() // want "invariant on badPos.v requires 0 < 0"
+}
+
+// 05_fnarg: //pact:fn on tuple-expanded calls and method expressions.
+//
+//pact:fn f nopanic
+//pact:nopanic
+func badRunFn(n int, f func()) { f() }
+
+func badMkFn() (int, func()) { return 0, func() { panic("boom") } }
+
+//pact:nopanic
+func badTupleFnArg() { badRunFn(badMkFn()) } // want "badMkFn.. returns an unknown function"
+
+type badFnType func()
+
+//pact:fn g nopanic
+//pact:nopanic
+func (f badFnType) Run(g func()) { g() }
+
+func badSafeFn() {}
+
+//pact:nopanic
+func badMethodExprFnArg() { badFnType.Run(badSafeFn, func() { panic("boom") }) } // want "the function passed to badFnType.Run is nopanic, but this call to panic may panic"
+
+// 06_nopanic: nil interface method value, uncomparable slice/map equality, huge make.
+//
+//pact:nopanic
+func badNilIfaceMethodVal(e error) func() string { return e.Error } // want "badNilIfaceMethodVal is nopanic, but evaluating method value e.Error on a nil interface may panic"
+
+//pact:nopanic
+func badSlicesEqAny(a, b []any) bool { return slices.Equal(a, b) } // want "badSlicesEqAny is nopanic, but slices.Equal may panic"
+
+//pact:nopanic
+func badSlicesContainsAny(a []any, v any) bool { return slices.Contains(a, v) } // want "badSlicesContainsAny is nopanic, but slices.Contains may panic"
+
+//pact:nopanic
+func badSlicesIndexAny(a []any, v any) int { return slices.Index(a, v) } // want "badSlicesIndexAny is nopanic, but slices.Index may panic"
+
+//pact:nopanic
+func badMapsEqAny(a, b map[int]any) bool { return maps.Equal(a, b) } // want "badMapsEqAny is nopanic, but maps.Equal may panic"
+
+type badHugeElem [1 << 28]int64
+
+//pact:nopanic
+func badMakeHugeElem() int { return len(make([]badHugeElem, 1<<20)) } // want "badMakeHugeElem is nopanic, but make with a variable size may panic"
+
+// 11_nilmust: nil interface receiver panics before consuming must token.
+//pact:must BadNilMustOpen(v int)
+
+//pact:assume provides BadNilMustOpen(v)
+//pact:assume nopanic
+func badNilMustMk() (v int) { return 1 }
+
+type badMustCloser interface {
+	//pact:requires BadNilMustOpen(v)
+	Close(v int)
+}
+
+func badNilMustLeak(c badMustCloser) {
+	v := badNilMustMk()
+	c.Close(v) // want "BadNilMustOpen.v. is still held if c.Close panics"
+}
+
+// 14_variadic: variadic parameter binds to slice of args, not first arg.
+//
+//pact:requires len(xs) >= 2
+//pact:nopanic
+func badVarSecond(xs ...string) string { return xs[1] }
+
+//pact:nopanic
+func badVarRequires() string { return badVarSecond("ab") } // want "badVarSecond requires 2 <= len.variadic."
+
+//pact:provides len(xs) >= 1 if ok
+func badVarNonEmpty(xs ...string) (ok bool) { return len(xs) >= 1 }
+
+//pact:nopanic
+func badVarProvides(s string) byte {
+	if badVarNonEmpty(s) {
+		return s[0] // want "badVarProvides is nopanic, but indexing s.0. may panic"
+	}
+	return 0
+}
+
+func badVarThird(xs ...[]int) []int { return xs[2] }
+
+//pact:nopanic
+func badVarInferred(a []int) []int {
+	if len(a) >= 3 {
+		return badVarThird(a) // want "badVarInferred is nopanic, but badVarThird may panic"
+	}
+	return nil
+}
+
+// 15_methodexpr: promoted method expression must bind receiver to embedded field, not outer struct.
+type badEmbInner struct{ l *int }
+
+//pact:fact BadEmbReady(l *int)
+//pact:assume provides BadEmbReady(l)
+func badEmbMark(l *int) {}
+
+//pact:requires BadEmbReady(i.l)
+func (i badEmbInner) Check() {}
+
+type badEmbWrap struct {
+	badEmbInner
+	l *int
+}
+
+func badPromotedMethodExpr(a, b *int) {
+	w := badEmbWrap{badEmbInner: badEmbInner{l: a}, l: b}
+	badEmbMark(b)
+	badEmbWrap.Check(w) // want "badEmbWrap.Check requires BadEmbReady.w.badEmbInner.l."
 }

@@ -418,3 +418,50 @@ func Some[T any](v T) Maybe[T] {
 		t.Fatalf("unexpected diagnostics: %v", res["poly"].diags)
 	}
 }
+
+func TestAuditOnRecvProvides(t *testing.T) {
+	fset := token.NewFileSet()
+	src := `package p
+
+//pact:fact Blessed(n int)
+
+//pact:on recv provides Blessed(v) if ok
+type blessings chan int
+`
+	f, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Defs:       map[*ast.Ident]types.Object{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Implicits:  map[ast.Node]types.Object{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
+		Scopes:     map[ast.Node]*types.Scope{},
+		Instances:  map[*ast.Ident]types.Instance{},
+	}
+	pkg, err := (&types.Config{}).Check("p", fset, []*ast.File{f}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diags []string
+	pass := &analysis.Pass{
+		Analyzer:          Analyzer,
+		Fset:              fset,
+		Files:             []*ast.File{f},
+		Pkg:               pkg,
+		TypesInfo:         info,
+		Report:            func(d analysis.Diagnostic) { diags = append(diags, d.Message) },
+		ImportPackageFact: func(*types.Package, analysis.Fact) bool { return false },
+		ExportPackageFact: func(analysis.Fact) {},
+		ImportObjectFact:  func(types.Object, analysis.Fact) bool { return false },
+		ExportObjectFact:  func(types.Object, analysis.Fact) {},
+	}
+	if _, err := run(pass, "", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(diags) != 1 || !strings.Contains(diags[0], "audit: on recv provides Blessed(v) if ok") {
+		t.Fatalf("expected audit report for on recv provides, got %v", diags)
+	}
+}

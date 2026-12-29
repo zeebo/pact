@@ -68,12 +68,13 @@ func (h hold) show(describe func(term) string) string {
 
 // A deferred call, with its arguments already evaluated.
 type deferred struct {
-	call  *ast.CallExpr
-	args  string // terms, joined by \x00
-	when  Atom   // if set, registered exactly on the paths where this is true
-	may   bool   // registered on some unknown set of paths
-	multi bool
-	noRec bool // function value evaluated at defer is known not to call recover()
+	call     *ast.CallExpr
+	args     string // terms, joined by \x00
+	when     Atom   // if set, registered exactly on the paths where this is true
+	may      bool   // registered on some unknown set of paths
+	multi    bool
+	noRec    bool // function value evaluated at defer is known not to call recover()
+	nonNilFn bool // indirect function value evaluated at defer is known != nil
 }
 
 const confinedLostTok = "‹confined›" // unmatchable sentinel when a tether's guard loses its identity
@@ -348,7 +349,7 @@ func (s *state) key() string {
 	}
 	for _, d := range s.defers {
 		for _, x := range d {
-			fmt.Fprint(&b, x.call.Pos(), x.args, x.when, x.may, x.multi, x.noRec, ",")
+			fmt.Fprint(&b, x.call.Pos(), x.args, x.when, x.may, x.multi, x.noRec, x.nonNilFn, ",")
 		}
 		fmt.Fprint(&b, "|")
 	}

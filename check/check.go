@@ -1775,7 +1775,8 @@ func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract, needLocalBodie
 					return false, false
 				}
 				switch funcKey(orig) {
-				case "slices.Clone", "slices.Clip", "maps.Clone", "maps.Copy":
+				case "slices.Clone", "slices.Clip", "slices.Equal", "slices.Contains", "slices.Index",
+					"maps.Clone", "maps.Copy", "maps.Equal":
 					return false, false
 				}
 				return true, false
@@ -3693,7 +3694,7 @@ func (c *checker) audit() {
 				} else if d.verb == "on" {
 					op, rest := cutWord(d.text)
 					verb, _ := cutWord(rest)
-					if op == "new" && verb == "provides" {
+					if (op == "new" || op == "recv") && verb == "provides" {
 						c.pass.Reportf(d.pos, "audit: on %s", d.text)
 					}
 				}

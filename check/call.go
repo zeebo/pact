@@ -14,7 +14,8 @@ import (
 
 // call evaluates a call and returns its results.
 func (f *fn) call(e *ast.CallExpr) []term {
-	return f.perform(e, f.prepare(e), "")
+	ops, fnTerm := f.prepareWithFun(e)
+	return f.performCall(e, ops, fnTerm, false, "")
 }
 
 func called(info *types.Info, e *ast.CallExpr) ast.Expr {
@@ -83,15 +84,20 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 		case s.Kind() == types.MethodVal:
 			valToPtr := false
 			methodPtr := isPtr(s.Obj().(*types.Func).Signature().Recv().Type())
+			readOnlyPtr := methodPtr && ct != nil && ct.never(-1, "write") && ct.noescape(-1)
 			if methodPtr && !isPtr(s.Recv()) {
-				if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
-					if fs := f.info.Selections[sel]; fs != nil && fs.Kind() == types.FieldVal {
-						recv = f.path(sel, fs, false, true)
+				if readOnlyPtr {
+					if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
+						if fs := f.info.Selections[sel]; fs != nil && fs.Kind() == types.FieldVal {
+							recv = f.path(sel, fs, false, true)
+						} else {
+							recv = f.expr(x.X)
+						}
 					} else {
 						recv = f.expr(x.X)
 					}
 				} else {
-					recv = f.expr(x.X)
+					recv = f.evalWriteBase(x.X, true)
 				}
 			} else {
 				recv = f.expr(x.X)
@@ -165,6 +171,14 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 	if sig == nil {
 		return out, fnTerm
 	}
+	shift := 0
+	var methodSel *types.Selection
+	if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
+		if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
+			shift = 1
+			methodSel = sel
+		}
+	}
 	if len(e.Args) == 1 && isTuple(f.info, e.Args[0]) {
 		tup, _ := f.info.TypeOf(e.Args[0]).(*types.Tuple)
 		for i, t := range f.multi(e.Args[0]) {
@@ -186,77 +200,71 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 			}
 			out = append(out, t)
 		}
-		return out, fnTerm
-	}
-	shift := 0
-	var methodSel *types.Selection
-	if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
-		if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
-			shift = 1
-			methodSel = sel
-		}
-	}
-	for i, a := range e.Args {
-		if ct.fn(i-shift) != nil {
-			out = append(out, "") // proven against its contract by perform
-			continue
-		}
-		var to types.Type
-		if n := sig.Params().Len(); sig.Variadic() && i >= n-1 {
-			if e.Ellipsis.IsValid() {
-				to = sig.Params().At(n - 1).Type()
-			} else if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok {
-				to = s.Elem()
+	} else {
+		for i, a := range e.Args {
+			if ct.fn(i-shift) != nil {
+				out = append(out, "") // proven against its contract by perform
+				continue
 			}
-		} else if i < n {
-			to = sig.Params().At(i).Type()
-		}
-		m := f.midExprMut
-		t := f.coerce(f.expr(a), a, to)
-		if f.midExprMut != m {
-			for j := range out {
-				if out[j] != "" {
-					if need {
-						out[j] = f.fresh(e.Lparen, 550+j, "")
-					} else {
-						out[j] = ""
+			var to types.Type
+			if n := sig.Params().Len(); sig.Variadic() && i >= n-1 {
+				if e.Ellipsis.IsValid() {
+					to = sig.Params().At(n - 1).Type()
+				} else if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok {
+					to = s.Elem()
+				}
+			} else if i < n {
+				to = sig.Params().At(i).Type()
+			}
+			m := f.midExprMut
+			t := f.coerce(f.expr(a), a, to)
+			if f.midExprMut != m {
+				for j := range out {
+					if out[j] != "" {
+						if need {
+							out[j] = f.fresh(e.Lparen, 550+j, "")
+						} else {
+							out[j] = ""
+						}
 					}
 				}
 			}
+			if need || t == "" && mayName(f.info.TypeOf(a)) && ast.Unparen(e.Fun) != nil && isLit(e.Fun) {
+				t = f.named(t, a, i)
+			}
+			out = append(out, t)
 		}
-		if need || t == "" && mayName(f.info.TypeOf(a)) && ast.Unparen(e.Fun) != nil && isLit(e.Fun) {
-			t = f.named(t, a, i)
-		}
-		out = append(out, t)
 	}
 	if shift == 1 && len(out) > 1 {
 		if methodSel != nil && len(e.Args) > 0 {
-			f.methodExprRecv(e.Args[0], methodSel, out[1])
-			if fun != nil && !isPtr(recvType(fun)) && isPtr(methodSel.Recv()) {
-				out[1] = ""
-				if need {
-					out[1] = f.named("", e.Args[0], 0)
-				}
-			}
+			out[1] = f.methodExprRecv(e.Args[0], methodSel, out[1], need)
 		}
 		out = append([]term{out[1]}, out[2:]...)
 	}
 	return out, fnTerm
 }
 
-func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
+func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term, need bool) term {
 	fn, ok := s.Obj().(*types.Func)
 	if !ok {
-		return
+		return x
 	}
 	recv := fn.Signature().Recv()
-	if recv == nil || types.IsInterface(recv.Type()) {
-		return
+	if recv == nil {
+		return x
 	}
+	isIface := types.IsInterface(recv.Type())
 	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
-	cur := f.info.TypeOf(arg)
+	cur := s.Recv()
 	if cur == nil {
-		return
+		cur = f.info.TypeOf(arg)
+	}
+	if cur == nil {
+		return x
+	}
+	curKey := typeKey(cur)
+	if !isTuple(f.info, arg) {
+		curKey = f.exprTypeKey(arg)
 	}
 	curTerm := x
 	behindPtr := false
@@ -267,6 +275,7 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
 		if ptr {
 			behindPtr = true
 			base = p.Elem()
+			curKey = typeKey(base)
 			if i == 0 {
 				f.deref(arg, curTerm)
 			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
@@ -275,12 +284,12 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
 		}
 		st, ok := base.Underlying().(*types.Struct)
 		if !ok {
-			return
+			return ""
 		}
 		fd := st.Field(k)
-		isConst := f.consts[fieldKey(base, fd)]
-		if behindPtr && !isConst && f.hasAccess(base) {
-			f.access(arg, curTerm, types.NewPointer(base), arg.Pos(), ptrRecv)
+		isConst := f.consts[fieldKeyOf(curKey, fd)]
+		if behindPtr && !isConst && f.hasAccessKey(curKey) {
+			f.accessKey(arg, curTerm, curKey, arg.Pos(), ptrRecv)
 		}
 		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
 		if curTerm != "" && (isConst || !behindPtr || isInlineStruct) {
@@ -288,33 +297,54 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
 		} else {
 			curTerm = ""
 		}
+		curKey = fieldTypeKey(curKey, fd)
 		cur = fd.Type()
 	}
-	p, ptr := cur.Underlying().(*types.Pointer)
-	if ptr && !ptrRecv {
-		if len(idx) == 1 {
-			f.deref(arg, curTerm)
-		} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
-			f.mayPanic(arg.Pos(), src(arg)+" going through a nil pointer")
-		}
-		if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
-			f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), fn.Name())
-		}
-		f.copiedDefs(arg.Pos(), p.Elem())
-		f.copiedConfined(arg.Pos(), p.Elem())
-		f.checkTetherAccess(arg, curTerm, arg.Pos(), false)
-		f.access(arg, curTerm, cur, arg.Pos(), false)
-	} else if !ptr && !ptrRecv {
-		if op := f.op(cur, "copy"); op != nil && op.Never {
-			f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), fn.Name())
-		}
-		f.copiedDefs(arg.Pos(), cur)
-		f.copiedConfined(arg.Pos(), cur)
-	} else if !ptr && ptrRecv {
-		if op := f.op(cur, "addr"); op != nil && op.Never {
-			f.report(arg.Pos(), "a %s must never have its address taken", f.checker.str(cur))
+	if !isIface {
+		p, ptr := cur.Underlying().(*types.Pointer)
+		if ptr && !ptrRecv {
+			if len(idx) == 1 {
+				f.deref(arg, curTerm)
+			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
+				f.mayPanic(arg.Pos(), src(arg)+" going through a nil pointer")
+			}
+			if op := f.op(p.Elem(), "copy"); op != nil && op.Never {
+				f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), fn.Name())
+			}
+			f.copiedDefs(arg.Pos(), p.Elem())
+			f.copiedConfined(arg.Pos(), p.Elem())
+			f.checkTetherAccess(arg, curTerm, arg.Pos(), false)
+			f.access(arg, curTerm, cur, arg.Pos(), false)
+			curTerm = ""
+		} else if !ptr && !ptrRecv {
+			if op := f.op(cur, "copy"); op != nil && op.Never {
+				f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), fn.Name())
+			}
+			f.copiedDefs(arg.Pos(), cur)
+			f.copiedConfined(arg.Pos(), cur)
+		} else if !ptr && ptrRecv {
+			if op := f.op(cur, "addr"); op != nil && op.Never {
+				f.report(arg.Pos(), "a %s must never have its address taken", f.checker.str(cur))
+			}
+			if curTerm != "" {
+				f.learn(ne(curTerm, "nil"))
+			}
 		}
 	}
+	if need && curTerm == "" {
+		curTerm = f.named("", arg, 0)
+	}
+	if len(idx) > 1 && !ptrRecv {
+		recvKey := typeKey(s.Recv())
+		if !isTuple(f.info, arg) {
+			recvKey = f.exprTypeKey(arg)
+		}
+		if fk := embeddedWithKey(s.Recv(), recvKey, idx[:len(idx)-1]); fk != "" && len(f.invariants[fk]) > 0 {
+			curTerm = f.named(curTerm, arg, 0)
+			f.giveFieldInvariants(fk, curTerm, arg.Pos())
+		}
+	}
+	return curTerm
 }
 
 func isLit(e ast.Expr) bool { _, ok := ast.Unparen(e).(*ast.FuncLit); return ok }
@@ -323,6 +353,10 @@ func mayName(t types.Type) bool { return t != nil }
 
 // perform applies the effect of e, whose operands are already evaluated.
 func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
+	return f.performCall(e, ops, "", false, mode)
+}
+
+func (f *fn) performCall(e *ast.CallExpr, ops []term, fnTerm term, fnNonNil bool, mode string) []term {
 	if tv := f.info.Types[e.Fun]; tv.IsType() {
 		return []term{f.conversion(e, tv.Type, ops[1])}
 	}
@@ -352,6 +386,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	b := binding{{recvPH, ops[0]}}
 	pre, res := "p", "r"
 	safe := false
+	isContractedFnParam := false
 	if fun == nil { // perhaps one of our own parameters or a contracted local closure
 		if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
 			if v, ok := f.info.Uses[id].(*types.Var); ok {
@@ -359,22 +394,47 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 					ct = f.contract.fn(i)
 					pre, res = "a", "b"
 					b = append(b, f.bind...)
+					isContractedFnParam = true
 				} else if lc := f.localFnContract(v); lc != nil {
 					ct = lc
 				}
 				if f.probe {
 					if slot, ok := f.paramSlotIfEntry(v); ok && slot < 64 && f.probeFnNoPanic&(1<<slot) != 0 {
 						safe = true
+						isContractedFnParam = true
 					}
 				}
 			}
+		}
+	}
+	shift := 0
+	if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
+		if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
+			shift = 1
+		}
+	}
+	paramOps := ops
+	if sig.Variadic() && !e.Ellipsis.IsValid() {
+		vIdx := sig.Params().Len() - 1 - shift
+		if vIdx >= 0 && vIdx <= len(ops)-1 {
+			nVar := len(ops) - 1 - vIdx
+			vs := f.fresh(e.Lparen, 600, "variadic")
+			if nVar == 0 {
+				f.learn(eq(vs, "nil"))
+			} else {
+				f.learn(ne(vs, "nil"))
+			}
+			f.learn(eq("len("+vs+")", constTerm(constant.MakeInt64(int64(nVar)))))
+			paramOps = make([]term, 1+vIdx+1)
+			copy(paramOps, ops[:1+vIdx])
+			paramOps[1+vIdx] = vs
 		}
 	}
 	isGoExit := ct.has("goexit")
 	if ct.has("noreturn") {
 		safe = true
 	}
-	for i, t := range ops[1:] {
+	for i, t := range paramOps[1:] {
 		b = append(b, [2]string{ph(pre, i), t})
 	}
 	var retBounds []retBound
@@ -383,21 +443,15 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 		if info, ok := f.checker.inferredNoPanicInfo(fun); ok {
 			nonNilOK := true
 			if info.NonNil&1 != 0 {
-				nonNilOK = ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
+				nonNilOK = paramOps[0] != "" && f.st.entails(ne(paramOps[0], "nil"))
 			}
 			for i := 0; nonNilOK && info.NonNil>>(i+1) != 0; i++ {
 				if info.NonNil&(1<<(i+1)) != 0 {
 					argIdx := i + 1
-					nonNilOK = argIdx < len(ops) && ops[argIdx] != "" && f.st.entails(ne(ops[argIdx], "nil"))
+					nonNilOK = argIdx < len(paramOps) && paramOps[argIdx] != "" && f.st.entails(ne(paramOps[argIdx], "nil"))
 				}
 			}
 			if nonNilOK && info.FnNoPanic != 0 {
-				shift := 0
-				if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
-					if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
-						shift = 1
-					}
-				}
 				tupleArg := len(e.Args) == 1 && isTuple(f.info, e.Args[0])
 				for slot := 0; nonNilOK && info.FnNoPanic>>slot != 0; slot++ {
 					if info.FnNoPanic&(1<<slot) == 0 {
@@ -427,14 +481,14 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 				minLenOK := true
 				var need []minLenReq
 				for _, req := range info.MinLen {
-					if req.Slot >= len(ops) || ops[req.Slot] == "" {
+					if req.Slot >= len(paramOps) || paramOps[req.Slot] == "" {
 						minLenOK = false
 						break
 					}
 					n := constTerm(constant.MakeInt64(req.Min))
-					if !f.st.entails(le(n, "len("+ops[req.Slot]+")", 0)) {
+					if !f.st.entails(le(n, "len("+paramOps[req.Slot]+")", 0)) {
 						if f.discoverMinLen {
-							if slot, minVal, okNeed := f.resolveNeedLen(ops[req.Slot], req.Min); okNeed {
+							if slot, minVal, okNeed := f.resolveNeedLen(paramOps[req.Slot], req.Min); okNeed {
 								need = append(need, minLenReq{Slot: slot, Min: minVal})
 								continue
 							}
@@ -458,6 +512,15 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	}
 	places := f.places(e, pre)
 	f.checkConfinedCall(e, fun, ct, sig, ops, name)
+	nilDispatch := false
+	if fun != nil && types.IsInterface(recvType(fun)) {
+		nilDispatch = ops[0] == "" || !f.st.entails(ne(ops[0], "nil"))
+	} else if fun == nil && !isLit(e.Fun) && !isContractedFnParam && !fnNonNil {
+		nilDispatch = fnTerm == "" || !f.st.entails(ne(fnTerm, "nil"))
+	}
+	if nilDispatch {
+		f.mayPanicKind(e.Pos(), name, true, false)
+	}
 	var lent []tok
 	if ct != nil {
 		if !isGoExit {
@@ -678,6 +741,18 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, safe *b
 		}
 	case "slices.Clip":
 		*safe = true
+	case "slices.Equal", "slices.Contains", "slices.Index":
+		if len(argTypes) >= 1 {
+			if sl, ok := under(argTypes[0]).(*types.Slice); ok && hashable(sl.Elem()) {
+				*safe = true
+			}
+		}
+	case "maps.Equal":
+		if len(argTypes) >= 1 {
+			if m, ok := under(argTypes[0]).(*types.Map); ok && hashable(m.Key()) && hashable(m.Elem()) {
+				*safe = true
+			}
+		}
 	case "slices.Grow", "slices.Repeat", "slices.Reverse",
 		"slices.Sort", "slices.SortFunc", "slices.SortStableFunc":
 		if len(argTypes) >= 1 {
@@ -856,32 +931,55 @@ func (f *fn) places(e *ast.CallExpr, pre string) map[string][]placeCand {
 		}
 		return ""
 	}
+	shift := 0
 	if sel, ok := called(f.info, e).(*ast.SelectorExpr); ok {
-		if s := f.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
-			idx := s.Index()
-			if len(idx) > 1 { // promoted from one or more embedded fields
-				hops := idx[:len(idx)-1]
-				recvKey := f.exprTypeKey(sel.X)
-				var cands []placeCand
-				for k := len(hops); k >= 1; k-- {
-					if key := embeddedWithKey(s.Recv(), recvKey, hops[:k]); key != "" {
-						tail := embeddedSuffix(s.Recv(), hops, k)
+		if s := f.info.Selections[sel]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
+			var recvExpr ast.Expr
+			if s.Kind() == types.MethodVal {
+				recvExpr = sel.X
+			} else {
+				shift = 1
+				if len(e.Args) > 0 && !isTuple(f.info, e.Args[0]) {
+					recvExpr = e.Args[0]
+				}
+			}
+			if recvExpr != nil {
+				idx := s.Index()
+				if len(idx) > 1 { // promoted from one or more embedded fields
+					hops := idx[:len(idx)-1]
+					recvKey := f.exprTypeKey(recvExpr)
+					var cands []placeCand
+					for k := len(hops); k >= 1; k-- {
+						if key := embeddedWithKey(s.Recv(), recvKey, hops[:k]); key != "" {
+							tail := embeddedSuffix(s.Recv(), hops, k)
+							cands = append(cands, placeCand{key: key, tail: tail})
+						}
+					}
+					if key := field(recvExpr); key != "" {
+						tail := embeddedSuffix(s.Recv(), hops, 0)
 						cands = append(cands, placeCand{key: key, tail: tail})
 					}
+					out[recvPH] = cands
+				} else if key := field(recvExpr); key != "" {
+					out[recvPH] = []placeCand{{key: key}}
 				}
-				if key := field(sel.X); key != "" {
-					tail := embeddedSuffix(s.Recv(), hops, 0)
-					cands = append(cands, placeCand{key: key, tail: tail})
-				}
-				out[recvPH] = cands
-			} else if key := field(sel.X); key != "" {
-				out[recvPH] = []placeCand{{key: key}}
 			}
 		}
 	}
-	for i, a := range e.Args {
-		if key := field(a); key != "" {
-			out[ph(pre, i)] = []placeCand{{key: key}}
+	sig, _ := under(f.info.TypeOf(e.Fun)).(*types.Signature)
+	vIdx := -1
+	if sig != nil && sig.Variadic() && !e.Ellipsis.IsValid() {
+		vIdx = sig.Params().Len() - 1 - shift
+	}
+	if len(e.Args) != 1 || !isTuple(f.info, e.Args[0]) {
+		for i := shift; i < len(e.Args); i++ {
+			pIdx := i - shift
+			if vIdx >= 0 && pIdx >= vIdx {
+				break
+			}
+			if key := field(e.Args[i]); key != "" {
+				out[ph(pre, pIdx)] = []placeCand{{key: key}}
+			}
 		}
 	}
 	return out
@@ -1066,11 +1164,23 @@ func rebindFnArgs(base binding, sig *types.Signature) binding {
 
 // functionArgs proves the contracts demanded of function arguments.
 func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string) {
+	shift := 0
+	if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
+		if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
+			shift = 1
+		}
+	}
+	tupleArg := len(e.Args) == 1 && isTuple(f.info, e.Args[0])
 	for _, spec := range ct.Fns {
-		if spec.Param >= len(e.Args) {
+		if tupleArg {
+			f.report(e.Args[0].Pos(), "%s returns an unknown function, so what %s needs of it can't be proven", src(e.Args[0]), name)
 			continue
 		}
-		arg := ast.Unparen(e.Args[spec.Param])
+		argIdx := spec.Param + shift
+		if argIdx < 0 || argIdx >= len(e.Args) {
+			continue
+		}
+		arg := ast.Unparen(e.Args[argIdx])
 		argSig, _ := under(f.info.TypeOf(arg)).(*types.Signature)
 		want := Contract{}
 		toOwn := rebindFnArgs(b, argSig)
@@ -1348,6 +1458,51 @@ func intFits(from, to types.BasicKind, nonNeg bool) bool {
 	default: // fSigned && !tSigned
 		return nonNeg && (fMax <= tMin || from == types.Int && to == types.Uint)
 	}
+}
+
+func containsTypeParam(t types.Type, seen map[*types.Named]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if _, ok := t.(*types.TypeParam); ok {
+		return true
+	}
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return false
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return containsTypeParam(u.Elem(), seen)
+	case *types.Struct:
+		for fd := range u.Fields() {
+			if containsTypeParam(fd.Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (f *fn) elemSizeof(t types.Type) (int64, bool) {
+	if t == nil || containsTypeParam(t, map[*types.Named]bool{}) {
+		return 0, false
+	}
+	sizes := f.pass.TypesSizes
+	if sizes == nil {
+		sizes = types.SizesFor("gc", "amd64")
+	}
+	if sizes == nil {
+		return 0, false
+	}
+	sz := sizes.Sizeof(t)
+	if sz < 0 {
+		return 0, false
+	}
+	return sz, true
 }
 
 func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
@@ -1629,14 +1784,32 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 		return id
 	case "make":
-		maxMake := constTerm(constant.MakeInt64(1 << 20))
+		limit := int64(1 << 20)
+		var elem types.Type
+		switch u := under(f.info.TypeOf(e)).(type) {
+		case *types.Slice:
+			elem = u.Elem()
+		case *types.Chan:
+			elem = u.Elem()
+		}
+		if elem != nil {
+			if sz, ok := f.elemSizeof(elem); !ok {
+				limit = 0
+			} else if sz > 0 {
+				const maxMakeBytes = 1 << 26
+				if byBytes := maxMakeBytes / sz; byBytes < limit {
+					limit = byBytes
+				}
+			}
+		}
+		maxMake := constTerm(constant.MakeInt64(limit))
 		safe := true
 		for i, a := range e.Args[1:] {
 			v := f.info.Types[a].Value
 			n, small := int64(0), false
 			if v != nil {
 				n, small = constant.Int64Val(constant.ToInt(v))
-				small = small && n >= 0 && n <= 1<<20
+				small = small && n >= 0 && n <= limit
 			}
 			if !small {
 				op := ""

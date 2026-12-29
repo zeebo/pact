@@ -471,8 +471,15 @@ func (f *fn) exprVal(e ast.Expr) term {
 		}
 		if s.Kind() == types.MethodVal {
 			fn := s.Obj().(*types.Func)
-			x := f.expr(e.X)
+			methodPtr := isPtr(fn.Signature().Recv().Type())
+			var x term
+			if methodPtr && !isPtr(s.Recv()) {
+				x = f.evalWriteBase(e.X, true)
+			} else {
+				x = f.expr(e.X)
+			}
 			f.method(e, s, x)
+			f.methodValIface(e, s, x)
 			f.checkTetherEscape("method value "+src(e), x, e.Pos())
 			f.funcValue(fn, e.Pos())
 			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
@@ -1990,9 +1997,57 @@ func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool)
 	return v
 }
 
+// evalWriteBase evaluates an addressable base expression for an in-place
+// write (array element write, field write on a value base, or pointer-receiver
+// method call on a value receiver). When addrOnly is true, const lock fields
+// and inline guarded structs are not treated as whole-field overwrites or value
+// copies, while enclosing guarded/owned structs still require write access.
+func (f *fn) evalWriteBase(e ast.Expr, addrOnly bool) term {
+	x := ast.Unparen(e)
+	switch x := x.(type) {
+	case *ast.SelectorExpr:
+		if s := f.info.Selections[x]; s != nil && s.Kind() == types.FieldVal {
+			return f.path(x, s, true, addrOnly)
+		}
+	case *ast.IndexExpr:
+		xt := f.info.TypeOf(x.X)
+		var tx term
+		if xt != nil {
+			if _, isArr := under(xt).(*types.Array); isArr {
+				tx = f.evalWriteBase(x.X, false)
+			} else {
+				tx = f.expr(x.X)
+			}
+		} else {
+			tx = f.expr(x.X)
+		}
+		m := f.midExprMut
+		i := f.expr(x.Index)
+		if f.midExprMut != m {
+			tx = ""
+		}
+		f.checkTetherAccess(x.X, tx, x.Pos(), true)
+		f.indexPanics(x, tx, i, false)
+		return ""
+	case *ast.StarExpr:
+		tx := f.expr(x.X)
+		f.deref(x.X, tx)
+		f.checkTetherAccess(x.X, tx, x.Pos(), true)
+		f.access(x.X, tx, f.info.TypeOf(x.X), x.Pos(), true)
+		return ""
+	}
+	return f.expr(e)
+}
+
 func (f *fn) pathFull(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool) (val, owner term, addrTeth []tether) {
 	baseExpr, recv, idx := f.flattenSelector(e, s)
-	return f.pathStepsFull(e, baseExpr, recv, idx, f.expr(baseExpr), write, addrOnly)
+	var x term
+	if write && !isPtr(recv) {
+		x = f.evalWriteBase(baseExpr, false)
+	} else {
+		x = f.expr(baseExpr)
+	}
+	return f.pathStepsFull(e, baseExpr, recv, idx, x, write, addrOnly)
 }
 
 func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, idx []int, x term, write, addrOnly bool) term {
@@ -2072,7 +2127,7 @@ func (f *fn) pathStepsFull(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Typ
 		if last {
 			owner = t
 		}
-		if isConst && last && write && (behindPtr || !private || len(f.structInvariants[curKey]) > 0) {
+		if isConst && last && write && !addrOnly && (behindPtr || !private || len(f.structInvariants[curKey]) > 0) {
 			f.report(e.Pos(), "%s is const, so it can only be set when the struct is built", src(e))
 		}
 		if !write && !addrOnly && len(f.structInvariants[curKey]) > 0 {
@@ -2251,12 +2306,62 @@ func (f *fn) deref(e ast.Expr, x term) {
 	}
 }
 
-func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
+func (f *fn) methodValIface(e *ast.SelectorExpr, s *types.Selection, x term) {
 	recv := s.Obj().(*types.Func).Signature().Recv()
+	if recv == nil || !types.IsInterface(recv.Type()) {
+		return
+	}
+	cur := s.Recv()
+	curKey := f.exprTypeKey(e.X)
+	curTerm := x
+	behindPtr := f.exprBehindPtr(e.X)
+	idx := s.Index()
+	for i, k := range idx[:len(idx)-1] {
+		base := cur
+		p, ptr := cur.Underlying().(*types.Pointer)
+		if ptr {
+			behindPtr = true
+			base = p.Elem()
+			curKey = typeKey(base)
+			if i == 0 {
+				f.deref(e.X, curTerm)
+			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
+				f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
+			}
+		}
+		st, ok := base.Underlying().(*types.Struct)
+		if !ok {
+			f.mayPanic(e.Pos(), "evaluating method value "+src(e))
+			return
+		}
+		fd := st.Field(k)
+		isConst := f.consts[fieldKeyOf(curKey, fd)]
+		if behindPtr && !isConst && f.hasAccessKey(curKey) {
+			f.accessKey(e, curTerm, curKey, e.Pos(), false)
+		}
+		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
+		if curTerm != "" && (isConst || !behindPtr || isInlineStruct) {
+			curTerm += "." + fd.Name()
+		} else {
+			curTerm = ""
+		}
+		curKey = fieldTypeKey(curKey, fd)
+		cur = fd.Type()
+	}
+	if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
+		f.mayPanic(e.Pos(), "evaluating method value "+src(e)+" on a nil interface")
+	}
+}
+
+func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
+	fn := s.Obj().(*types.Func)
+	recv := fn.Signature().Recv()
 	if types.IsInterface(recv.Type()) {
 		return
 	}
 	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
+	ct := f.checker.contract(fn)
+	writeRecv := ptrRecv && !(ct != nil && ct.never(-1, "write") && ct.noescape(-1))
 	cur := s.Recv()
 	curKey := f.exprTypeKey(e.X)
 	curTerm := x
@@ -2282,7 +2387,7 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 			}
 			if len(f.st.tethersOf(curTerm)) > 0 {
 				laterPtr := hasPointerStep(base, idx[i:len(idx)-1])
-				f.checkTetherAccess(e.X, curTerm, e.Pos(), ptrRecv && !laterPtr)
+				f.checkTetherAccess(e.X, curTerm, e.Pos(), writeRecv && !laterPtr)
 			}
 		}
 		st, ok := base.Underlying().(*types.Struct)
@@ -2292,7 +2397,7 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 		fd := st.Field(k)
 		isConst := f.consts[fieldKeyOf(curKey, fd)]
 		if behindPtr && !isConst && f.hasAccessKey(curKey) {
-			f.accessKey(e, curTerm, curKey, e.Pos(), ptrRecv)
+			f.accessKey(e, curTerm, curKey, e.Pos(), writeRecv)
 		}
 		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
 		if curTerm != "" && (isConst || !behindPtr || isInlineStruct) {
@@ -2476,9 +2581,14 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 		}
 		return ""
 	}
-	if e.High != nil && xt != nil && !isPtr(xt) && f.zeroUnsafeElem[typeKey(xt)] {
+	if e.High != nil && xt != nil && !isPtr(xt) {
 		if hi == "" || x == "" || !f.st.entails(le(hi, "len("+x+")", 0)) {
-			f.report(e.Pos(), "slicing %s past its length could expose zero elements, breaking the element invariant on %s", src(e.X), f.checker.str(xt))
+			if f.zeroUnsafeElem[typeKey(xt)] {
+				f.report(e.Pos(), "slicing %s past its length could expose zero elements, breaking the element invariant on %s", src(e.X), f.checker.str(xt))
+			}
+			if sl, ok := under(xt).(*types.Slice); ok {
+				f.madeZero(sl.Elem(), e.Pos())
+			}
 		}
 	}
 	if arrLen != "" {

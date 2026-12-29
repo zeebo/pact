@@ -2940,7 +2940,12 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	case *ast.SelectorExpr:
 		if s := f.info.Selections[l]; s != nil {
 			baseExpr, recv, idx := f.flattenSelector(l, s)
-			base := f.expr(baseExpr)
+			var base term
+			if !isPtr(recv) {
+				base = f.evalWriteBase(baseExpr, false)
+			} else {
+				base = f.expr(baseExpr)
+			}
 			tx := f.pathSteps(l, baseExpr, recv, idx, base, false, false)
 			m := f.midExprMut
 			ty := evalRHS()
@@ -2962,7 +2967,17 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 			f.arithTerms(op, l, tx, ty, opPos)
 		}
 	case *ast.IndexExpr:
-		x := f.expr(l.X)
+		xt := f.info.TypeOf(l.X)
+		var x term
+		if xt != nil {
+			if _, isArr := under(xt).(*types.Array); isArr {
+				x = f.evalWriteBase(l.X, false)
+			} else {
+				x = f.expr(l.X)
+			}
+		} else {
+			x = f.expr(l.X)
+		}
 		mi := f.midExprMut
 		i := f.expr(l.Index)
 		if f.midExprMut != mi {
@@ -2970,7 +2985,6 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 		}
 		f.checkTetherAccess(l.X, x, l.Pos(), true)
 		f.indexPanics(l, x, i, true)
-		xt := f.info.TypeOf(l.X)
 		if m, ok := under(xt).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
 			f.checkTetherEscape("storing key "+src(l.Index)+" in "+src(l.X), i, l.Index.Pos())
@@ -3039,7 +3053,17 @@ func (f *fn) evalAssignTarget(l ast.Expr, t term, from ast.Expr) {
 			f.checkTetherEscape("storing into "+src(l), t, l.Pos())
 		}
 	case *ast.IndexExpr:
-		x := f.expr(l.X)
+		xt := f.info.TypeOf(l.X)
+		var x term
+		if xt != nil {
+			if _, isArr := under(xt).(*types.Array); isArr {
+				x = f.evalWriteBase(l.X, false)
+			} else {
+				x = f.expr(l.X)
+			}
+		} else {
+			x = f.expr(l.X)
+		}
 		mi := f.midExprMut
 		i := f.expr(l.Index)
 		if f.midExprMut != mi {
@@ -3047,7 +3071,6 @@ func (f *fn) evalAssignTarget(l ast.Expr, t term, from ast.Expr) {
 		}
 		f.checkTetherAccess(l.X, x, l.Pos(), true)
 		f.indexPanics(l, x, i, true)
-		xt := f.info.TypeOf(l.X)
 		if m, ok := under(xt).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
 			f.checkTetherEscape("storing key "+src(l.Index)+" in "+src(l.X), i, l.Index.Pos())
@@ -3099,7 +3122,9 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 		}
 		if !f.clean(v) {
 			f.checkTetherEscape("storing into "+id.Name, t, id.Pos())
-			f.overwrite(l, pos)
+			if f.info.Defs[id] == nil {
+				f.overwrite(l, pos)
+			}
 			return
 		}
 		f.noteVarMutated(v)
@@ -3380,12 +3405,14 @@ func (f *fn) returnBorrows(pos token.Pos, when string) {
 func (f *fn) deferCall(e *ast.CallExpr) {
 	c, fnTerm := f.prepareWithFun(e)
 	noRec := false
+	nonNilFn := false
 	if fnTerm != "" {
 		if u, ok := f.st.find(mkTok(noRecoverTok, []term{fnTerm})); ok && f.st.toks[u].certain() {
 			noRec = true
 		}
+		nonNilFn = f.st.entails(ne(fnTerm, "nil"))
 	}
-	d := deferred{call: e, args: strings.Join(c, "\x00"), noRec: noRec}
+	d := deferred{call: e, args: strings.Join(c, "\x00"), noRec: noRec, nonNilFn: nonNilFn}
 	lvl := len(f.frames) - 1
 	f.st.defers[lvl] = append(f.st.defers[lvl], d)
 }
@@ -3408,10 +3435,10 @@ func (f *fn) runDefers(lvl int) {
 			f.learn(d.when)
 		}
 		args := strings.Split(d.args, "\x00")
-		f.perform(d.call, args, "defer")
+		f.performCall(d.call, args, "", d.nonNilFn, "defer")
 		if d.multi {
 			once := f.st.clone()
-			f.perform(d.call, args, "defer")
+			f.performCall(d.call, args, "", d.nonNilFn, "defer")
 			j := joiner{c: f.checker, at: fmt.Sprintf("d%d", d.call.Pos()), kill: func(string) bool { return false }, lost: func(s *state, t tok) {
 				old := f.st
 				f.st = s
@@ -3581,6 +3608,7 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 			for i := range vals {
 				v := res.At(i)
 				if v.Name() == "" || v.Name() == "_" {
+					f.madeZero(v.Type(), pos)
 					vals[i] = f.zeroTypeValue(v.Type(), pos, 100+i, "")
 				}
 			}
@@ -3626,8 +3654,11 @@ func (f *fn) inline(lit *ast.FuncLit, args []term) []term {
 		}
 	}
 	for v := range sig.Results().Variables() {
-		if v.Name() != "" && f.clean(v) {
-			f.st.env[v] = f.zeroValue(v)
+		if v.Name() != "" && v.Name() != "_" {
+			f.madeZero(v.Type(), v.Pos())
+			if f.clean(v) {
+				f.st.env[v] = f.zeroValue(v)
+			}
 		}
 	}
 	entry := f.st.clone()

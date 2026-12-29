@@ -3330,3 +3330,98 @@ func inferredNoPanicWithAssumeStmt() int {
 func callInferredNoPanicWithAssumeStmt() int {
 	return inferredNoPanicWithAssumeStmt()
 }
+
+// Group 1 audit fixes — positive cases.
+
+// 13_falsepositive: initializing a newly declared const-field struct whose address is later taken.
+type initConstReplica struct {
+	//pact:const
+	log *int
+}
+
+func initConstStructAddr(l *int) *initConstReplica {
+	r := initConstReplica{log: l}
+	return &r
+}
+
+// 14_variadic: variadic slice length is known from the number of arguments.
+//
+//pact:requires len(xs) >= 2
+//pact:nopanic
+func goodVariadicSecond(xs ...string) string { return xs[1] }
+
+//pact:nopanic
+func goodCallVariadicSecond() string { return goodVariadicSecond("a", "b") }
+
+func goodVariadicThird(xs ...[]int) []int { return xs[2] }
+
+//pact:nopanic
+func goodCallVariadicThird(a []int) []int { return goodVariadicThird(a, a, a) }
+
+// 06_nopanic: slices/maps equality on comparable non-interface types and non-nil interface method value.
+//
+//pact:nopanic
+func goodNoPanicComparableSlices(a, b []int, m1, m2 map[int]string, e error) (bool, func() string) {
+	ok := slices.Equal(a, b) && slices.Contains(a, 1) && slices.Index(a, 1) >= -1 && maps.Equal(m1, m2)
+	if e != nil {
+		return ok, e.Error
+	}
+	return ok, nil
+}
+
+// 11_nilmust: closing a must token through a non-nil interface.
+type goodCloser interface {
+	//pact:requires Locked(l) && Inside(l)
+	Close(l *Spin)
+}
+
+func goodNilMustCheck(c goodCloser, l *Spin) {
+	l.Acquire()
+	if c == nil {
+		l.Release()
+		return
+	}
+	c.Close(l)
+}
+
+// 15_methodexpr: promoted method expression binds receiver to embedded field.
+type goodEmbInner struct{ l *int }
+
+//pact:fact GoodEmbReady(l *int)
+//pact:assume provides GoodEmbReady(l)
+func goodEmbMark(l *int) {}
+
+//pact:requires GoodEmbReady(i.l)
+func (i goodEmbInner) Check() {}
+
+type goodEmbWrap struct {
+	goodEmbInner
+	l *int
+}
+
+func goodPromotedMethodExpr(a, b *int) {
+	w := goodEmbWrap{goodEmbInner: goodEmbInner{l: a}, l: b}
+	goodEmbMark(a)
+	goodEmbWrap.Check(w)
+}
+
+// 01_lockread: pointer-receiver method promising noescape + never write is allowed under RLock.
+type goodReadOnlyBuf struct{ n int }
+
+//pact:noescape b
+//pact:never write(b)
+func (b *goodReadOnlyBuf) Count() int { return b.n }
+
+type goodLockReadStats struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		buf goodReadOnlyBuf
+	}
+}
+
+func (s *goodLockReadStats) ReadCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.buf.Count()
+}
