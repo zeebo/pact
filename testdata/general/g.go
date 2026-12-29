@@ -1144,3 +1144,102 @@ func useLockChanComparable(a, b lockChan) bool {
 	_ = recvOnlyView(a)
 	return equalComparable(a, b)
 }
+
+// ---- on new requires (non-constructable types) ----
+
+//pact:fact CanMakeSecret()
+
+//pact:on new requires CanMakeSecret()
+type Secret struct{ v int }
+
+type secretWrap struct{ s Secret }
+
+//pact:on close never
+type secretNeverCloseChan chan Secret
+
+func newSecret(v int) Secret {
+	//pact:assume CanMakeSecret()
+	return Secret{v: v}
+}
+
+func newSecretPtr(v int) *Secret {
+	//pact:assume CanMakeSecret()
+	return &Secret{v: v}
+}
+
+//pact:requires CanMakeSecret()
+func namedReturnWithToken() (s Secret) {
+	return s
+}
+
+func identityGeneric[T any](x T) T { return x }
+
+func useSecretAllowed(a any, m map[string]Secret, ch chan Secret, safeCh secretNeverCloseChan) {
+	var p *Secret
+	var s []Secret
+	var arr0 [0]Secret
+	var m0 map[string]Secret
+	var ch0 chan Secret
+	var fn func() Secret
+	_ = (*Secret)(nil)
+	_, _, _, _, _, _ = p, s, arr0, m0, ch0, fn
+
+	x := newSecret(1)
+	px := &x // taking address of already-constructed local doesn't construct a new Secret
+	_ = *px
+	q := newSecretPtr(2)
+	_ = *q
+	_ = identityGeneric(x)
+	_ = []Secret{}
+	_ = []Secret{x}
+	_ = make([]Secret, 0)
+	_ = make([]Secret, 0, 0)
+	_ = append(s, x)
+	_ = [2]Secret{x, x}
+	_ = [2]Secret{1: x, 0: x}
+	_ = []Secret{0: x, 1: x}
+	_ = secretWrap{s: x}
+	_ = map[string]Secret{"k": x}
+	for _, v := range m {
+		_ = v
+	}
+	for v := range ch {
+		_ = v
+	}
+	<-ch
+	_, _ = <-ch
+	_, _ = m["k"]
+	_, _ = a.(Secret)
+	_ = a.(Secret)
+	switch v := a.(type) {
+	case Secret:
+		_ = v
+	}
+	select {
+	case <-ch:
+	case _, ok := <-ch:
+		_ = ok
+	case v := <-safeCh:
+		_ = v
+	default:
+	}
+	_ = <-safeCh
+	if v, ok := <-safeCh; ok {
+		_ = v
+	}
+}
+
+//pact:nopanic
+func useSecretNoPanic() Secret {
+	return newSecret(3)
+}
+
+//pact:permit BuildOnce()
+
+//pact:on new requires BuildOnce()
+type OneShot struct{ n int }
+
+func newOneShot() OneShot {
+	//pact:assume BuildOnce()
+	return OneShot{n: 1}
+}

@@ -934,3 +934,235 @@ func badUseCondRetNonNilOnNil() int {
 	p := condRetNonNil(&v, nil) // want "nopanic, but condRetNonNil may panic"
 	return *p                   // want "nopanic, but p being nil may panic"
 }
+
+// ---- negative tests for on new requires (non-constructable types) ----
+
+//pact:fact Impossible()
+
+//pact:on new requires Impossible()
+type LockedType struct{ v int }
+
+type lockedWrap struct{ t LockedType }
+type lockedDeep struct{ w lockedWrap }
+type lockedArrWrap struct{ arr [2]LockedType }
+type fakeLocked struct{ v int }
+
+var badPkgLocked LockedType             // want "making a LockedType requires Impossible"
+var badPkgWrap lockedWrap               // want "making a LockedType requires Impossible"
+var badPkgArr [2]LockedType             // want "making a LockedType requires Impossible"
+var badPkgAnon LockedType = struct{ v int }{1} // want "making a LockedType requires Impossible"
+
+func mkLocked() LockedType {
+	//pact:assume Impossible()
+	return LockedType{v: 1}
+}
+
+func badLockedLitVal() LockedType {
+	return LockedType{} // want "making a LockedType requires Impossible"
+}
+
+func badLockedLitPtr() *LockedType {
+	return &LockedType{} // want "making a LockedType requires Impossible"
+}
+
+func badLockedNew() *LockedType {
+	return new(LockedType) // want "making a LockedType requires Impossible"
+}
+
+func badLockedVar() LockedType {
+	var x LockedType // want "making a LockedType requires Impossible"
+	return x
+}
+
+func badLockedVarAddr() *LockedType {
+	var x LockedType // want "making a LockedType requires Impossible"
+	return &x
+}
+
+func badLockedNamedRet() (x LockedType) { // want "making a LockedType requires Impossible"
+	return
+}
+
+func badLockedWrapLit() lockedWrap {
+	return lockedWrap{} // want "making a LockedType requires Impossible"
+}
+
+func badLockedDeepLit() lockedDeep {
+	return lockedDeep{} // want "making a LockedType requires Impossible"
+}
+
+func badLockedArrWrapLit() lockedArrWrap {
+	return lockedArrWrap{} // want "making a LockedType requires Impossible"
+}
+
+func badLockedWrapVar() lockedWrap {
+	var w lockedWrap // want "making a LockedType requires Impossible"
+	return w
+}
+
+func badLockedNewWrap() *lockedWrap {
+	return new(lockedWrap) // want "making a LockedType requires Impossible"
+}
+
+func badLockedNewArr() *[2]LockedType {
+	return new([2]LockedType) // want "making a LockedType requires Impossible"
+}
+
+func badLockedArrVar() [2]LockedType {
+	var a [2]LockedType // want "making a LockedType requires Impossible"
+	return a
+}
+
+func badLockedArrLitShort() [2]LockedType {
+	return [2]LockedType{mkLocked()} // want "making a LockedType requires Impossible"
+}
+
+func badLockedSliceSparse() []LockedType {
+	return []LockedType{1: mkLocked()} // want "making a LockedType requires Impossible"
+}
+
+func badLockedMakeLen() []LockedType {
+	return make([]LockedType, 1) // want "making a LockedType requires Impossible"
+}
+
+func badLockedMakeCap() []LockedType {
+	return make([]LockedType, 0, 4) // want "making a LockedType requires Impossible"
+}
+
+func badLockedClear(s []LockedType) {
+	clear(s) // want "making a LockedType requires Impossible"
+}
+
+func badLockedMapIndex(m map[string]LockedType) LockedType {
+	return m["k"] // want "making a LockedType requires Impossible"
+}
+
+func badLockedMapCommaOk(m map[string]LockedType) (LockedType, bool) {
+	v, ok := m["k"] // want "making a LockedType requires Impossible"
+	return v, ok
+}
+
+func badLockedChanRecv(ch chan LockedType) LockedType {
+	return <-ch // want "making a LockedType requires Impossible"
+}
+
+func badLockedChanCommaOk(ch chan LockedType) (LockedType, bool) {
+	v, ok := <-ch // want "making a LockedType requires Impossible"
+	return v, ok
+}
+
+func badLockedSelectRecv(ch chan LockedType) LockedType {
+	select {
+	case v := <-ch: // want "making a LockedType requires Impossible"
+		return v
+	default:
+		return mkLocked()
+	}
+}
+
+func badLockedAssertCommaOk(a any) (LockedType, bool) {
+	v, ok := a.(LockedType) // want "making a LockedType requires Impossible"
+	return v, ok
+}
+
+func badLockedConv() LockedType {
+	return LockedType(fakeLocked{v: 1}) // want "making a LockedType requires Impossible"
+}
+
+func badLockedPtrConv(p *fakeLocked) *LockedType {
+	return (*LockedType)(p) // want "making a LockedType requires Impossible"
+}
+
+func badLockedImplicitAssign() LockedType {
+	return struct{ v int }{1} // want "making a LockedType requires Impossible"
+}
+
+func badLockedSliceElided() []lockedWrap {
+	return []lockedWrap{{}} // want "making a LockedType requires Impossible"
+}
+
+func badLockedAppendAnon(s []LockedType) []LockedType {
+	return append(s, struct{ v int }{1}) // want "making a LockedType requires Impossible"
+}
+
+func genericZero[T any]() T {
+	var x T
+	return x
+}
+
+func genericWrapZero[T any]() T {
+	return genericZero[T]()
+}
+
+func genericInferred[T any](x T) T {
+	var z T
+	_ = x
+	return z
+}
+
+type genericBox[T any] struct{}
+
+func (genericBox[T]) Zero() T {
+	var x T
+	return x
+}
+
+type lockedZeroer interface {
+	Zero() LockedType
+}
+
+func badLockedGenericZero() LockedType {
+	return genericZero[LockedType]() // want "making a LockedType requires Impossible"
+}
+
+func badLockedGenericWrapZero() LockedType {
+	return genericWrapZero[LockedType]() // want "making a LockedType requires Impossible"
+}
+
+func badLockedGenericInferred(x LockedType) LockedType {
+	return genericInferred(x) // want "making a LockedType requires Impossible"
+}
+
+func badLockedGenericBoxMethod() LockedType {
+	var b genericBox[LockedType]
+	return b.Zero() // want "making a LockedType requires Impossible"
+}
+
+func badLockedGenericFuncVal() func() LockedType {
+	return genericZero[LockedType] // want "making a LockedType requires Impossible"
+}
+
+func badLockedGenericInterface() lockedZeroer { // want "can't be used as lockedZeroer: method Zero requires"
+	return genericBox[LockedType]{}
+}
+
+func badLockedMakeVar(n int) []LockedType {
+	return make([]LockedType, n) // want "making a LockedType requires Impossible"
+}
+
+func badLockedClosureVar() LockedType {
+	fn := func() LockedType {
+		var x LockedType // want "making a LockedType requires Impossible"
+		return x
+	}
+	return fn()
+}
+
+func genericBoxCaller[T any]() T {
+	var b genericBox[T]
+	return b.Zero()
+}
+
+func badLockedGenericBoxTransitive() LockedType {
+	return genericBoxCaller[LockedType]() // want "making a LockedType requires Impossible"
+}
+
+//pact:permit OneShotTok()
+
+//pact:on new requires OneShotTok()
+type OneShotBad struct{ n int }
+
+func badOneShotTwice() (OneShotBad, OneShotBad) {
+	//pact:assume OneShotTok()
+	return OneShotBad{n: 1}, OneShotBad{n: 2} // want "making a OneShotBad requires OneShotTok"
+}

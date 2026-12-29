@@ -520,13 +520,19 @@ func (f *fn) termKind(t term) types.BasicKind {
 	return f.intKinds[t]
 }
 
-func (f *fn) declare(e ast.Expr) {
+func (f *fn) declare(e ast.Expr, zeroInit bool) {
 	id, ok := ast.Unparen(e).(*ast.Ident)
-	if !ok {
+	if !ok || id.Name == "_" {
 		return
 	}
 	v, ok := f.info.Defs[id].(*types.Var)
-	if !ok || f.dirty[v] == "" || f.addrOf(v) == "" {
+	if !ok {
+		return
+	}
+	if f.dirty[v] == "" || f.addrOf(v) == "" {
+		if zeroInit {
+			f.madeZero(v.Type(), id.Pos())
+		}
 		return
 	}
 	t := f.fresh(v.Pos(), addrIndex, "&"+v.Name())
@@ -534,9 +540,17 @@ func (f *fn) declare(e ast.Expr) {
 	f.learn(ne(t, "nil"))
 	if st, ok := v.Type().Underlying().(*types.Struct); ok {
 		f.zeroConstFields(v.Type(), st, t, id.Pos())
-		f.made(v.Type(), t, id.Pos())
-		f.fill(v.Type(), st, t, id.Pos(), true)
-		f.fillNested(v.Type(), st, t, id.Pos())
+		if zeroInit {
+			f.made(v.Type(), t, id.Pos())
+			f.fill(v.Type(), st, t, id.Pos(), true)
+			f.fillNested(v.Type(), st, t, id.Pos())
+		} else {
+			f.madeProvides(v.Type(), t, id.Pos())
+			f.fill(v.Type(), st, t, id.Pos(), true)
+			f.fillNestedProvides(v.Type(), st, t, id.Pos())
+		}
+	} else if zeroInit {
+		f.madeZero(v.Type(), id.Pos())
 	}
 }
 
@@ -1083,6 +1097,11 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 			}
 		}
 	}
+	for v := range f.sig.Results().Variables() {
+		if v.Name() != "" && v.Name() != "_" {
+			f.madeZero(v.Type(), v.Pos())
+		}
+	}
 	f.run(g, f.st)
 }
 
@@ -1562,6 +1581,10 @@ func (f *fn) stmt(n ast.Node) {
 			f.expr(ta.X)
 			return
 		}
+		if u, ok := ast.Unparen(n.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+			f.recvUnary(u, f.expr(u.X), true)
+			return
+		}
 		f.multi(n.X)
 
 	case *ast.AssignStmt:
@@ -1579,7 +1602,7 @@ func (f *fn) stmt(n ast.Node) {
 		f.assignAll(n.Lhs, n.Rhs, n.Pos())
 		if n.Tok == token.DEFINE {
 			for _, l := range n.Lhs {
-				f.declare(l)
+				f.declare(l, false)
 			}
 		}
 
@@ -1599,7 +1622,7 @@ func (f *fn) stmt(n ast.Node) {
 			f.assignAll(lhs, n.Values, n.Pos())
 		}
 		for _, id := range n.Names {
-			f.declare(id)
+			f.declare(id, len(n.Values) == 0)
 		}
 
 	case *ast.IncDecStmt:
@@ -1722,6 +1745,9 @@ func (f *fn) selectCase(st ast.Stmt) {
 				ch := f.st.env[vs[0]]
 				ct := f.info.TypeOf(u.X)
 				if len(s.Lhs) == 2 {
+					if !isBlank(s.Lhs[0]) && !f.chanNeverClosed(u.X) {
+						f.madeZero(elemOf(ct), u.Pos())
+					}
 					v, okTerm := f.fresh(u.Pos(), 0, src(u)), f.fresh(u.Pos(), 1, "ok")
 					f.receive(ct, ch, v, okTerm, u.Pos())
 					vals := []term{v, okTerm}
@@ -1735,7 +1761,7 @@ func (f *fn) selectCase(st ast.Stmt) {
 						f.assign(l, vals[i], nil, s.Pos())
 					}
 				} else {
-					v := f.recvUnary(u, ch)
+					v := f.recvUnary(u, ch, isBlank(s.Lhs[0]))
 					if !isBlank(s.Lhs[0]) {
 						v = f.coerceType(v, u.Pos(), elemOf(ct), f.info.TypeOf(s.Lhs[0]), nil)
 					}
@@ -1743,7 +1769,7 @@ func (f *fn) selectCase(st ast.Stmt) {
 				}
 				if s.Tok == token.DEFINE {
 					for _, l := range s.Lhs {
-						f.declare(l)
+						f.declare(l, false)
 					}
 				}
 				return
@@ -1752,7 +1778,7 @@ func (f *fn) selectCase(st ast.Stmt) {
 		f.stmt(s)
 	case *ast.ExprStmt:
 		if u, ok := ast.Unparen(s.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
-			f.recvUnary(u, f.st.env[vs[0]])
+			f.recvUnary(u, f.st.env[vs[0]], true)
 			return
 		}
 		f.stmt(s)
@@ -1765,7 +1791,7 @@ func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 	var vals []term
 	var from []ast.Expr
 	if len(rhs) == 1 && len(lhs) > 1 {
-		vals = f.tuple(rhs[0], len(lhs))
+		vals = f.tuple(rhs[0], len(lhs), isBlank(lhs[0]))
 		from = make([]ast.Expr, len(lhs))
 		if tup, ok := f.info.TypeOf(rhs[0]).(*types.Tuple); ok {
 			for i := range min(len(lhs), tup.Len()) {
@@ -1824,6 +1850,9 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	case *ast.IndexExpr:
 		x, i := f.expr(l.X), f.expr(l.Index)
 		f.indexPanics(l, x, i, true)
+		if m, ok := under(f.info.TypeOf(l.X)).(*types.Map); ok {
+			f.implicitNew(l.Index, m.Key(), i)
+		}
 		ty := evalRHS()
 		f.arithTerms(op, l, "", ty, opPos)
 	case *ast.StarExpr:
@@ -1874,6 +1903,9 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	case *ast.IndexExpr:
 		x, i := f.expr(l.X), f.expr(l.Index)
 		f.indexPanics(l, x, i, true)
+		if m, ok := under(f.info.TypeOf(l.X)).(*types.Map); ok {
+			f.implicitNew(l.Index, m.Key(), i)
+		}
 	case *ast.StarExpr:
 		x := f.expr(l.X)
 		f.deref(l.X, x)
@@ -1967,7 +1999,7 @@ func (f *fn) ret(n *ast.ReturnStmt) {
 			vals = append(vals, t)
 		}
 	case len(n.Results) == 1 && res.Len() > 1:
-		vals = f.tuple(n.Results[0], res.Len())
+		vals = f.tuple(n.Results[0], res.Len(), false)
 		if tup, ok := f.info.TypeOf(n.Results[0]).(*types.Tuple); ok {
 			for i := range min(res.Len(), tup.Len()) {
 				vals[i] = f.coerceType(vals[i], n.Results[0].Pos(), tup.At(i).Type(), res.At(i).Type(), nil)
@@ -2583,7 +2615,7 @@ func (c *checker) relevant(root ast.Node) bool {
 			}
 		}
 		if e, ok := n.(ast.Expr); ok {
-			if t := c.info.TypeOf(e); t != nil && c.special[typeKey(t)] {
+			if t := c.info.TypeOf(e); t != nil && (c.special[typeKey(t)] || (c.hasAnyNewReq && c.typeContainsNewReq(t))) {
 				found = true
 			}
 		}

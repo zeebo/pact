@@ -569,7 +569,7 @@ What an operation on the type needs or gives.
 
 | Operation | Happens at | Line |
 |---|---|---|
-| `new` | `&T{...}`, `new(T)`, and declaring a variable of type `T` whose address is taken | `provides A` or `requires A` |
+| `new` | `provides`: `&T{...}`, `new(T)`, and `var x T` whose address is taken. `requires`: any construction or zero value of `T` (including `T{}`, `var x T`, named results, enclosing structs/arrays, `make([]T, ...)` with non-zero cap, `clear`, map lookup `m[k]`, closeable `<-ch`, comma-ok `a.(T)`, conversions from other struct types, and generic functions that zero-construct a type parameter; `nil` `*T` is allowed) | `provides A` or `requires A` |
 | `read` | reading a field through a pointer | `borrows A` |
 | `write` | writing a field through a pointer | `borrows A` |
 | `send` | `c <- v` | `requires A` |
@@ -605,6 +605,21 @@ type Once struct{ done bool }
 func copies(o *Once) bool {
 	p := *o // error: a Once must never be copied
 	return p.done
+}
+
+//pact:fact CanBuildToken()
+
+//pact:on new requires CanBuildToken()
+type Token struct{ id int }
+
+func NewToken(id int) Token {
+	//pact:assume CanBuildToken()
+	return Token{id: id}
+}
+
+func badToken() Token {
+	var t Token // error: making a Token requires CanBuildToken(), which isn't established here
+	return t
 }
 ```
 

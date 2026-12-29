@@ -74,3 +74,22 @@ func callDepWriter(s string, val uint64) []byte {
 func badCallDepWriterNil(w *dep.Writer, s string) {
 	w.WriteDelim(s) // want "nopanic, but w.WriteDelim may panic"
 }
+
+func useDepSecret() dep.DepSecret {
+	var p *dep.DepSecret
+	_ = p
+	return dep.NewDepSecret(1)
+}
+
+func badDepSecretLit() dep.DepSecret {
+	return dep.DepSecret{} // want "making a dep.DepSecret requires"
+}
+
+func badDepGenericZero() dep.DepSecret {
+	return dep.GenericZero[dep.DepSecret]() // want "making a dep.DepSecret requires"
+}
+
+func badDepGenericBoxZero() dep.DepSecret {
+	var b dep.GenericBox[dep.DepSecret]
+	return b.Zero() // want "making a dep.DepSecret requires"
+}

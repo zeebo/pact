@@ -14,6 +14,7 @@ import (
 	_ "embed"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -43,7 +44,7 @@ func New(path string, files fs.FS) *analysis.Analyzer {
 	a := &analysis.Analyzer{
 		Name:      "pact",
 		Doc:       "check //pact: contracts",
-		FactTypes: []analysis.Fact{new(exports), new(noPanicFact)},
+		FactTypes: []analysis.Fact{new(exports), new(noPanicFact), new(zeroTypeParamFact)},
 	}
 	a.Run = func(pass *analysis.Pass) (any, error) {
 		wsPath, wsFiles := path, files
@@ -178,6 +179,16 @@ type noPanicFact struct {
 }
 
 func (*noPanicFact) AFact() {}
+
+// zeroTypeParamFact is an object fact attached to generic functions and
+// methods recording which type parameters (bit i = type param i, receiver
+// type params first then function type params) have a zero value constructed
+// inside the body.
+type zeroTypeParamFact struct {
+	Mask uint64
+}
+
+func (*zeroTypeParamFact) AFact() {}
 func (e *exports) String() string { return fmt.Sprintf("%d contracts", len(e.Contracts)) }
 
 // A Def says what an abstract token means for one field, over ‹recv›, a
@@ -241,6 +252,9 @@ type checker struct {
 	addrs           map[*types.Var]*types.Var
 	inferredNoPanic map[*types.Func]noPanicFact
 	neverClosed     map[*types.Var]bool
+	zeroTypeParams  map[*types.Func]uint64
+	hasAnyNewReq    bool
+	newReqCache     map[types.Type]bool
 	auditMode       bool
 }
 
@@ -296,6 +310,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
 		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, neverClosed: map[*types.Var]bool{},
+		zeroTypeParams: map[*types.Func]uint64{}, newReqCache: map[types.Type]bool{},
 	}
 	at := pass.Files[0].Name.Pos()
 
@@ -368,14 +383,18 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 	for k := range c.consts {
 		c.special[k[:strings.LastIndex(k, ".")]] = true
 	}
-	for k := range c.ops {
+	for k, op := range c.ops {
 		c.special[k[:strings.Index(k, "#")]] = true
+		if strings.HasSuffix(k, "#new") && hasReqClause(op) {
+			c.hasAnyNewReq = true
+		}
 	}
 	if c.auditMode {
 		c.audit()
 		return nil, nil
 	}
 	c.inferNeverClosed()
+	c.inferZeroTypeParams()
 	c.inferNoPanic(decls)
 	if len(c.contracts) > 0 || len(c.defs) > 0 || len(c.ops) > 0 {
 		c.conversions()
@@ -1710,6 +1729,602 @@ func (c *checker) op(t types.Type, op string) *TypeOp {
 	return c.ops[typeKey(t)+"#"+op]
 }
 
+func hasReqClause(op *TypeOp) bool {
+	if op == nil {
+		return false
+	}
+	for _, cl := range op.Clauses {
+		if cl.Verb == "requires" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *checker) newReq(t types.Type) *TypeOp {
+	if !c.hasAnyNewReq || t == nil || isPtr(t) {
+		return nil
+	}
+	if op := c.op(t, "new"); hasReqClause(op) {
+		return op
+	}
+	return nil
+}
+
+// hasNewReq reports whether constructing a zero value of t requires any
+// //pact:on new requires rule (directly, or through struct fields or non-empty
+// array elements).
+func (c *checker) hasNewReq(t types.Type) bool {
+	if !c.hasAnyNewReq || t == nil {
+		return false
+	}
+	return c.hasNewReqWalk(t, map[*types.Named]bool{})
+}
+
+func (c *checker) hasNewReqWalk(t types.Type, seen map[*types.Named]bool) bool {
+	if t == nil {
+		return false
+	}
+	if c.newReq(t) != nil {
+		return true
+	}
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return false
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for fd := range u.Fields() {
+			if c.hasNewReqWalk(fd.Type(), seen) {
+				return true
+			}
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			return c.hasNewReqWalk(u.Elem(), seen)
+		}
+	}
+	return false
+}
+
+// typeContainsNewReq reports whether t mentions any type with an on new
+// requires rule anywhere in its structure (used by relevant() so wrapper
+// structs, containers, and generic instantiations are not skipped).
+func (c *checker) typeContainsNewReq(t types.Type) bool {
+	if !c.hasAnyNewReq || t == nil {
+		return false
+	}
+	if res, ok := c.newReqCache[t]; ok {
+		return res
+	}
+	res := c.typeContainsNewReqWalk(t, map[types.Type]bool{})
+	c.newReqCache[t] = res
+	return res
+}
+
+func (c *checker) typeContainsNewReqWalk(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	if res, ok := c.newReqCache[t]; ok {
+		return res
+	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	if c.newReq(t) != nil {
+		return true
+	}
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if ta := n.TypeArgs(); ta != nil {
+			for i := range ta.Len() {
+				if c.typeContainsNewReqWalk(ta.At(i), seen) {
+					return true
+				}
+			}
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		return c.typeContainsNewReqWalk(u.Elem(), seen)
+	case *types.Slice:
+		return c.typeContainsNewReqWalk(u.Elem(), seen)
+	case *types.Array:
+		return c.typeContainsNewReqWalk(u.Elem(), seen)
+	case *types.Chan:
+		return c.typeContainsNewReqWalk(u.Elem(), seen)
+	case *types.Map:
+		return c.typeContainsNewReqWalk(u.Key(), seen) || c.typeContainsNewReqWalk(u.Elem(), seen)
+	case *types.Struct:
+		for fd := range u.Fields() {
+			if c.typeContainsNewReqWalk(fd.Type(), seen) {
+				return true
+			}
+		}
+	case *types.Tuple:
+		for v := range u.Variables() {
+			if c.typeContainsNewReqWalk(v.Type(), seen) {
+				return true
+			}
+		}
+	case *types.Signature:
+		return c.typeContainsNewReqWalk(u.Params(), seen) || c.typeContainsNewReqWalk(u.Results(), seen)
+	}
+	return false
+}
+
+func (c *checker) zeroTypeParamMask(fn *types.Func) uint64 {
+	if fn == nil {
+		return 0
+	}
+	orig := fn.Origin()
+	if orig == nil {
+		orig = fn
+	}
+	if m, ok := c.zeroTypeParams[orig]; ok {
+		return m
+	}
+	var fact zeroTypeParamFact
+	if c.pass.ImportObjectFact(orig, &fact) {
+		return fact.Mask
+	}
+	return 0
+}
+
+// instTypeArgs returns the concrete type arguments for an instantiated generic
+// function or method, ordered receiver type params first, then function type params.
+func (c *checker) instTypeArgs(fn *types.Func, instIdent *ast.Ident) []types.Type {
+	if fn == nil {
+		return nil
+	}
+	orig := fn.Origin()
+	if orig == nil {
+		orig = fn
+	}
+	var out []types.Type
+	if rtp := orig.Signature().RecvTypeParams(); rtp.Len() > 0 {
+		if recv := fn.Signature().Recv(); recv != nil {
+			rt := types.Unalias(recv.Type())
+			if p, ok := rt.(*types.Pointer); ok {
+				rt = types.Unalias(p.Elem())
+			}
+			if n, ok := rt.(*types.Named); ok && n.TypeArgs() != nil {
+				for i := range n.TypeArgs().Len() {
+					out = append(out, n.TypeArgs().At(i))
+				}
+			}
+		}
+	}
+	if orig.Signature().TypeParams().Len() > 0 && instIdent != nil {
+		if inst, ok := c.info.Instances[instIdent]; ok && inst.TypeArgs != nil {
+			for i := range inst.TypeArgs.Len() {
+				out = append(out, inst.TypeArgs.At(i))
+			}
+		}
+	}
+	return out
+}
+
+func (c *checker) inferZeroTypeParams() {
+	type edge struct {
+		callee *types.Func
+		args   []types.Type
+	}
+	type genInfo struct {
+		fn    *types.Func
+		tpBit map[*types.TypeParam]uint
+		edges []edge
+	}
+	var gens []*genInfo
+	byOrig := map[*types.Func]*genInfo{}
+
+	for _, file := range c.files {
+		for _, d := range file.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fn, ok := c.info.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			sig := fn.Signature()
+			if sig.RecvTypeParams().Len() == 0 && sig.TypeParams().Len() == 0 {
+				continue
+			}
+			tpBit := map[*types.TypeParam]uint{}
+			var idx uint
+			for i := range sig.RecvTypeParams().Len() {
+				if idx < 64 {
+					tpBit[sig.RecvTypeParams().At(i)] = idx
+					idx++
+				}
+			}
+			for i := range sig.TypeParams().Len() {
+				if idx < 64 {
+					tpBit[sig.TypeParams().At(i)] = idx
+					idx++
+				}
+			}
+			g := &genInfo{fn: fn, tpBit: tpBit}
+			gens = append(gens, g)
+			byOrig[fn] = g
+
+			var tpValMask func(t types.Type, seen map[*types.Named]bool) uint64
+			tpValMask = func(t types.Type, seen map[*types.Named]bool) uint64 {
+				if t == nil {
+					return 0
+				}
+				t = types.Unalias(t)
+				if tp, ok := t.(*types.TypeParam); ok {
+					if bit, ok := tpBit[tp]; ok {
+						return 1 << bit
+					}
+					return 0
+				}
+				if n, ok := t.(*types.Named); ok {
+					if seen[n] {
+						return 0
+					}
+					seen[n] = true
+				}
+				switch u := t.Underlying().(type) {
+				case *types.Struct:
+					var m uint64
+					for field := range u.Fields() {
+						m |= tpValMask(field.Type(), seen)
+					}
+					return m
+				case *types.Array:
+					if u.Len() > 0 {
+						return tpValMask(u.Elem(), seen)
+					}
+				}
+				return 0
+			}
+			valMask := func(t types.Type) uint64 {
+				return tpValMask(t, map[*types.Named]bool{})
+			}
+
+			var mask uint64
+			for v := range sig.Results().Variables() {
+				if v.Name() != "" && v.Name() != "_" {
+					mask |= valMask(v.Type())
+				}
+			}
+
+			discardExpr := map[ast.Expr]bool{}
+			lhsIndex := map[*ast.IndexExpr]bool{}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.ExprStmt:
+					if u, ok := ast.Unparen(n.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+						discardExpr[u] = true
+					}
+				case *ast.AssignStmt:
+					for _, l := range n.Lhs {
+						if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+							lhsIndex[ix] = true
+						}
+					}
+					if len(n.Rhs) == 1 && len(n.Lhs) == 2 && isBlank(n.Lhs[0]) {
+						discardExpr[ast.Unparen(n.Rhs[0])] = true
+					} else if len(n.Rhs) == len(n.Lhs) {
+						for i, l := range n.Lhs {
+							if isBlank(l) {
+								discardExpr[ast.Unparen(n.Rhs[i])] = true
+							}
+						}
+					}
+				}
+				return true
+			})
+
+			recordCallee := func(callee *types.Func, instIdent *ast.Ident) {
+				if callee == nil {
+					return
+				}
+				orig := callee.Origin()
+				if orig == nil {
+					orig = callee
+				}
+				if orig.Signature().RecvTypeParams().Len() == 0 && orig.Signature().TypeParams().Len() == 0 {
+					return
+				}
+				args := c.instTypeArgs(callee, instIdent)
+				if len(args) == 0 {
+					return
+				}
+				if orig.Pkg() == c.pkg {
+					g.edges = append(g.edges, edge{callee: orig, args: args})
+				} else if cm := c.zeroTypeParamMask(orig); cm != 0 {
+					for i, a := range args {
+						if i < 64 && cm&(1<<i) != 0 {
+							mask |= valMask(a)
+						}
+					}
+				}
+			}
+
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.FuncLit:
+					if lsig, ok := c.info.TypeOf(n).(*types.Signature); ok {
+						for v := range lsig.Results().Variables() {
+							if v.Name() != "" && v.Name() != "_" {
+								mask |= valMask(v.Type())
+							}
+						}
+					}
+				case *ast.ValueSpec:
+					if len(n.Values) == 0 {
+						for _, id := range n.Names {
+							if id.Name == "_" {
+								continue
+							}
+							if v, ok := c.info.Defs[id].(*types.Var); ok {
+								mask |= valMask(v.Type())
+							}
+						}
+					}
+				case *ast.CompositeLit:
+					typ := c.info.TypeOf(n)
+					if typ == nil {
+						return true
+					}
+					u := typ.Underlying()
+					if p, ok := u.(*types.Pointer); ok {
+						u = p.Elem().Underlying()
+					}
+					switch u := u.(type) {
+					case *types.Struct:
+						set := map[string]bool{}
+						for i, el := range n.Elts {
+							if kv, ok := el.(*ast.KeyValueExpr); ok {
+								if id, ok := kv.Key.(*ast.Ident); ok {
+									set[id.Name] = true
+								}
+							} else if i < u.NumFields() {
+								set[u.Field(i).Name()] = true
+							}
+						}
+						for i := range u.NumFields() {
+							field := u.Field(i)
+							if !set[field.Name()] {
+								mask |= valMask(field.Type())
+							}
+						}
+					case *types.Array:
+						if int64(len(n.Elts)) < u.Len() {
+							mask |= valMask(u.Elem())
+						}
+					case *types.Slice:
+						if maxLen, keyed := sliceLitLen(c.info, n); keyed && int64(len(n.Elts)) < maxLen {
+							mask |= valMask(u.Elem())
+						}
+					}
+				case *ast.CallExpr:
+					if tv := c.info.Types[n.Fun]; tv.IsType() && len(n.Args) == 1 {
+						to := tv.Type
+						from := c.info.TypeOf(n.Args[0])
+						if tp, ok := types.Unalias(to).(*types.TypeParam); ok && from != to {
+							mask |= valMask(tp)
+						} else if p, ok := under(to).(*types.Pointer); ok {
+							if tp, ok := types.Unalias(p.Elem()).(*types.TypeParam); ok && !c.info.Types[n.Args[0]].IsNil() {
+								if pf, ok := under(from).(*types.Pointer); !ok || types.Unalias(pf.Elem()) != tp {
+									mask |= valMask(tp)
+								}
+							}
+						}
+						return true
+					}
+					switch callee := typeutil.Callee(c.info, n).(type) {
+					case *types.Builtin:
+						switch callee.Name() {
+						case "new":
+							if len(n.Args) == 1 && c.info.Types[n.Args[0]].IsType() {
+								mask |= valMask(c.info.TypeOf(n.Args[0]))
+							}
+						case "make":
+							if sl, ok := under(c.info.TypeOf(n)).(*types.Slice); ok {
+								capZero := false
+								if len(n.Args) == 2 {
+									capZero = isConstZero(c.info, n.Args[1])
+								} else if len(n.Args) == 3 {
+									capZero = isConstZero(c.info, n.Args[2])
+								}
+								if !capZero {
+									mask |= valMask(sl.Elem())
+								}
+							}
+						case "clear":
+							if len(n.Args) >= 1 {
+								argT := c.info.TypeOf(n.Args[0])
+								if sl, ok := under(argT).(*types.Slice); ok {
+									mask |= valMask(sl.Elem())
+								} else if tp, ok := types.Unalias(argT).(*types.TypeParam); ok {
+									if it, ok := tp.Constraint().Underlying().(*types.Interface); ok {
+										for et := range it.EmbeddedTypes() {
+											if un, ok := et.(*types.Union); ok {
+												for term := range un.Terms() {
+													if sl, ok := under(term.Type()).(*types.Slice); ok {
+														mask |= valMask(sl.Elem())
+													}
+												}
+											} else if sl, ok := under(et).(*types.Slice); ok {
+												mask |= valMask(sl.Elem())
+											}
+										}
+									}
+								}
+							}
+						}
+					case *types.Func:
+						recordCallee(calleeFunc(c.info, n), funcIdent(called(c.info, n)))
+					}
+				case *ast.IndexExpr:
+					if !lhsIndex[n] && !discardExpr[n] {
+						if m, ok := under(c.info.TypeOf(n.X)).(*types.Map); ok {
+							mask |= valMask(m.Elem())
+						}
+					}
+					if fn := c.funcRefExpr(n.X); fn != nil {
+						recordCallee(fn, funcIdent(n.X))
+					}
+				case *ast.IndexListExpr:
+					if fn := c.funcRefExpr(n.X); fn != nil {
+						recordCallee(fn, funcIdent(n.X))
+					}
+				case *ast.SelectorExpr:
+					if s := c.info.Selections[n]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
+						if fn, ok := s.Obj().(*types.Func); ok {
+							recordCallee(fn, n.Sel)
+						}
+					}
+				case *ast.UnaryExpr:
+					if n.Op == token.ARROW && !discardExpr[n] {
+						if ch, ok := under(c.info.TypeOf(n.X)).(*types.Chan); ok {
+							mask |= valMask(ch.Elem())
+						}
+					}
+				case *ast.TypeAssertExpr:
+					if n.Type != nil && !discardExpr[n] {
+						if _, isTup := c.info.TypeOf(n).(*types.Tuple); isTup {
+							mask |= valMask(c.info.TypeOf(n.Type))
+						}
+					}
+				}
+				return true
+			})
+			c.zeroTypeParams[fn] = mask
+		}
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for _, g := range gens {
+			cur := c.zeroTypeParams[g.fn]
+			next := cur
+			var tpValMask func(t types.Type, seen map[*types.Named]bool) uint64
+			tpValMask = func(t types.Type, seen map[*types.Named]bool) uint64 {
+				if t == nil {
+					return 0
+				}
+				t = types.Unalias(t)
+				if tp, ok := t.(*types.TypeParam); ok {
+					if bit, ok := g.tpBit[tp]; ok {
+						return 1 << bit
+					}
+					return 0
+				}
+				if n, ok := t.(*types.Named); ok {
+					if seen[n] {
+						return 0
+					}
+					seen[n] = true
+				}
+				switch u := t.Underlying().(type) {
+				case *types.Struct:
+					var m uint64
+					for field := range u.Fields() {
+						m |= tpValMask(field.Type(), seen)
+					}
+					return m
+				case *types.Array:
+					if u.Len() > 0 {
+						return tpValMask(u.Elem(), seen)
+					}
+				}
+				return 0
+			}
+			for _, e := range g.edges {
+				cm := c.zeroTypeParams[e.callee]
+				if cm == 0 {
+					continue
+				}
+				for i, a := range e.args {
+					if i < 64 && cm&(1<<i) != 0 {
+						next |= tpValMask(a, map[*types.Named]bool{})
+					}
+				}
+			}
+			if next != cur {
+				c.zeroTypeParams[g.fn] = next
+				changed = true
+			}
+		}
+	}
+
+	for _, g := range gens {
+		if m := c.zeroTypeParams[g.fn]; m != 0 && (g.fn.Exported() || g.fn.Signature().Recv() != nil) {
+			fact := zeroTypeParamFact{Mask: m}
+			c.pass.ExportObjectFact(g.fn, &fact)
+		}
+	}
+}
+
+func calleeFunc(info *types.Info, e *ast.CallExpr) *types.Func {
+	if sel, ok := called(info, e).(*ast.SelectorExpr); ok {
+		if s := info.Selections[sel]; s != nil {
+			if fn, ok := s.Obj().(*types.Func); ok {
+				return fn
+			}
+		}
+	}
+	fn, _ := typeutil.Callee(info, e).(*types.Func)
+	return fn
+}
+
+func (c *checker) funcRefExpr(e ast.Expr) *types.Func {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		fn, _ := c.info.Uses[e].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		if s := c.info.Selections[e]; s != nil {
+			fn, _ := s.Obj().(*types.Func)
+			return fn
+		}
+		fn, _ := c.info.Uses[e.Sel].(*types.Func)
+		return fn
+	}
+	return nil
+}
+
+func isConstZero(info *types.Info, e ast.Expr) bool {
+	tv := info.Types[e]
+	if tv.Value == nil {
+		return false
+	}
+	v, ok := constant.Int64Val(constant.ToInt(tv.Value))
+	return ok && v == 0
+}
+
+func sliceLitLen(info *types.Info, lit *ast.CompositeLit) (maxLen int64, keyed bool) {
+	var idx int64
+	for _, el := range lit.Elts {
+		if kv, ok := el.(*ast.KeyValueExpr); ok {
+			keyed = true
+			if tv := info.Types[kv.Key]; tv.Value != nil {
+				if k, ok := constant.Int64Val(constant.ToInt(tv.Value)); ok {
+					idx = k
+				}
+			}
+		}
+		idx++
+		if idx > maxLen {
+			maxLen = idx
+		}
+	}
+	return maxLen, keyed
+}
+
 func (c *checker) hasAccess(t types.Type) bool {
 	return c.op(t, "read") != nil || c.op(t, "write") != nil
 }
@@ -1989,8 +2604,66 @@ func (c *checker) convert(pos token.Pos, from, to types.Type) {
 		if hidden {
 			continue
 		}
-		if why := c.refines(c.effectiveContract(cm), c.contract(im)); why != "" {
+		if why := c.refines(c.effectiveMethodContract(cm), c.contract(im)); why != "" {
 			c.errorf(pos, "%s can't be used as %s: method %s %s", c.str(from), c.str(to), im.Name(), why)
+		}
+	}
+}
+
+func (c *checker) effectiveMethodContract(cm *types.Func) *Contract {
+	ct := c.effectiveContract(cm)
+	if !c.hasAnyNewReq {
+		return ct
+	}
+	mask := c.zeroTypeParamMask(cm)
+	if mask == 0 {
+		return ct
+	}
+	args := c.instTypeArgs(cm, nil)
+	var extra []Clause
+	for i, a := range args {
+		if i < 64 && mask&(1<<i) != 0 {
+			c.collectNewReqClauses(a, map[*types.Named]bool{}, &extra)
+		}
+	}
+	if len(extra) == 0 {
+		return ct
+	}
+	out := &Contract{}
+	if ct != nil {
+		out.Fns = ct.Fns
+		out.Clauses = append(out.Clauses, ct.Clauses...)
+	}
+	out.Clauses = append(out.Clauses, extra...)
+	return out
+}
+
+func (c *checker) collectNewReqClauses(t types.Type, seen map[*types.Named]bool, out *[]Clause) {
+	if t == nil {
+		return
+	}
+	if op := c.newReq(t); op != nil {
+		for _, cl := range op.Clauses {
+			if cl.Verb == "requires" {
+				*out = append(*out, cl)
+			}
+		}
+	}
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for fd := range u.Fields() {
+			c.collectNewReqClauses(fd.Type(), seen, out)
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			c.collectNewReqClauses(u.Elem(), seen, out)
 		}
 	}
 }
@@ -2022,22 +2695,25 @@ func (c *checker) packageVars(d *ast.GenDecl) {
 				if !ok {
 					continue
 				}
-				st, ok := v.Type().Underlying().(*types.Struct)
-				if !ok {
-					continue
-				}
-				if _, field := c.hasDefs(v.Type()); field == "" && c.op(v.Type(), "new") == nil {
+				st, isStruct := v.Type().Underlying().(*types.Struct)
+				_, field := c.hasDefs(v.Type())
+				hasNew := c.op(v.Type(), "new") != nil || c.hasNewReq(v.Type())
+				if field == "" && !hasNew {
 					continue
 				}
 				f := newFn(c, spec, nil, types.NewSignatureType(nil, nil, nil, nil, nil, false), nil, "package initializer")
 				f.reporting = true
 				f.st = newState()
-				t := f.fresh(id.Pos(), addrIndex, "&"+v.Name())
-				f.learn(ne(t, "nil"))
-				f.zeroConstFields(v.Type(), st, t, id.Pos())
-				f.made(v.Type(), t, id.Pos())
-				f.fill(v.Type(), st, t, id.Pos(), true)
-				f.fillNested(v.Type(), st, t, id.Pos())
+				if isStruct {
+					t := f.fresh(id.Pos(), addrIndex, "&"+v.Name())
+					f.learn(ne(t, "nil"))
+					f.zeroConstFields(v.Type(), st, t, id.Pos())
+					f.made(v.Type(), t, id.Pos())
+					f.fill(v.Type(), st, t, id.Pos(), true)
+					f.fillNested(v.Type(), st, t, id.Pos())
+				} else {
+					f.madeZero(v.Type(), id.Pos())
+				}
 				f.leaks(id.Pos(), "in a package initializer")
 			}
 			continue
@@ -2048,8 +2724,13 @@ func (c *checker) packageVars(d *ast.GenDecl) {
 		f := newFn(c, spec, nil, types.NewSignatureType(nil, nil, nil, nil, nil, false), nil, "package initializer")
 		f.reporting = true
 		f.st = newState()
-		for _, e := range spec.Values {
-			f.multi(e)
+		for i, e := range spec.Values {
+			vals := f.multi(e)
+			if len(spec.Values) == len(spec.Names) && i < len(spec.Names) && spec.Names[i].Name != "_" {
+				if v, ok := c.info.Defs[spec.Names[i]].(*types.Var); ok && len(vals) > 0 {
+					f.coerce(vals[0], e, v.Type())
+				}
+			}
 		}
 		f.leaks(spec.Pos(), "in a package initializer")
 	}

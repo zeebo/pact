@@ -53,3 +53,25 @@ func UncondBounded(val uint64) int {
 func ExplicitBounded(val uint64) int {
 	return 575*bits.Len64(val)/4096 + 1
 }
+
+func GenericZero[T any]() T {
+	var x T
+	return x
+}
+
+type GenericBox[T any] struct{}
+
+func (GenericBox[T]) Zero() T {
+	var x T
+	return x
+}
+
+//pact:fact DepSecretToken()
+
+//pact:on new requires DepSecretToken()
+type DepSecret struct{ V int }
+
+func NewDepSecret(v int) DepSecret {
+	//pact:assume DepSecretToken()
+	return DepSecret{V: v}
+}

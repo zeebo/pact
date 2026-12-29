@@ -47,6 +47,9 @@ func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) 
 		return t
 	}
 	f.channelType(pos, from, to)
+	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
+		f.madeReqTop(to, t, pos)
+	}
 	if e != nil {
 		f.copied(e, from)
 		f.copiedExprDefs(e, from)
@@ -61,6 +64,16 @@ func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) 
 	id := f.fresh(pos, 300, label)
 	f.learn(ne(id, "nil")) // even a nil pointer makes a non-nil interface
 	return id
+}
+
+func (f *fn) implicitNew(e ast.Expr, to types.Type, t term) {
+	if to == nil || e == nil || f.info.Types[e].IsNil() {
+		return
+	}
+	from := f.info.TypeOf(e)
+	if from != nil && f.newReq(to) != nil && typeKey(from) != typeKey(to) {
+		f.madeReqTop(to, t, e.Pos())
+	}
 }
 
 func isPtr(t types.Type) bool { _, ok := under(t).(*types.Pointer); return ok }
@@ -126,7 +139,7 @@ func (f *fn) multi(e ast.Expr) []term {
 }
 
 // tuple evaluates e in a context that wants n values.
-func (f *fn) tuple(e ast.Expr, n int) []term {
+func (f *fn) tuple(e ast.Expr, n int, discardFirst bool) []term {
 	e = ast.Unparen(e)
 	var out []term
 	switch x := e.(type) {
@@ -134,20 +147,35 @@ func (f *fn) tuple(e ast.Expr, n int) []term {
 		out = f.call(x)
 	case *ast.UnaryExpr: // v, ok := <-ch
 		ch := f.expr(x.X)
+		ct := f.info.TypeOf(x.X)
+		if !discardFirst && !f.chanNeverClosed(x.X) {
+			f.madeZero(elemOf(ct), e.Pos())
+		}
 		v, ok := f.fresh(e.Pos(), 0, src(e)), f.fresh(e.Pos(), 1, "ok")
-		f.receive(f.info.TypeOf(x.X), ch, v, ok, e.Pos())
+		f.receive(ct, ch, v, ok, e.Pos())
 		out = []term{v, ok}
 	case *ast.TypeAssertExpr:
 		f.expr(x.X)
-		if t := f.info.TypeOf(x.Type); t != nil && !isPtr(t) {
-			if op := f.op(t, "copy"); op != nil && op.Never {
-				f.report(x.Pos(), "a %s must never be copied", f.checker.str(t))
+		if t := f.info.TypeOf(x.Type); t != nil {
+			if !discardFirst {
+				f.madeZero(t, x.Pos())
 			}
-			f.copiedDefs(x.Pos(), t)
+			if !isPtr(t) {
+				if op := f.op(t, "copy"); op != nil && op.Never {
+					f.report(x.Pos(), "a %s must never be copied", f.checker.str(t))
+				}
+				f.copiedDefs(x.Pos(), t)
+			}
 		}
 	case *ast.IndexExpr:
 		x0, i0 := f.expr(x.X), f.expr(x.Index)
 		f.indexPanics(x, x0, i0, false)
+		if m, ok := under(f.info.TypeOf(x.X)).(*types.Map); ok {
+			f.implicitNew(x.Index, m.Key(), i0)
+			if !discardFirst {
+				f.madeZero(m.Elem(), x.Pos())
+			}
+		}
 		if tup, ok := f.info.TypeOf(x).(*types.Tuple); ok && tup.Len() > 0 {
 			f.copied(x, tup.At(0).Type())
 			f.copiedDefs(x.Pos(), tup.At(0).Type())
@@ -213,6 +241,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			return f.variable(obj)
 		case *types.Func:
 			f.funcValue(obj, e.Pos())
+			f.checkZeroTypeParams(obj, e, e.Pos())
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			return id
@@ -224,6 +253,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 		if s == nil {
 			if fn, ok := f.info.Uses[e.Sel].(*types.Func); ok {
 				f.funcValue(fn, e.Pos())
+				f.checkZeroTypeParams(fn, e.Sel, e.Pos())
 				id := f.fresh(e.Pos(), 0, src(e))
 				f.learn(ne(id, "nil"))
 				return id
@@ -231,15 +261,19 @@ func (f *fn) exprVal(e ast.Expr) term {
 			return ""
 		}
 		if s.Kind() == types.MethodExpr {
-			f.funcValue(s.Obj().(*types.Func), e.Pos())
+			fn := s.Obj().(*types.Func)
+			f.funcValue(fn, e.Pos())
+			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			return id
 		}
 		x := f.expr(e.X)
 		if s.Kind() == types.MethodVal {
+			fn := s.Obj().(*types.Func)
 			f.method(e, s, x)
-			f.funcValue(s.Obj().(*types.Func), e.Pos())
+			f.funcValue(fn, e.Pos())
+			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			return id
@@ -249,10 +283,15 @@ func (f *fn) exprVal(e ast.Expr) term {
 	case *ast.IndexExpr:
 		if fn := f.funcRef(e.X); fn != nil && f.info.Instances[funcIdent(e.X)].TypeArgs != nil {
 			f.funcValue(fn, e.Pos())
+			f.checkZeroTypeParams(fn, funcIdent(e.X), e.Pos())
 			return ""
 		}
 		x, i := f.expr(e.X), f.expr(e.Index)
 		f.indexPanics(e, x, i, false)
+		if m, ok := under(f.info.TypeOf(e.X)).(*types.Map); ok {
+			f.implicitNew(e.Index, m.Key(), i)
+			f.madeZero(m.Elem(), e.Pos())
+		}
 		if tv := f.info.Types[e.X]; tv.Value != nil && tv.Value.Kind() == constant.String {
 			if s := constant.StringVal(tv.Value); len(s) > 0 && len(s) <= 4096 {
 				lo, hi := s[0], s[0]
@@ -276,6 +315,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 	case *ast.IndexListExpr:
 		if fn := f.funcRef(e.X); fn != nil {
 			f.funcValue(fn, e.Pos())
+			f.checkZeroTypeParams(fn, funcIdent(e.X), e.Pos())
 		}
 		return ""
 
@@ -344,7 +384,7 @@ func funcIdent(e ast.Expr) *ast.Ident {
 func (f *fn) unary(e *ast.UnaryExpr) term {
 	switch e.Op {
 	case token.ARROW:
-		return f.recvUnary(e, f.expr(e.X))
+		return f.recvUnary(e, f.expr(e.X), false)
 	case token.AND:
 		if lit, ok := ast.Unparen(e.X).(*ast.CompositeLit); ok {
 			return f.composite(lit, true)
@@ -361,8 +401,11 @@ func (f *fn) unary(e *ast.UnaryExpr) term {
 	return ""
 }
 
-func (f *fn) recvUnary(e *ast.UnaryExpr, ch term) term {
+func (f *fn) recvUnary(e *ast.UnaryExpr, ch term, discard bool) term {
 	ct := f.info.TypeOf(e.X)
+	if !discard && !f.chanNeverClosed(e.X) {
+		f.madeZero(elemOf(ct), e.Pos())
+	}
 	op := f.op(ct, "recv")
 	if op == nil {
 		return ""
@@ -854,7 +897,10 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 					}
 				}
 			} else {
-				f.expr(kv.Key)
+				kvk := f.expr(kv.Key)
+				if m, ok := t.(*types.Map); ok {
+					f.implicitNew(kv.Key, m.Key(), kvk)
+				}
 			}
 			el = kv.Value
 		} else if isStruct {
@@ -868,7 +914,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		case *types.Map:
 			to = t.Elem()
 		}
-		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.special[typeKey(f.info.TypeOf(inner))] {
+		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.special[typeKey(f.info.TypeOf(inner))] && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
 			// Nothing can refer to this element again, so learn nothing about it.
 			was := f.quiet
 			f.quiet = true
@@ -885,7 +931,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		f.mayPanic(e.Pos(), "hashing an interface key")
 	}
 	id := f.fresh(e.Pos(), 0, litName(e))
-	switch t.(type) {
+	switch u := t.(type) {
 	case *types.Struct:
 		if addr {
 			f.learn(ne(id, "nil"))
@@ -900,6 +946,9 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 					f.zeroConstFields(fd.Type(), fst, id+"."+fd.Name(), e.Pos())
 					f.made(fd.Type(), id+"."+fd.Name(), e.Pos())
 					f.fill(fd.Type(), fst, id+"."+fd.Name(), e.Pos(), true)
+					f.fillNested(fd.Type(), fst, id+"."+fd.Name(), e.Pos())
+				} else if arr, ok := fd.Type().Underlying().(*types.Array); ok && arr.Len() > 0 {
+					f.madeZero(arr.Elem(), e.Pos())
 				}
 			}
 			if f.consts[key] || !addr {
@@ -908,6 +957,8 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		}
 		if addr {
 			f.made(typ, id, e.Pos())
+		} else {
+			f.madeReqTop(typ, id, e.Pos())
 		}
 		for i := range st.NumFields() {
 			if !addr && len(f.defsOf(fieldKey(typ, st.Field(i)))) > 0 {
@@ -917,10 +968,19 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		f.fill(typ, st, id, e.Pos(), true)
 	default:
 		f.learn(ne(id, "nil"))
-		if _, ok := t.(*types.Slice); ok && !keyed {
-			n := constTerm(constant.MakeInt64(int64(len(e.Elts))))
-			f.learn(le("len("+id+")", n, 0))
-			f.learn(le(n, "len("+id+")", 0))
+		switch u := u.(type) {
+		case *types.Slice:
+			if !keyed {
+				n := constTerm(constant.MakeInt64(int64(len(e.Elts))))
+				f.learn(le("len("+id+")", n, 0))
+				f.learn(le(n, "len("+id+")", 0))
+			} else if maxLen, _ := sliceLitLen(f.info, e); int64(len(e.Elts)) < maxLen {
+				f.madeZero(u.Elem(), e.Pos())
+			}
+		case *types.Array:
+			if int64(len(e.Elts)) < u.Len() {
+				f.madeZero(u.Elem(), e.Pos())
+			}
 		}
 	}
 	return id
@@ -966,6 +1026,20 @@ func (f *fn) fillNested(typ types.Type, st *types.Struct, id term, pos token.Pos
 			f.made(fd.Type(), sub, pos)
 			f.fill(fd.Type(), fst, sub, pos, true)
 			f.fillNested(fd.Type(), fst, sub, pos)
+		} else if arr, ok := fd.Type().Underlying().(*types.Array); ok && arr.Len() > 0 {
+			f.madeZero(arr.Elem(), pos)
+		}
+	}
+}
+
+func (f *fn) fillNestedProvides(typ types.Type, st *types.Struct, id term, pos token.Pos) {
+	for i := range st.NumFields() {
+		fd := st.Field(i)
+		if fst, ok := fd.Type().Underlying().(*types.Struct); ok {
+			sub := id + "." + fd.Name()
+			f.madeProvides(fd.Type(), sub, pos)
+			f.fill(fd.Type(), fst, sub, pos, true)
+			f.fillNestedProvides(fd.Type(), fst, sub, pos)
 		}
 	}
 }
@@ -989,6 +1063,88 @@ func (f *fn) made(t types.Type, id term, pos token.Pos) {
 			if a = b.assert(a); cl.Verb == "provides" {
 				f.give(a, b.atoms(cl.If), pos)
 			}
+		}
+	}
+}
+
+func (f *fn) madeProvides(t types.Type, id term, pos token.Pos) {
+	op := f.op(t, "new")
+	if op == nil {
+		return
+	}
+	b := binding{{valuePH, id}}
+	for _, cl := range op.Clauses {
+		for _, a := range cl.A {
+			if a = b.assert(a); cl.Verb == "provides" {
+				f.give(a, b.atoms(cl.If), pos)
+			}
+		}
+	}
+}
+
+// madeReqTop checks only the requires clauses of //pact:on new for t itself.
+func (f *fn) madeReqTop(t types.Type, id term, pos token.Pos) {
+	op := f.newReq(t)
+	if op == nil {
+		return
+	}
+	if id == "" {
+		id = f.fresh(pos, 0, f.checker.str(t))
+	}
+	b := binding{{valuePH, id}}
+	for _, cl := range op.Clauses {
+		for _, a := range cl.A {
+			if a = b.assert(a); cl.Verb == "requires" {
+				f.take(a, pos, "making a "+f.checker.str(t)+" requires")
+			}
+		}
+	}
+}
+
+// madeZero checks //pact:on new requires recursively for constructing a zero
+// value of t (including struct fields and non-empty array elements).
+func (f *fn) madeZero(t types.Type, pos token.Pos) {
+	if !f.hasAnyNewReq || t == nil {
+		return
+	}
+	f.madeZeroWalk(t, pos, map[*types.Named]bool{})
+}
+
+func (f *fn) madeZeroWalk(t types.Type, pos token.Pos, seen map[*types.Named]bool) {
+	if t == nil {
+		return
+	}
+	f.madeReqTop(t, "", pos)
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if seen[n] {
+			return
+		}
+		seen[n] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for fd := range u.Fields() {
+			f.madeZeroWalk(fd.Type(), pos, seen)
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			f.madeZeroWalk(u.Elem(), pos, seen)
+		}
+	}
+}
+
+func (f *fn) checkZeroTypeParams(fn *types.Func, instIdent *ast.Ident, pos token.Pos) {
+	if !f.hasAnyNewReq || fn == nil {
+		return
+	}
+	mask := f.checker.zeroTypeParamMask(fn)
+	if mask == 0 {
+		return
+	}
+	for i, a := range f.checker.instTypeArgs(fn, instIdent) {
+		if i < 64 && mask&(1<<i) != 0 {
+			f.madeZero(a, pos)
 		}
 	}
 }

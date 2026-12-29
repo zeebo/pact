@@ -247,6 +247,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	}
 
 	fun, _ := callee.(*types.Func)
+	f.checkZeroTypeParams(calleeFunc(f.info, e), funcIdent(called(f.info, e)), e.Pos())
 	sig, _ := under(f.info.TypeOf(e.Fun)).(*types.Signature)
 	if sig == nil { // a type parameter whose types are all functions
 		f.mayPanic(e.Pos(), src(e.Fun))
@@ -662,6 +663,15 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	from := f.info.TypeOf(e.Args[0])
 	f.channelType(e.Pos(), from, to)
+	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
+		f.madeReqTop(to, t, e.Pos())
+	} else if pTo, ok := under(to).(*types.Pointer); ok && f.newReq(pTo.Elem()) != nil {
+		if !f.info.Types[e.Args[0]].IsNil() && (t == "" || !f.st.entails(eq(t, "nil"))) {
+			if pFrom, ok := under(from).(*types.Pointer); !ok || typeKey(pFrom.Elem()) != typeKey(pTo.Elem()) {
+				f.madeReqTop(pTo.Elem(), t, e.Pos())
+			}
+		}
+	}
 	_, tp1 := types.Unalias(to).(*types.TypeParam)
 	_, tp2 := types.Unalias(from).(*types.TypeParam)
 	if tp1 || tp2 {
@@ -804,7 +814,13 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			return "len(" + ops[0] + ")"
 		}
 	case "append":
-		for _, a := range e.Args[1:] {
+		var elem types.Type
+		if len(e.Args) >= 1 {
+			if sl, ok := under(f.info.TypeOf(e.Args[0])).(*types.Slice); ok {
+				elem = sl.Elem()
+			}
+		}
+		for i, a := range e.Args[1:] {
 			if e.Ellipsis.IsValid() {
 				if sl, ok := under(f.info.TypeOf(a)).(*types.Slice); ok {
 					if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
@@ -815,6 +831,11 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 				continue
 			}
 			t := f.info.TypeOf(a)
+			var op term
+			if i+1 < len(ops) {
+				op = ops[i+1]
+			}
+			f.implicitNew(a, elem, op)
 			f.copied(a, t)
 			f.copiedExprDefs(a, t)
 		}
@@ -835,6 +856,9 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			if sl, ok := under(f.info.TypeOf(e.Args[0])).(*types.Slice); ok {
 				if ct := f.hasConst(sl.Elem()); ct != nil {
 					f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
+				}
+				if f.hasNewReq(sl.Elem()) && (len(ops) == 0 || ops[0] == "" || !f.st.entails(eq("len("+ops[0]+")", zero))) {
+					f.madeZero(sl.Elem(), e.Pos())
 				}
 			}
 		}
@@ -922,6 +946,8 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			if st, ok := t.Underlying().(*types.Struct); ok {
 				f.fill(t, st, id, e.Pos(), true)
 				f.fillNested(t, st, id, e.Pos())
+			} else if arr, ok := t.Underlying().(*types.Array); ok && arr.Len() > 0 {
+				f.madeZero(arr.Elem(), e.Pos())
 			}
 		} else {
 			f.copied(e.Args[0], t)
@@ -959,9 +985,22 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 		id := f.fresh(e.Pos(), 0, src(e))
 		f.learn(ne(id, "nil"))
-		if _, ok := under(f.info.TypeOf(e)).(*types.Slice); ok && len(ops) > 1 && ops[1] != "" {
-			f.learn(le("len("+id+")", ops[1], 0))
-			f.learn(le(ops[1], "len("+id+")", 0))
+		if sl, ok := under(f.info.TypeOf(e)).(*types.Slice); ok {
+			if f.hasNewReq(sl.Elem()) {
+				capArg := ""
+				if len(ops) >= 3 {
+					capArg = ops[2]
+				} else if len(ops) >= 2 {
+					capArg = ops[1]
+				}
+				if capArg == "" || !f.st.entails(eq(capArg, zero)) {
+					f.madeZero(sl.Elem(), e.Pos())
+				}
+			}
+			if len(ops) > 1 && ops[1] != "" {
+				f.learn(le("len("+id+")", ops[1], 0))
+				f.learn(le(ops[1], "len("+id+")", 0))
+			}
 		}
 		return id
 	case "close":
@@ -977,6 +1016,12 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 	case "delete":
 		if m, ok := under(f.info.TypeOf(e.Args[0])).(*types.Map); !ok || !hashable(m.Key()) {
 			f.mayPanic(e.Pos(), "hashing an interface key")
+		} else if len(e.Args) >= 2 {
+			var op term
+			if len(ops) >= 2 {
+				op = ops[1]
+			}
+			f.implicitNew(e.Args[1], m.Key(), op)
 		}
 	case "panic":
 		f.mayPanic(e.Pos(), "this call to panic")
