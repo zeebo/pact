@@ -193,9 +193,20 @@ func (c *checker) collectBodyDecls() {
 		markDone(d)
 		if d.verb == "invariant" {
 			c.errorf(d.pos, "invariant inside a function must be on a single-variable var, := declaration, or for loop")
+		} else if d.verb == "nopanic" && d.assume {
+			c.errorf(d.pos, "//pact:assume nopanic inside a function must be on a statement, block, or function literal")
 		} else {
 			c.errorf(d.pos, "//pact:%s inside a function must be on a function literal", d.verb)
 		}
+	}
+
+	attachNoPanicSpan := func(from, to token.Pos, d directive) {
+		markDone(d)
+		if strings.TrimSpace(d.text) != "" {
+			c.errorf(d.pos, "nopanic takes nothing after it")
+			return
+		}
+		c.noPanicSpans = append(c.noPanicSpans, [2]token.Pos{from, to})
 	}
 
 	loopStmt := func(s ast.Stmt) ast.Stmt {
@@ -291,6 +302,10 @@ func (c *checker) collectBodyDecls() {
 			return
 		}
 		if v == nil || lit == nil {
+			if d.verb == "nopanic" && d.assume {
+				attachNoPanicSpan(spec.Pos(), spec.End(), d)
+				return
+			}
 			badPos(d)
 			return
 		}
@@ -315,6 +330,10 @@ func (c *checker) collectBodyDecls() {
 			return
 		}
 		if v == nil || lit == nil {
+			if d.verb == "nopanic" && d.assume {
+				attachNoPanicSpan(s.Pos(), s.End(), d)
+				return
+			}
 			badPos(d)
 			return
 		}
@@ -359,6 +378,25 @@ func (c *checker) collectBodyDecls() {
 		}
 	}
 
+	inlineLits := map[*ast.FuncLit]bool{}
+	for _, file := range c.files {
+		goCalls := map[*ast.CallExpr]bool{}
+		ast.Inspect(file, func(n ast.Node) bool {
+			if g, ok := n.(*ast.GoStmt); ok {
+				goCalls[g.Call] = true
+			}
+			return true
+		})
+		ast.Inspect(file, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && !goCalls[call] {
+				if lit, ok := ast.Unparen(call.Fun).(*ast.FuncLit); ok {
+					inlineLits[lit] = true
+				}
+			}
+			return true
+		})
+	}
+
 	for _, file := range c.files {
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch n := n.(type) {
@@ -385,7 +423,7 @@ func (c *checker) collectBodyDecls() {
 				}
 				for idx := lo; idx < hi; idx++ {
 					d := bodyDirs[idx]
-					if handled[d.pos] || d.verb == "invariant" {
+					if handled[d.pos] || d.verb == "invariant" || (inlineLits[n] && d.verb == "nopanic" && d.assume) {
 						continue
 					}
 					attachLitDir(n, d)

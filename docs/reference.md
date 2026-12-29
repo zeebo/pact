@@ -453,6 +453,13 @@ calls to anything that isn't `nopanic`.
 `pact.AbortOnPanic(f)` calls `f` and is always `nopanic`, because it ends the
 process if `f` panics.
 
+Inside a function body, `//pact:assume nopanic` can be placed directly above
+(or on the same line as) any statement or block (`{ ... }`, `if`, `for`,
+`switch`, `select`, assignment, call, `defer`, etc.) to assume that operations
+within that statement or block do not panic. Other checks (locks, `must`
+tokens, `confined`, invariants, `requires`) still apply inside the span, and
+the assumption is reported by `pact.Audit` (`-audit`).
+
 ### `noreturn`
 
 `//pact:assume noreturn`

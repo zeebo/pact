@@ -262,6 +262,7 @@ type checker struct {
 	mapInvariants    map[string][]Invariant       // by map typeKey
 	varInvariants    map[*types.Var][]Invariant   // by local variable
 	loopInvs         map[ast.Stmt][]directive     // //pact:invariant on for/range loops
+	noPanicSpans     [][2]token.Pos               // //pact:assume nopanic on statements or blocks
 	litDirs          map[*ast.FuncLit][]directive // contract directives attached to a function literal
 	litVar           map[*ast.FuncLit]*types.Var  // local variable declared with v := func(...) or var v = func(...)
 	zeroUnsafeElem   map[string]bool              // slice typeKeys whose element zero value breaks an invariant
@@ -1694,7 +1695,7 @@ func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract, needLocalBodie
 	}
 	var exprPanics func(e ast.Expr) (panics, stops bool)
 	exprPanics = func(e ast.Expr) (bool, bool) {
-		if e == nil {
+		if e == nil || c.posInNoPanicSpan(e.Pos()) {
 			return false, false
 		}
 		switch x := ast.Unparen(e).(type) {
@@ -1785,6 +1786,9 @@ func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract, needLocalBodie
 	var stmtListPanics func(list []ast.Stmt) bool
 	stmtListPanics = func(list []ast.Stmt) bool {
 		for _, s := range list {
+			if c.posInNoPanicSpan(s.Pos()) {
+				continue
+			}
 			switch s := s.(type) {
 			case *ast.EmptyStmt:
 			case *ast.ExprStmt:

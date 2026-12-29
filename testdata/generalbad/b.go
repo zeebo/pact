@@ -3055,3 +3055,42 @@ func badConfinedSelectTypeSwitchDefer(s *badConfinedStore, it *badConfinedIter, 
 	}
 	return nil
 }
+
+// Unsafe pointer cast from possibly-nil pointer must still report nil deref.
+//pact:nopanic
+func badUnsafePtrNilDeref(p *int) int {
+	q := (*int)(unsafe.Pointer(p))
+	return *q // want "badUnsafePtrNilDeref is nopanic, but q being nil may panic"
+}
+
+// Statement/block //pact:assume nopanic: scope, non-assumed rejection, and misplaced.
+
+func badMayPanicHelper() int { panic("boom") }
+
+//pact:nopanic
+func badAssumeNoPanicScope(s *badConfinedStore) {
+	//pact:assume nopanic
+	{
+		_ = badMayPanicHelper()
+		_ = s.mu.m["a"] // want "reading s.mu.m needs read Own.s.mu."
+		// Non-inlined closure inside an assumed-nopanic block is not silenced.
+		//pact:nopanic
+		cb := func() {
+			_ = badMayPanicHelper() // want "cb is nopanic, but badMayPanicHelper may panic"
+		}
+		cb()
+	}
+	// Panics outside the assumed block are still reported.
+	_ = badMayPanicHelper() // want "badAssumeNoPanicScope is nopanic, but badMayPanicHelper may panic"
+
+	// Non-assumed //pact:nopanic on a statement is still rejected.
+	//pact:nopanic // want "//pact:nopanic inside a function must be on a function literal"
+	_ = badMayPanicHelper() // want "badAssumeNoPanicScope is nopanic, but badMayPanicHelper may panic"
+
+	// Extra arguments rejected.
+	//pact:assume nopanic extra // want "nopanic takes nothing after it"
+	_ = badMayPanicHelper() // want "badAssumeNoPanicScope is nopanic, but badMayPanicHelper may panic"
+
+	// Trailing //pact:assume nopanic with no statement after it.
+	//pact:assume nopanic // want "//pact:assume nopanic inside a function must be on a statement, block, or function literal"
+}

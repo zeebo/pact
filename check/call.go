@@ -1247,15 +1247,25 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	}
 	if toB, ok := under(to).(*types.Basic); ok && toB.Kind() == types.UnsafePointer {
 		f.escapeFresh(t)
-		if len(f.st.tethersOf(t)) > 0 {
+		hasTeth := len(f.st.tethersOf(t)) > 0
+		nonNil := isPtr(from) && t != "" && f.st.entails(ne(t, "nil"))
+		if hasTeth || nonNil {
 			id := f.fresh(e.Lparen, 0, src(e))
+			if nonNil {
+				f.learn(ne(id, "nil"))
+			}
 			f.propagateTethers(id, t)
 			return id
 		}
 	}
 	if fromB, ok := under(from).(*types.Basic); ok && fromB.Kind() == types.UnsafePointer {
-		if len(f.st.tethersOf(t)) > 0 {
+		hasTeth := len(f.st.tethersOf(t)) > 0
+		nonNil := isPtr(to) && t != "" && f.st.entails(ne(t, "nil"))
+		if hasTeth || nonNil {
 			id := f.fresh(e.Lparen, 0, src(e))
+			if nonNil {
+				f.learn(ne(id, "nil"))
+			}
 			f.propagateTethers(id, t)
 			return id
 		}

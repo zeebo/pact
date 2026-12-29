@@ -3276,3 +3276,57 @@ func useConfinedTypeSwitchAndDefer(s *confinedStore, it *confinedIter, cond bool
 	}
 	return out
 }
+
+// Preserving != nil across pointer <-> unsafe.Pointer casts (e.g. timeutil.Now).
+
+type unsafeTimeLayout struct {
+	wall uint64
+	ext  int64
+	loc  *int
+}
+
+func inferredNoPanicUnsafePtrCast() int64 {
+	var t unsafeTimeLayout
+	x := (*unsafeTimeLayout)(unsafe.Pointer(&t))
+	x.loc = nil
+	return x.ext
+}
+
+//pact:nopanic
+func callInferredNoPanicUnsafePtrCast() int64 {
+	return inferredNoPanicUnsafePtrCast()
+}
+
+// Statement- and block-level //pact:assume nopanic.
+
+func unknownMayPanic() int { panic("boom") }
+
+//pact:requires mu != nil
+//pact:nopanic
+func assumeNoPanicStmtAndBlock(mu *sync.Mutex, p *int, xs []int) int {
+	mu.Lock()
+	//pact:assume nopanic
+	v := unknownMayPanic()
+	v += unknownMayPanic() //pact:assume nopanic
+	//pact:assume nopanic
+	{
+		v += *p
+		v += xs[10]
+	}
+	//pact:assume nopanic
+	if v > 0 {
+		v += unknownMayPanic()
+	}
+	mu.Unlock()
+	return v
+}
+
+func inferredNoPanicWithAssumeStmt() int {
+	//pact:assume nopanic
+	return unknownMayPanic()
+}
+
+//pact:nopanic
+func callInferredNoPanicWithAssumeStmt() int {
+	return inferredNoPanicWithAssumeStmt()
+}

@@ -3516,6 +3516,24 @@ func alwaysRecovers(info *types.Info, body *ast.BlockStmt) bool {
 	return false
 }
 
+func (c *checker) posInNoPanicSpan(pos token.Pos) bool {
+	for _, sp := range c.noPanicSpans {
+		if pos >= sp[0] && pos < sp[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fn) inNoPanicSpan(pos token.Pos) bool {
+	for _, sp := range f.noPanicSpans {
+		if pos >= sp[0] && pos < sp[1] && sp[0] >= f.node.Pos() && sp[1] <= f.node.End() {
+			return true
+		}
+	}
+	return false
+}
+
 // mayPanic checks the path on which the operation at pos panics.
 func (f *fn) mayPanic(pos token.Pos, why string) {
 	f.mayPanicKind(pos, why, true, false)
@@ -3523,6 +3541,9 @@ func (f *fn) mayPanic(pos token.Pos, why string) {
 
 func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 	if f.st.dead() {
+		return
+	}
+	if !exits && f.inNoPanicSpan(pos) {
 		return
 	}
 	if f.probe {
@@ -3923,6 +3944,11 @@ func (c *checker) relevant(root ast.Node) bool {
 	}
 	for lp := range c.loopInvs {
 		if lp.Pos() >= root.Pos() && lp.End() <= root.End() {
+			return true
+		}
+	}
+	for _, sp := range c.noPanicSpans {
+		if sp[0] >= root.Pos() && sp[1] <= root.End() {
 			return true
 		}
 	}
