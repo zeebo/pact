@@ -1166,3 +1166,50 @@ func badOneShotTwice() (OneShotBad, OneShotBad) {
 	//pact:assume OneShotTok()
 	return OneShotBad{n: 1}, OneShotBad{n: 2} // want "making a OneShotBad requires OneShotTok"
 }
+
+// ---- negative tests for embedded guarded/access-controlled structs ----
+
+//pact:permit EmbGuarded(mu sync.Mutex)
+
+//pact:on new provides EmbGuarded(v.mu)
+//pact:on read borrows read EmbGuarded(v.mu)
+//pact:on write borrows EmbGuarded(v.mu)
+type embHeader struct {
+	//pact:guards EmbGuarded(mu)
+	mu sync.Mutex
+	n  int
+}
+
+type embPadded struct {
+	embHeader
+	_ [64 - unsafe.Sizeof(embHeader{})]byte
+}
+
+// Function only names *embPadded (never embHeader) to verify relevant() does not skip it.
+func badEmbWriteNoLock(p *embPadded) {
+	p.n = 1 // want "writing p.n needs EmbGuarded"
+}
+
+func badEmbReadExplicitNoLock(p *embPadded) int {
+	return p.embHeader.n // want "reading p.embHeader.n needs read EmbGuarded"
+}
+
+func badEmbLocalNoLock() {
+	var p embPadded
+	_ = &p
+	p.n = 1 // want "writing p.n needs EmbGuarded"
+}
+
+type embMutableLeaf struct {
+	x int
+}
+
+type embConstOuter struct {
+	//pact:const
+	embMutableLeaf
+}
+
+//pact:fact EmbLeafFact(v int)
+
+//pact:requires EmbLeafFact(o.x) // want "field x can change; mark it //pact:const to mention it"
+func badEmbMutableLeafContract(o *embConstOuter) {}

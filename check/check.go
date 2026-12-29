@@ -255,6 +255,7 @@ type checker struct {
 	zeroTypeParams  map[*types.Func]uint64
 	hasAnyNewReq    bool
 	newReqCache     map[types.Type]bool
+	specialCache    map[types.Type]bool
 	auditMode       bool
 }
 
@@ -310,7 +311,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
 		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, neverClosed: map[*types.Var]bool{},
-		zeroTypeParams: map[*types.Func]uint64{}, newReqCache: map[types.Type]bool{},
+		zeroTypeParams: map[*types.Func]uint64{}, newReqCache: map[types.Type]bool{}, specialCache: map[types.Type]bool{},
 	}
 	at := pass.Files[0].Name.Pos()
 
@@ -1604,7 +1605,7 @@ func (c *checker) where(n *types.Named, v *types.Var, d directive) {
 		if _, ok := obj.(*types.Var); !ok {
 			return symbol{}, fmt.Errorf("unknown field %s", name)
 		}
-		t, typ, err := c.fieldPath(recvPH, ptr, idx)
+		t, typ, err := c.fieldPath(recvPH, ptr, idx, false)
 		return symbol{t: t, typ: typ}, err
 	}}
 	ne, err := parser.ParseExpr(name)
@@ -1786,6 +1787,52 @@ func (c *checker) hasNewReqWalk(t types.Type, seen map[*types.Named]bool) bool {
 		if u.Len() > 0 {
 			return c.hasNewReqWalk(u.Elem(), seen)
 		}
+	}
+	return false
+}
+
+func (c *checker) isSpecialType(t types.Type) bool {
+	if len(c.special) == 0 || t == nil {
+		return false
+	}
+	if c.special[typeKey(t)] {
+		return true
+	}
+	if res, ok := c.specialCache[t]; ok {
+		return res
+	}
+	res := c.isSpecialTypeWalk(t, map[types.Type]bool{})
+	c.specialCache[t] = res
+	return res
+}
+
+func (c *checker) isSpecialTypeWalk(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	if c.special[typeKey(t)] {
+		return true
+	}
+	if res, ok := c.specialCache[t]; ok {
+		return res
+	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	t = types.Unalias(t)
+	if p, ok := t.Underlying().(*types.Pointer); ok {
+		return c.isSpecialTypeWalk(p.Elem(), seen)
+	}
+	if st, ok := t.Underlying().(*types.Struct); ok {
+		for fd := range st.Fields() {
+			if c.isSpecialTypeWalk(fd.Type(), seen) {
+				return true
+			}
+		}
+	}
+	if arr, ok := t.Underlying().(*types.Array); ok {
+		return c.isSpecialTypeWalk(arr.Elem(), seen)
 	}
 	return false
 }

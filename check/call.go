@@ -63,12 +63,27 @@ func (f *fn) prepare(e *ast.CallExpr) []term {
 		switch {
 		case s == nil:
 		case s.Kind() == types.MethodVal:
-			recv = f.expr(x.X)
-			f.method(x, s, recv)
 			valToPtr := false
 			methodPtr := isPtr(s.Obj().(*types.Func).Signature().Recv().Type())
+			if len(s.Index()) == 1 && methodPtr && !isPtr(s.Recv()) {
+				if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
+					if fs := f.info.Selections[sel]; fs != nil && fs.Kind() == types.FieldVal {
+						recv = f.path(sel, fs, false, true)
+					} else {
+						recv = f.expr(x.X)
+					}
+				} else {
+					recv = f.expr(x.X)
+				}
+			} else {
+				recv = f.expr(x.X)
+			}
+			f.method(x, s, recv)
 			if len(s.Index()) > 1 { // promoted: find the embedded value
-				if t, embTyp, err := f.fieldPath(recv, s.Recv(), s.Index()[:len(s.Index())-1]); err == nil && recv != "" {
+				if recv == "" && !isPtr(s.Recv()) {
+					recv = f.addr(x.X)
+				}
+				if t, embTyp, err := f.fieldPath(recv, s.Recv(), s.Index()[:len(s.Index())-1], methodPtr); err == nil && recv != "" {
 					recv = t
 					valToPtr = methodPtr && !isPtr(embTyp)
 				} else {
@@ -176,11 +191,13 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
 		return
 	}
 	curTerm := x
+	behindPtr := false
 	idx := s.Index()
 	for i, k := range idx[:len(idx)-1] {
 		base := cur
 		p, ptr := cur.Underlying().(*types.Pointer)
 		if ptr {
+			behindPtr = true
 			base = p.Elem()
 			if i == 0 {
 				f.deref(arg, curTerm)
@@ -194,10 +211,11 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
 		}
 		fd := st.Field(k)
 		isConst := f.consts[fieldKey(base, fd)]
-		if ptr && !isConst && f.hasAccess(base) {
-			f.access(arg, curTerm, cur, arg.Pos(), ptrRecv)
+		if behindPtr && !isConst && f.hasAccess(base) {
+			f.access(arg, curTerm, types.NewPointer(base), arg.Pos(), ptrRecv)
 		}
-		if curTerm != "" && (isConst || !ptr) {
+		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
+		if curTerm != "" && (isConst || !behindPtr || isInlineStruct) {
 			curTerm += "." + fd.Name()
 		} else {
 			curTerm = ""

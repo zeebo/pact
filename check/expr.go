@@ -268,9 +268,9 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.learn(ne(id, "nil"))
 			return id
 		}
-		x := f.expr(e.X)
 		if s.Kind() == types.MethodVal {
 			fn := s.Obj().(*types.Func)
+			x := f.expr(e.X)
 			f.method(e, s, x)
 			f.funcValue(fn, e.Pos())
 			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
@@ -278,7 +278,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			f.learn(ne(id, "nil"))
 			return id
 		}
-		return f.path(e, s, x, false)
+		return f.path(e, s, false, false)
 
 	case *ast.IndexExpr:
 		if fn := f.funcRef(e.X); fn != nil && f.info.Instances[funcIdent(e.X)].TypeArgs != nil {
@@ -460,7 +460,7 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 		if s == nil {
 			return
 		}
-		f.path(x, s, f.expr(x.X), false)
+		f.path(x, s, false, true)
 		if key, base := f.lastField(s); key != "" {
 			switch {
 			case len(f.defsOf(key)) > 0:
@@ -1170,19 +1170,51 @@ func (f *fn) zeroFieldPos(pos token.Pos, i int, v *types.Var) term {
 
 // ---- memory ----
 
-// path follows a field selection from x, checking every pointer on the way.
-func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, x term, write bool) term {
-	typ := s.Recv()
+// flattenSelector collapses chained field selections through inline by-value
+// structs (e.g. shard.keyedMutexHeader.refs) into a single base expression and
+// selection index list, matching promoted field selections (shard.refs).
+func (f *fn) flattenSelector(e *ast.SelectorExpr, s *types.Selection) (base ast.Expr, recv types.Type, idx []int) {
+	base, recv = e.X, s.Recv()
+	idx = slices.Clone(s.Index())
+	for !isPtr(recv) {
+		inner, ok := ast.Unparen(base).(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		is := f.info.Selections[inner]
+		if is == nil || is.Kind() != types.FieldVal {
+			break
+		}
+		idx = append(slices.Clone(is.Index()), idx...)
+		base, recv = inner.X, is.Recv()
+	}
+	return base, recv, idx
+}
+
+// path follows a field selection from e, checking every pointer on the way.
+func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool) term {
+	baseExpr, recv, idx := f.flattenSelector(e, s)
+	return f.pathSteps(e, baseExpr, recv, idx, f.expr(baseExpr), write, addrOnly)
+}
+
+func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, idx []int, x term, write, addrOnly bool) term {
 	t := x
-	idx := s.Index()
-	private := f.isPrivate(e.X)
+	private := f.isPrivate(baseExpr)
+	behindPtr := false
+	if !isPtr(typ) && t == "" {
+		if a := f.addr(baseExpr); a != "" {
+			t = a
+			behindPtr = true
+		}
+	}
 	for i, k := range idx {
 		base := typ
 		p, ptr := typ.Underlying().(*types.Pointer)
 		if ptr {
+			behindPtr = true
 			base = p.Elem()
 			if i == 0 {
-				f.deref(e.X, t)
+				f.deref(baseExpr, t)
 			} else if t == "" || !f.st.entails(ne(t, "nil")) {
 				f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
 			}
@@ -1196,12 +1228,12 @@ func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, x term, write bool) t
 		key := fieldKey(base, fd)
 		isConst := f.consts[key]
 		last := i == len(idx)-1
-		if isConst && last && write && (ptr || !private) {
+		if isConst && last && write && (behindPtr || !private) {
 			f.report(e.Pos(), "%s is const, so it can only be set when the struct is built", src(e))
 		}
 		if !isConst && f.hasAccess(base) {
-			if ptr {
-				f.access(e, t, typ, e.Pos(), write)
+			if behindPtr {
+				f.access(e, t, types.NewPointer(base), e.Pos(), write)
 			} else if !private {
 				f.report(e.Pos(), "%s is part of an owned %s held by value; use a pointer so its owner can be tracked", src(e), f.checker.str(base))
 			}
@@ -1209,7 +1241,15 @@ func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, x term, write bool) t
 		if ptr {
 			private = false
 		}
-		if t != "" && (isConst || !ptr) {
+		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
+		if last && !addrOnly && behindPtr && isInlineStruct && f.hasAccess(fd.Type()) {
+			sub := ""
+			if t != "" {
+				sub = t + "." + fd.Name()
+			}
+			f.access(e, sub, types.NewPointer(fd.Type()), e.Pos(), write)
+		}
+		if t != "" && (isConst || !behindPtr || (isInlineStruct && (!last || addrOnly))) {
 			t += "." + fd.Name()
 		} else {
 			t = ""
@@ -1287,11 +1327,19 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
 	cur := s.Recv()
 	curTerm := x
+	behindPtr := false
+	if !isPtr(cur) && curTerm == "" {
+		if a := f.addr(e.X); a != "" {
+			curTerm = a
+			behindPtr = true
+		}
+	}
 	idx := s.Index()
 	for i, k := range idx[:len(idx)-1] {
 		base := cur
 		p, ptr := cur.Underlying().(*types.Pointer)
 		if ptr {
+			behindPtr = true
 			base = p.Elem()
 			if i == 0 {
 				f.deref(e.X, curTerm)
@@ -1305,10 +1353,11 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 		}
 		fd := st.Field(k)
 		isConst := f.consts[fieldKey(base, fd)]
-		if ptr && !isConst && f.hasAccess(base) {
-			f.access(e, curTerm, cur, e.Pos(), ptrRecv)
+		if behindPtr && !isConst && f.hasAccess(base) {
+			f.access(e, curTerm, types.NewPointer(base), e.Pos(), ptrRecv)
 		}
-		if curTerm != "" && (isConst || !ptr) {
+		_, isInlineStruct := fd.Type().Underlying().(*types.Struct)
+		if curTerm != "" && (isConst || !behindPtr || isInlineStruct) {
 			curTerm += "." + fd.Name()
 		} else {
 			curTerm = ""

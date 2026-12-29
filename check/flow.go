@@ -324,20 +324,39 @@ func (f *fn) addr(e ast.Expr) term {
 		return f.addrOf(v)
 	case *ast.SelectorExpr:
 		s := f.info.Selections[x]
-		if s == nil || s.Kind() != types.FieldVal || len(s.Index()) != 1 {
+		if s == nil || s.Kind() != types.FieldVal {
 			return ""
 		}
+		baseExpr, recv, idx := f.flattenSelector(x, s)
 		var base term
-		if !isPtr(s.Recv()) {
-			base = f.addr(x.X)
-		} else if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
+		if !isPtr(recv) {
+			base = f.addr(baseExpr)
+		} else if id, ok := ast.Unparen(baseExpr).(*ast.Ident); ok {
 			if v, ok := f.info.ObjectOf(id).(*types.Var); ok {
 				base = f.variable(v)
 			}
 		}
-		if base != "" {
-			return base + "." + x.Sel.Name
+		if base == "" {
+			return ""
 		}
+		t := base
+		cur := recv
+		for n, k := range idx {
+			if p, ok := cur.Underlying().(*types.Pointer); ok {
+				if n > 0 {
+					return ""
+				}
+				cur = p.Elem()
+			}
+			st, ok := cur.Underlying().(*types.Struct)
+			if !ok {
+				return ""
+			}
+			fd := st.Field(k)
+			t += "." + fd.Name()
+			cur = fd.Type()
+		}
+		return t
 	}
 	return ""
 }
@@ -1837,11 +1856,12 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	switch l := l.(type) {
 	case *ast.SelectorExpr:
 		if s := f.info.Selections[l]; s != nil {
-			base := f.expr(l.X)
-			tx := f.path(l, s, base, false)
+			baseExpr, recv, idx := f.flattenSelector(l, s)
+			base := f.expr(baseExpr)
+			tx := f.pathSteps(l, baseExpr, recv, idx, base, false, false)
 			ty := evalRHS()
 			f.arithTerms(op, l, tx, ty, opPos)
-			f.path(l, s, base, true)
+			f.pathSteps(l, baseExpr, recv, idx, base, true, false)
 		} else {
 			tx := f.expr(l)
 			ty := evalRHS()
@@ -1898,7 +1918,7 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	switch l := l.(type) {
 	case *ast.SelectorExpr:
 		if s := f.info.Selections[l]; s != nil {
-			f.path(l, s, f.expr(l.X), true)
+			f.path(l, s, true, false)
 		}
 	case *ast.IndexExpr:
 		x, i := f.expr(l.X), f.expr(l.Index)
@@ -2615,7 +2635,7 @@ func (c *checker) relevant(root ast.Node) bool {
 			}
 		}
 		if e, ok := n.(ast.Expr); ok {
-			if t := c.info.TypeOf(e); t != nil && (c.special[typeKey(t)] || (c.hasAnyNewReq && c.typeContainsNewReq(t))) {
+			if t := c.info.TypeOf(e); t != nil && (c.isSpecialType(t) || (c.hasAnyNewReq && c.typeContainsNewReq(t))) {
 				found = true
 			}
 		}

@@ -1243,3 +1243,46 @@ func newOneShot() OneShot {
 	//pact:assume BuildOnce()
 	return OneShot{n: 1}
 }
+
+// ---- embedded guarded/access-controlled structs ----
+
+type paddedTally struct {
+	tally
+	_ [64 - unsafe.Sizeof(tally{})]byte
+}
+
+func (p *paddedTally) incPromoted() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.n++
+}
+
+func (p *paddedTally) incExplicit() {
+	p.tally.mu.Lock()
+	defer p.tally.mu.Unlock()
+	p.tally.n++
+}
+
+//pact:borrows read Counted(p.mu)
+func (p *paddedTally) readPromoted() int {
+	return p.n
+}
+
+func (p *paddedTally) useReadPromoted() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.readPromoted()
+}
+
+func usePaddedTallyLocal() {
+	var p paddedTally
+	p.mu.Lock()
+	p.n++
+	p.mu.Unlock()
+	p.add()
+	p.tally.add()
+	u := &paddedTally{}
+	u.incPromoted()
+	u.incExplicit()
+	_ = u.useReadPromoted()
+}

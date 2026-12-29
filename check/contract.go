@@ -677,7 +677,7 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 		if !ok {
 			return s, fmt.Errorf("no field %s", types.ExprString(e))
 		}
-		t, tt, err := k.c.fieldPath(s.t, s.typ, idx)
+		t, tt, err := k.c.fieldPath(s.t, s.typ, idx, false)
 		if err != nil {
 			return s, err
 		}
@@ -688,11 +688,17 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 
 // fieldPath follows field indexes from t. Every field read through a pointer
 // must be const, or its value could change after the contract mentions it.
-func (c *checker) fieldPath(t term, typ types.Type, idx []int) (term, types.Type, error) {
-	for _, i := range idx {
+// Stepping through an inline by-value struct field inside a pointer only takes
+// a fixed offset; when addr is true (e.g. taking the address of an embedded
+// struct for a pointer-receiver method), the leaf inline struct also needs no
+// const mark.
+func (c *checker) fieldPath(t term, typ types.Type, idx []int, addr bool) (term, types.Type, error) {
+	behindPtr := false
+	for n, i := range idx {
 		base := typ
 		p, ptr := typ.Underlying().(*types.Pointer)
 		if ptr {
+			behindPtr = true
 			base = p.Elem()
 		}
 		st, ok := base.Underlying().(*types.Struct)
@@ -700,7 +706,9 @@ func (c *checker) fieldPath(t term, typ types.Type, idx []int) (term, types.Type
 			return "", nil, fmt.Errorf("not a struct")
 		}
 		f := st.Field(i)
-		if ptr && !c.consts[fieldKey(base, f)] {
+		_, isInlineStruct := f.Type().Underlying().(*types.Struct)
+		inlineStep := isInlineStruct && (addr || n < len(idx)-1)
+		if behindPtr && !inlineStep && !c.consts[fieldKey(base, f)] {
 			return "", nil, fmt.Errorf("field %s can change; mark it //pact:const to mention it", f.Name())
 		}
 		t, typ = t+"."+f.Name(), f.Type()
