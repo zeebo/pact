@@ -313,3 +313,108 @@ func badWriteUnderRLock(s *store.Store) {
 		t.Fatalf("unexpected second diagnostic: %v", res["user"].diags[1])
 	}
 }
+
+func TestCrossPackageConfined(t *testing.T) {
+	res := runPackages(t, []string{"store", "user"}, map[string]string{
+		"store": `package store
+
+import "sync"
+
+type Store struct {
+	//pact:guarded
+	Mu struct {
+		sync.RWMutex
+		//pact:confined
+		Items map[string]int
+	}
+}
+
+//pact:reads s.Mu
+//pact:confined read r to Own(s.Mu)
+func (s *Store) View() (r map[string]int) {
+	return s.Mu.Items
+}
+`,
+		"user": `package user
+
+import (
+	"maps"
+	"store"
+)
+
+func ok(s *store.Store, ext map[string]int) map[string]int {
+	func() {
+		s.Mu.Lock()
+		defer s.Mu.Unlock()
+		s.Mu.Items = maps.Clone(ext)
+		if s.Mu.Items != nil {
+			s.Mu.Items["k"] = 1
+		}
+	}()
+
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
+	v := s.View()
+	_ = v["k"]
+	return maps.Clone(v)
+}
+
+func bad(s *store.Store, ext map[string]int) map[string]int {
+	var v map[string]int
+	func() {
+		s.Mu.Lock()
+		defer s.Mu.Unlock()
+		s.Mu.Items = ext
+		v = s.View()
+		v["k"] = 2
+	}()
+	_ = v["k"]
+	return v
+}
+`,
+	})
+
+	if len(res["store"].diags) != 0 {
+		t.Fatalf("unexpected store diagnostics: %v", res["store"].diags)
+	}
+	if len(res["user"].diags) != 4 {
+		t.Fatalf("expected 4 diagnostics in user, got %v", res["user"].diags)
+	}
+	wants := []string{
+		"may alias it outside its guard",
+		"read-only confined view",
+		"reading through v needs read Own(s.Mu)",
+		"returning v would escape its guard Own(s.Mu)",
+	}
+	for i, w := range wants {
+		if !strings.Contains(res["user"].diags[i].Message, w) {
+			t.Fatalf("diag[%d] = %q, want substring %q", i, res["user"].diags[i].Message, w)
+		}
+	}
+}
+
+func TestReachableExportPkgsPolymorphicGenerics(t *testing.T) {
+	res := runPackages(t, []string{"poly"}, map[string]string{
+		"poly": `package poly
+
+type Maybe[T any] struct {
+	v  T
+	ok bool
+}
+
+func (m Maybe[T]) Or(other Maybe[T]) Maybe[T] {
+	if m.ok {
+		return m
+	}
+	return other
+}
+
+func Some[T any](v T) Maybe[T] {
+	return Maybe[T]{v: v, ok: true}
+}
+`,
+	})
+	if len(res["poly"].diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %v", res["poly"].diags)
+	}
+}

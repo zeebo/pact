@@ -2932,3 +2932,199 @@ func useGuardedCustomLock() {
 	g.mu.n++
 	g.mu.Release()
 }
+
+// //pact:confined on map, slice, and pointer fields and borrowed return views.
+
+type confinedNode struct {
+	v int
+}
+
+//pact:nopanic
+//pact:noescape n
+//pact:never write(n)
+func (n *confinedNode) Get() int {
+	if n == nil {
+		return 0
+	}
+	return n.v
+}
+
+//pact:nopanic
+//pact:noescape n
+func (n *confinedNode) Set(v int) {
+	if n != nil {
+		n.v = v
+	}
+}
+
+func (n confinedNode) CopyGet() int { return n.v }
+
+type confinedStore struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		//pact:confined
+		m map[string]int
+		//pact:confined
+		items []int
+		//pact:confined
+		buf []byte
+		//pact:confined
+		node *confinedNode
+	}
+}
+
+//pact:noescape m
+//pact:never write(m)
+func readConfinedMapHelper(m map[string]int) int {
+	return len(m) + m["a"]
+}
+
+//pact:noescape m
+func writeConfinedMapHelper(m map[string]int) {
+	m["a"] = 1
+}
+
+//pact:nopanic
+//pact:requires s != nil
+//pact:reads s.mu
+//pact:confined read r to Own(s.mu)
+func (s *confinedStore) mapView() (r map[string]int) {
+	return s.mu.m
+}
+
+func useConfinedMap(ext map[string]int) map[string]int {
+	initMap := make(map[string]int)
+	initMap["a"] = 1
+	s := &confinedStore{
+		mu: struct {
+			sync.RWMutex
+			m     map[string]int
+			items []int
+			buf   []byte
+			node  *confinedNode
+		}{m: initMap},
+	}
+
+	s.mu.RLock()
+	_ = initMap["a"] // initMap is tethered to Own(s.mu), which is held via RLock
+	_ = s.mu.m["a"]
+	_, _ = s.mu.m["b"]
+	_ = len(s.mu.m)
+	for k, v := range s.mu.m {
+		_, _ = k, v
+	}
+	_ = maps.Equal(s.mu.m, ext)
+	_ = readConfinedMapHelper(s.mu.m)
+	view := s.mapView()
+	_ = view["a"]
+	snap := maps.Clone(s.mu.m)
+	s.mu.RUnlock()
+
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.mu.m == nil {
+			s.mu.m = make(map[string]int)
+		}
+		s.mu.m["c"] = 3
+		s.mu.m["c"]++
+		delete(s.mu.m, "b")
+		clear(s.mu.m)
+		maps.Copy(s.mu.m, ext)
+		writeConfinedMapHelper(s.mu.m)
+		s.mu.m = maps.Clone(ext)
+		fresh := map[string]int{"x": 1}
+		s.mu.m = fresh
+		fresh["y"] = 2 // fresh is now tethered to Own(s.mu), still held
+		s.mu.m = nil
+	}()
+
+	return snap
+}
+
+func useConfinedSliceAndPtr(n int, str string) ([]int, string) {
+	s := &confinedStore{}
+
+	var built []int
+	for i := range n {
+		built = append(built, i)
+	}
+
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.mu.items = built
+		s.mu.items = append(s.mu.items, 99)
+		items := s.mu.items
+		items = append(items, 100)
+		s.mu.items = items
+		s.mu.items = s.mu.items[:1]
+		s.mu.items = slices.Delete(s.mu.items, 0, 0)
+		slices.Sort(s.mu.items)
+		p := &s.mu.items[0]
+		*p = 42
+		s.mu.buf = []byte(str)
+		s.mu.node = &confinedNode{v: 1}
+		s.mu.node.v = 2
+		s.mu.node.Set(3)
+		fp := &s.mu.node.v
+		*fp = 4
+		s.mu.node = new(confinedNode)
+	}()
+
+	var copied []int
+	var text string
+	func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		sub := s.mu.items[0:1]
+		_ = sub[0]
+		for _, v := range sub {
+			_ = v
+		}
+		copied = append([]int(nil), s.mu.items...)
+		_ = slices.Clone(s.mu.items)
+		text = string(s.mu.buf)
+		_ = s.mu.node.v
+		_ = s.mu.node.Get()
+		_ = s.mu.node.CopyGet()
+	}()
+
+	return copied, text
+}
+
+// Borrowed iterator view using //pact:confined read r to IterValid(it).
+
+//pact:permit IterValid(it *confinedIter)
+type confinedIter struct {
+	key []byte
+}
+
+//pact:assume provides IterValid(it) if ok
+func (it *confinedIter) First() (ok bool) { return true }
+
+//pact:borrows IterValid(it)
+//pact:confined read r to IterValid(it)
+func (it *confinedIter) Key() (r []byte) { return it.key }
+
+//pact:clears IterValid(it)
+//pact:assume provides IterValid(it) if ok
+func (it *confinedIter) Next() (ok bool) { return false }
+
+//pact:requires IterValid(it)
+func (it *confinedIter) Close() {
+	//pact:use IterValid(it)
+}
+
+func useConfinedIter(it *confinedIter) []byte {
+	var out []byte
+	for ok := it.First(); ok; ok = it.Next() {
+		k := it.Key()
+		if len(k) > 0 {
+			_ = k[0]
+			out = bytes.Clone(k)
+		}
+	}
+	return out
+}

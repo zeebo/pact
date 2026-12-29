@@ -76,24 +76,114 @@ type deferred struct {
 	noRec bool // function value evaluated at defer is known not to call recover()
 }
 
+const confinedLostTok = "‹confined›" // unmatchable sentinel when a tether's guard loses its identity
+
+// A tether binds a value's backing storage (map, slice, or pointer target)
+// to a token that must be held while reading or writing through it.
+type tether struct {
+	tok      tok    // guarding token (e.g. Own(s.mu) or IterValid(it))
+	field    string // confined field key if sourced from a struct field, or ""
+	owner    term   // owning struct term if sourced from a struct field, or ""
+	readOnly bool   // true if writes through this view are never allowed
+}
+
+func tetherKey(th tether) string {
+	r := "0"
+	if th.readOnly {
+		r = "1"
+	}
+	return th.tok.name + "\x01" + th.tok.args + "\x01" + th.field + "\x01" + th.owner + "\x01" + r
+}
+
+func addTetherTo(m map[term][]tether, k term, th tether) {
+	if k == "" || k == "nil" {
+		return
+	}
+	cur := m[k]
+	if slices.Contains(cur, th) {
+		return
+	}
+	next := append(slices.Clone(cur), th)
+	slices.SortFunc(next, func(a, b tether) int {
+		return strings.Compare(tetherKey(a), tetherKey(b))
+	})
+	m[k] = next
+}
+
 type state struct {
 	env    map[*types.Var]term // variables only this function's own code can change
 	toks   map[tok]hold
 	atoms  map[Atom]bool
 	defers [][]deferred // innermost inlined function last
-	th     *theory      // cache for atoms
+	tied   map[term][]tether
+	fresh  map[term]term // locally allocated, unescaped term -> root allocation id
+	th     *theory       // cache for atoms
 }
 
 func newState() *state {
-	return &state{env: map[*types.Var]term{}, toks: map[tok]hold{}, atoms: map[Atom]bool{}, defers: [][]deferred{nil}}
+	return &state{
+		env:    map[*types.Var]term{},
+		toks:   map[tok]hold{},
+		atoms:  map[Atom]bool{},
+		defers: [][]deferred{nil},
+		tied:   map[term][]tether{},
+		fresh:  map[term]term{},
+	}
 }
 
 func (s *state) clone() *state {
-	t := &state{env: maps.Clone(s.env), toks: maps.Clone(s.toks), atoms: maps.Clone(s.atoms), th: s.th}
+	t := &state{
+		env:   maps.Clone(s.env),
+		toks:  maps.Clone(s.toks),
+		atoms: maps.Clone(s.atoms),
+		tied:  maps.Clone(s.tied),
+		fresh: maps.Clone(s.fresh),
+		th:    s.th,
+	}
 	for _, d := range s.defers {
 		t.defers = append(t.defers, slices.Clone(d))
 	}
 	return t
+}
+
+func (s *state) tethersOf(t term) []tether {
+	if t == "" || len(s.tied) == 0 {
+		return nil
+	}
+	var out []tether
+	if ths := s.tied[t]; len(ths) > 0 {
+		out = append(out, ths...)
+	}
+	for k, ths := range s.tied {
+		if k != t && s.entails(eq(k, t)) {
+			for _, th := range ths {
+				if !slices.Contains(out, th) {
+					out = append(out, th)
+				}
+			}
+		}
+	}
+	if len(out) > 1 {
+		slices.SortFunc(out, func(a, b tether) int {
+			return strings.Compare(tetherKey(a), tetherKey(b))
+		})
+	}
+	return out
+}
+
+func (s *state) freshOf(t term) (term, bool) {
+	if t == "" || len(s.fresh) == 0 {
+		return "", false
+	}
+	if a, ok := s.fresh[t]; ok {
+		return a, true
+	}
+	for k, a := range s.fresh {
+		if k != t && s.entails(eq(k, t)) {
+			return a, true
+		}
+	}
+	return "", false
 }
 
 func (s *state) theory() *theory {
@@ -242,6 +332,16 @@ func (s *state) key() string {
 		}
 		fmt.Fprint(&b, "|")
 	}
+	for _, k := range slices.Sorted(maps.Keys(s.tied)) {
+		fmt.Fprint(&b, "T:", k, "=")
+		for _, th := range s.tied[k] {
+			fmt.Fprint(&b, tetherKey(th), ",")
+		}
+		fmt.Fprint(&b, ";")
+	}
+	for _, k := range slices.Sorted(maps.Keys(s.fresh)) {
+		fmt.Fprint(&b, "F:", k, "=", s.fresh[k], ";")
+	}
 	return b.String()
 }
 
@@ -284,6 +384,25 @@ func (s *state) rename(old, new string) {
 			d[i].when = d[i].when.replace(old, new)
 		}
 	}
+	if len(s.tied) > 0 {
+		tied := map[term][]tether{}
+		for k, ths := range s.tied {
+			nk := replaceInTerm(k, old, new)
+			for _, th := range ths {
+				th.tok.args = replaceJoined(th.tok.args, old, new)
+				th.owner = replaceInTerm(th.owner, old, new)
+				addTetherTo(tied, nk, th)
+			}
+		}
+		s.tied = tied
+	}
+	if len(s.fresh) > 0 {
+		fresh := map[term]term{}
+		for k, a := range s.fresh {
+			fresh[replaceInTerm(k, old, new)] = replaceInTerm(a, old, new)
+		}
+		s.fresh = fresh
+	}
 }
 
 func (s *state) allIDs() (out []string) {
@@ -320,6 +439,17 @@ func (s *state) allIDs() (out []string) {
 				add(d.when.B)
 			}
 		}
+	}
+	for k, ths := range s.tied {
+		add(k)
+		for _, th := range ths {
+			add(th.tok.args)
+			add(th.owner)
+		}
+	}
+	for k, a := range s.fresh {
+		add(k)
+		add(a)
 	}
 	return out
 }
@@ -929,6 +1059,129 @@ func (j *joiner) join(in []*state) *state {
 			}
 		}
 		out.defers = append(out.defers, ds)
+	}
+	// Tethers join by sound union: if a value may be tethered on any path,
+	// it stays tethered after the join.
+	rewriteTether := func(s *state, th tether) tether {
+		if bad(th.tok.args) {
+			parts := th.tok.terms()
+			lost := false
+			for i, p := range parts {
+				if !bad(p) {
+					continue
+				}
+				if al := alias(s, p); len(al) > 0 {
+					parts[i] = al[0]
+				} else {
+					lost = true
+					break
+				}
+			}
+			if lost {
+				th.tok = tok{name: confinedLostTok}
+				th.owner = ""
+			} else {
+				th.tok.args = strings.Join(parts, "\x00")
+			}
+		}
+		if bad(th.owner) {
+			if al := alias(s, th.owner); len(al) > 0 {
+				th.owner = al[0]
+			} else {
+				th.owner = ""
+			}
+		}
+		return th
+	}
+	for _, v := range slices.SortedFunc(maps.Keys(out.env), byPos) {
+		outTerm := out.env[v]
+		for _, s := range pre {
+			for _, th := range s.tethersOf(s.env[v]) {
+				addTetherTo(out.tied, outTerm, rewriteTether(s, th))
+			}
+		}
+	}
+	for _, s := range pre {
+		for k, ths := range s.tied {
+			if !bad(k) {
+				for _, th := range ths {
+					addTetherTo(out.tied, k, rewriteTether(s, th))
+				}
+			}
+		}
+	}
+	// Freshness joins conservatively by intersection (nil is compatible with fresh).
+	for _, v := range slices.SortedFunc(maps.Keys(out.env), byPos) {
+		outTerm := out.env[v]
+		if outTerm == "" || outTerm == "nil" {
+			continue
+		}
+		allFresh := true
+		anyNonNil := false
+		sameAlloc := true
+		var alloc0 term
+		allocs := make([]term, len(pre))
+		for i, s := range pre {
+			vt := s.env[v]
+			if vt == "nil" || (vt != "" && s.entails(eq(vt, "nil"))) {
+				continue
+			}
+			a, ok := s.freshOf(vt)
+			if !ok {
+				allFresh = false
+				break
+			}
+			anyNonNil = true
+			allocs[i] = a
+			if alloc0 == "" {
+				alloc0 = a
+			} else if a != alloc0 {
+				sameAlloc = false
+			}
+		}
+		if !allFresh || !anyNonNil {
+			continue
+		}
+		if sameAlloc && !bad(alloc0) {
+			out.fresh[outTerm] = alloc0
+		} else {
+			aliased := false
+			for _, v2 := range slices.SortedFunc(maps.Keys(out.env), byPos) {
+				if v2 == v {
+					continue
+				}
+				for i, s := range pre {
+					if allocs[i] == "" {
+						continue
+					}
+					if a2, ok := s.freshOf(s.env[v2]); ok && a2 == allocs[i] {
+						aliased = true
+						break
+					}
+				}
+				if aliased {
+					break
+				}
+			}
+			if !aliased {
+				out.fresh[outTerm] = outTerm
+			}
+		}
+	}
+	for k, a0 := range pre[0].fresh {
+		if bad(k) || bad(a0) {
+			continue
+		}
+		all := true
+		for _, s := range pre[1:] {
+			if a, ok := s.freshOf(k); !ok || a != a0 {
+				all = false
+				break
+			}
+		}
+		if all {
+			out.fresh[k] = a0
+		}
 	}
 	return out
 }

@@ -1544,7 +1544,7 @@ func (f *fn) start(body *ast.BlockStmt, given []Assert, args []term) {
 	}
 	alts := 0
 	for _, cl := range f.contract.Clauses {
-		if cl.Verb == "provides" || cl.Verb == "always" || cl.Verb == "clears" {
+		if cl.Verb != "requires" && cl.Verb != "borrows" {
 			continue
 		}
 		cond := f.bind.atoms(cl.If)
@@ -2327,6 +2327,9 @@ func (f *fn) rangeOperand(e ast.Expr, b *cfg.Block) {
 		}
 		f.st.env[v] = t
 		if typ := f.info.TypeOf(r.X); typ != nil {
+			if _, isMap := typ.Underlying().(*types.Map); isMap {
+				f.checkTetherAccess(r.X, t, r.Pos(), false)
+			}
 			var idxTyp types.Type
 			switch u := typ.Underlying().(type) {
 			case *types.Slice, *types.Array:
@@ -2429,6 +2432,9 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 	switch t := typ.Underlying().(type) {
 	case *types.Slice:
 		srcKeyTyp, srcValTyp = types.Typ[types.Int], t.Elem()
+		if s.Value != nil && !isBlank(s.Value) {
+			f.checkTetherAccess(s.X, x, s.Pos(), false)
+		}
 		if x != "" {
 			stepIdx("len("+x+")", true)
 		}
@@ -2455,6 +2461,7 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 			f.giveStructInvariants(t.Elem(), value, s.Pos())
 		}
 	case *types.Map:
+		f.checkTetherAccess(s.X, x, s.Pos(), false)
 		srcKeyTyp, srcValTyp = t.Key(), t.Elem()
 		needMap := f.hasMapInvariants(typ)
 		if needMap || (s.Key != nil && !isBlank(s.Key) && len(f.structInvariants[typeKey(t.Key())]) > 0) {
@@ -2487,6 +2494,7 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 			srcKeyTyp, srcValTyp = types.Typ[types.Int], arr.Elem()
 		}
 		if s.Value != nil {
+			f.checkTetherAccess(s.X, x, s.Pos(), false)
 			f.mayPanic(s.X.Pos(), "ranging over an array pointer that may be nil")
 		}
 	case *types.Chan:
@@ -2514,6 +2522,7 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 			f.report(s.Value.Pos(), "a %s must never be copied", f.checker.str(valCopyTyp))
 		}
 		f.copiedDefs(s.Value.Pos(), valCopyTyp)
+		f.copiedConfined(s.Value.Pos(), valCopyTyp)
 		if !isBlank(s.Value) && srcValTyp != nil {
 			value = f.coerceType(value, s.Value.Pos(), 1, srcValTyp, f.info.TypeOf(s.Value), nil)
 		}
@@ -2600,6 +2609,7 @@ func (f *fn) stmt(n ast.Node) {
 		ch := f.expr(n.Chan)
 		ct := f.info.TypeOf(n.Chan)
 		v := f.named(f.coerce(f.expr(n.Value), n.Value, elemOf(ct)), n.Value, 0)
+		f.checkTetherEscape("sending "+src(n.Value)+" on "+src(n.Chan), v, n.Pos())
 		if op := f.op(ct, "send"); op != nil {
 			b := binding{{valuePH, v}, {chanPH, f.named(ch, n.Chan, 1)}}
 			for _, cl := range op.Clauses {
@@ -2808,6 +2818,7 @@ func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 			if isBlank(lhs[i]) {
 				f.copied(r, f.info.TypeOf(r))
 				f.copiedDefs(r.Pos(), f.info.TypeOf(r))
+				f.copiedConfined(r.Pos(), f.info.TypeOf(r))
 			} else {
 				t = f.coerce(t, r, f.info.TypeOf(lhs[i]))
 			}
@@ -2823,7 +2834,7 @@ func (f *fn) assignAll(lhs, rhs []ast.Expr, pos token.Pos) {
 			}
 			ul := ast.Unparen(l)
 			if _, ok := ul.(*ast.Ident); !ok {
-				f.evalAssignTarget(ul, vals[i])
+				f.evalAssignTarget(ul, vals[i], from[i])
 			}
 		}
 		for i, l := range lhs {
@@ -2896,10 +2907,12 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 		if f.midExprMut != mi {
 			x = ""
 		}
+		f.checkTetherAccess(l.X, x, l.Pos(), true)
 		f.indexPanics(l, x, i, true)
 		xt := f.info.TypeOf(l.X)
 		if m, ok := under(xt).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
+			f.checkTetherEscape("storing key "+src(l.Index)+" in "+src(l.X), i, l.Index.Pos())
 		}
 		if _, isArr := under(xt).(*types.Array); isArr {
 			if o, ok := f.invariantOnPath(l.X); ok {
@@ -2929,6 +2942,7 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	case *ast.StarExpr:
 		x := f.expr(l.X)
 		f.deref(l.X, x)
+		f.checkTetherAccess(l.X, x, l.Pos(), true)
 		f.access(l.X, x, f.info.TypeOf(l.X), l.Pos(), false)
 		ty := evalRHS()
 		f.arithTerms(op, l, "", ty, opPos)
@@ -2945,14 +2959,23 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 	f.commitAssignTarget(l, pos)
 }
 
-func (f *fn) evalAssignTarget(l ast.Expr, t term) {
+func (f *fn) evalAssignTarget(l ast.Expr, t term, from ast.Expr) {
 	switch l := l.(type) {
 	case *ast.SelectorExpr:
 		if s := f.info.Selections[l]; s != nil {
-			f.path(l, s, true, false)
-			if key, _, _, _, _ := f.lastFieldExpr(l, s); key != "" {
+			_, owner, _ := f.pathFull(l, s, true, false)
+			if key, baseKey, _, _, _ := f.lastFieldExpr(l, s); key != "" {
 				f.checkFieldInvariants(key, t, l.Pos(), src(l))
+				if f.confined[key] {
+					f.checkConfinedStore(src(l), key, baseKey, owner, t, from, l.Pos())
+				} else {
+					f.checkTetherEscape("storing into "+src(l), t, l.Pos())
+				}
+			} else {
+				f.checkTetherEscape("storing into "+src(l), t, l.Pos())
 			}
+		} else {
+			f.checkTetherEscape("storing into "+src(l), t, l.Pos())
 		}
 	case *ast.IndexExpr:
 		x := f.expr(l.X)
@@ -2961,10 +2984,12 @@ func (f *fn) evalAssignTarget(l ast.Expr, t term) {
 		if f.midExprMut != mi {
 			x = ""
 		}
+		f.checkTetherAccess(l.X, x, l.Pos(), true)
 		f.indexPanics(l, x, i, true)
 		xt := f.info.TypeOf(l.X)
 		if m, ok := under(xt).(*types.Map); ok {
 			f.implicitNew(l.Index, m.Key(), i)
+			f.checkTetherEscape("storing key "+src(l.Index)+" in "+src(l.X), i, l.Index.Pos())
 		}
 		if _, isArr := under(xt).(*types.Array); isArr {
 			if o, ok := f.invariantOnPath(l.X); ok {
@@ -2977,10 +3002,13 @@ func (f *fn) evalAssignTarget(l ast.Expr, t term) {
 		if f.hasMapInvariants(xt) {
 			f.checkMapInvariants(typeKey(xt), i, t, l.Pos(), src(l))
 		}
+		f.checkTetherEscape("storing into "+src(l), t, l.Pos())
 	case *ast.StarExpr:
 		x := f.expr(l.X)
 		f.deref(l.X, x)
+		f.checkTetherAccess(l.X, x, l.Pos(), true)
 		f.access(l.X, x, f.info.TypeOf(l.X), l.Pos(), true)
+		f.checkTetherEscape("storing into "+src(l), t, l.Pos())
 	}
 }
 
@@ -3006,6 +3034,7 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 			t = ""
 		}
 		if !f.clean(v) {
+			f.checkTetherEscape("storing into "+id.Name, t, id.Pos())
 			f.overwrite(l, pos)
 			return
 		}
@@ -3018,7 +3047,7 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 		f.st.env[v] = t
 		return
 	}
-	f.evalAssignTarget(l, t)
+	f.evalAssignTarget(l, t, from)
 	f.commitAssignTarget(l, pos)
 }
 
@@ -3164,6 +3193,7 @@ func (f *fn) finish(vals []term, pos token.Pos) {
 			}
 		}
 	}
+	f.checkConfinedReturn(vals, b, pos)
 	f.returnBorrows(pos, "at this return")
 	var todo []Clause
 	for _, cl := range f.contract.Clauses {
@@ -3637,6 +3667,9 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 		if f.clean(v) && !f.assigned[v] {
 			in.captured[v] = true
 			in.st.env[v] = t
+			for _, th := range f.st.tethersOf(t) {
+				addTetherTo(in.st.tied, t, th)
+			}
 		}
 	}
 	for a := range f.st.atoms {
@@ -3725,6 +3758,9 @@ func (f *fn) probeLitNoPanic(lit *ast.FuncLit, ct *Contract) bool {
 		if f.clean(v) && !f.assigned[v] {
 			in.captured[v] = true
 			in.st.env[v] = t
+			for _, th := range f.st.tethersOf(t) {
+				addTetherTo(in.st.tied, t, th)
+			}
 		}
 	}
 	for a := range f.st.atoms {

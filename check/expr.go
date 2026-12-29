@@ -106,6 +106,7 @@ func (f *fn) coerceType(t term, pos token.Pos, idx int, from, to types.Type, e a
 	if e != nil {
 		f.copied(e, from)
 		f.copiedExprDefs(e, from)
+		f.copiedExprConfined(e, from)
 	}
 	if _, tp := types.Unalias(to).(*types.TypeParam); tp || !types.IsInterface(to) || types.IsInterface(from) {
 		return t
@@ -118,6 +119,8 @@ func (f *fn) coerceType(t term, pos token.Pos, idx int, from, to types.Type, e a
 	}
 	id := f.fresh(fpos, 300+idx, label)
 	f.learn(ne(id, "nil")) // even a nil pointer makes a non-nil interface
+	f.propagateTethers(id, t)
+	f.propagateFresh(id, t)
 	return id
 }
 
@@ -279,6 +282,8 @@ func (f *fn) structPtrType(pos token.Pos, from, to types.Type, t term) {
 		f.report(pos, "converting %s to %s would lose track of const fields on %s", f.checker.str(from), f.checker.str(to), f.checker.str(ct))
 	} else if dt, _ := f.hasDefs(pFrom.Elem()); dt != nil {
 		f.report(pos, "converting %s to %s would lose track of what %s stands for", f.checker.str(from), f.checker.str(to), f.checker.str(dt))
+	} else if ct, _ := f.hasConfined(pFrom.Elem()); ct != nil {
+		f.report(pos, "converting %s to %s would lose track of confined fields on %s", f.checker.str(from), f.checker.str(to), f.checker.str(ct))
 	}
 	if f.typeHasInvariants(pTo.Elem()) {
 		f.checkConvertedInvariants(pTo.Elem(), "", pos)
@@ -310,7 +315,7 @@ func (f *fn) tuple(e ast.Expr, n int, discardFirst bool) []term {
 		f.receive(ct, ch, v, ok, e.Pos())
 		out = []term{v, ok}
 	case *ast.TypeAssertExpr:
-		f.expr(x.X)
+		tx := f.expr(x.X)
 		if t := f.info.TypeOf(x.Type); t != nil {
 			if !discardFirst {
 				f.madeZero(t, x.Pos())
@@ -320,10 +325,17 @@ func (f *fn) tuple(e ast.Expr, n int, discardFirst bool) []term {
 					f.report(x.Pos(), "a %s must never be copied", f.checker.str(t))
 				}
 				f.copiedDefs(x.Pos(), t)
+				f.copiedConfined(x.Pos(), t)
 			}
+		}
+		if len(f.st.tethersOf(tx)) > 0 {
+			v, okTerm := f.fresh(x.Pos(), 0, src(x)), f.fresh(x.Pos(), 1, "ok")
+			f.propagateTethers(v, tx)
+			out = []term{v, okTerm}
 		}
 	case *ast.IndexExpr:
 		x0, i0 := f.expr(x.X), f.expr(x.Index)
+		f.checkTetherAccess(x.X, x0, x.Pos(), false)
 		f.indexPanics(x, x0, i0, false)
 		xt := f.info.TypeOf(x.X)
 		if m, ok := under(xt).(*types.Map); ok {
@@ -344,6 +356,7 @@ func (f *fn) tuple(e ast.Expr, n int, discardFirst bool) []term {
 		if tup, ok := f.info.TypeOf(x).(*types.Tuple); ok && tup.Len() > 0 {
 			f.copied(x, tup.At(0).Type())
 			f.copiedDefs(x.Pos(), tup.At(0).Type())
+			f.copiedConfined(x.Pos(), tup.At(0).Type())
 		}
 	default:
 		f.expr(e)
@@ -460,6 +473,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			fn := s.Obj().(*types.Func)
 			x := f.expr(e.X)
 			f.method(e, s, x)
+			f.checkTetherEscape("method value "+src(e), x, e.Pos())
 			f.funcValue(fn, e.Pos())
 			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
 			id := f.fresh(e.Sel.Pos(), 0, src(e))
@@ -483,6 +497,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 		if f.midExprMut != m {
 			x = ""
 		}
+		f.checkTetherAccess(e.X, x, e.Pos(), false)
 		f.indexPanics(e, x, i, false)
 		if m, ok := under(f.info.TypeOf(e.X)).(*types.Map); ok {
 			f.implicitNew(e.Index, m.Key(), i)
@@ -538,8 +553,10 @@ func (f *fn) exprVal(e ast.Expr) term {
 	case *ast.StarExpr:
 		x := f.expr(e.X)
 		f.deref(e.X, x)
+		f.checkTetherAccess(e.X, x, e.Pos(), false)
 		f.access(e.X, x, f.info.TypeOf(e.X), e.Pos(), false)
 		f.copiedDefs(e.Pos(), tv.Type)
+		f.copiedConfined(e.Pos(), tv.Type)
 		if len(f.structInvariants[typeKey(tv.Type)]) > 0 {
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.recordKind(id, tv.Type)
@@ -562,6 +579,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 		return ""
 
 	case *ast.FuncLit:
+		f.checkClosureCaptureConfined(e, false)
 		ct := f.litContract(e, false)
 		v := f.litVar[e]
 		hasContract := ct != nil && (len(ct.Clauses) > 0 || len(ct.Fns) > 0)
@@ -597,14 +615,20 @@ func (f *fn) exprVal(e ast.Expr) term {
 		return f.composite(e, false)
 
 	case *ast.TypeAssertExpr:
-		f.expr(e.X)
+		tx := f.expr(e.X)
 		if t := f.info.TypeOf(e.Type); t != nil && !isPtr(t) {
 			if op := f.op(t, "copy"); op != nil && op.Never {
 				f.report(e.Pos(), "a %s must never be copied", f.checker.str(t))
 			}
 			f.copiedDefs(e.Pos(), t)
+			f.copiedConfined(e.Pos(), t)
 		}
 		f.mayPanic(e.Pos(), "a type assertion")
+		if len(f.st.tethersOf(tx)) > 0 {
+			id := f.fresh(e.Pos(), 0, src(e))
+			f.propagateTethers(id, tx)
+			return id
+		}
 		return ""
 	}
 	f.report(e.Pos(), "unsupported expression %T", e)
@@ -629,12 +653,13 @@ func (f *fn) unary(e *ast.UnaryExpr) term {
 		if lit, ok := ast.Unparen(e.X).(*ast.CompositeLit); ok {
 			return f.composite(lit, true)
 		}
-		f.lvalueAddr(e.X)
+		ths := f.lvalueAddr(e.X)
 		id := f.addr(e.X)
 		if id == "" {
 			id = f.fresh(e.Pos(), 0, src(e))
 		}
 		f.learn(ne(id, "nil"))
+		f.addTethers(id, ths)
 		return id
 	case token.NOT:
 		x := f.expr(e.X)
@@ -698,8 +723,9 @@ func (f *fn) recvUnary(e *ast.UnaryExpr, ch term, discard bool) term {
 	return v
 }
 
-// lvalueAddr evaluates &x, and rejects pointers into protected memory.
-func (f *fn) lvalueAddr(x ast.Expr) {
+// lvalueAddr evaluates &x, rejects pointers into protected memory, and returns
+// any tethers that must follow the resulting pointer.
+func (f *fn) lvalueAddr(x ast.Expr) []tether {
 	x = ast.Unparen(x)
 	if t := f.info.TypeOf(x); t != nil && !isPtr(t) {
 		if op := f.op(t, "addr"); op != nil && op.Never {
@@ -716,12 +742,43 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 				f.report(x.Pos(), "%s is owned, so allocate it with &%s{} to track it", src(x), f.checker.str(f.info.TypeOf(x)))
 			}
 		}
+		return nil
+	case *ast.StarExpr:
+		tx := f.expr(x.X)
+		f.deref(x.X, tx)
+		return f.st.tethersOf(tx)
+	case *ast.IndexExpr:
+		xt := f.info.TypeOf(x.X)
+		var tx term
+		var ths []tether
+		if _, isArr := under(xt).(*types.Array); isArr {
+			if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
+				if s := f.info.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
+					tx, _, ths = f.pathFull(sel, s, false, true)
+				} else {
+					tx = f.expr(x.X)
+				}
+			} else {
+				tx = f.expr(x.X)
+			}
+		} else {
+			tx = f.expr(x.X)
+			f.escapeFresh(tx)
+			ths = f.st.tethersOf(tx)
+		}
+		m := f.midExprMut
+		i := f.expr(x.Index)
+		if f.midExprMut != m {
+			tx = ""
+		}
+		f.indexPanics(x, tx, i, false)
+		return ths
 	case *ast.SelectorExpr:
 		s := f.info.Selections[x]
 		if s == nil {
-			return
+			return nil
 		}
-		f.path(x, s, false, true)
+		_, _, ths := f.pathFull(x, s, false, true)
 		if key, baseKey, base, fdKey, fdTyp := f.lastFieldExpr(x, s); key != "" {
 			switch {
 			case len(f.defsOf(key)) > 0:
@@ -736,8 +793,10 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 				f.report(x.Pos(), "a pointer to %s would escape its access rules", src(x))
 			}
 		}
+		return ths
 	default:
 		f.expr(x)
+		return nil
 	}
 }
 
@@ -1439,6 +1498,7 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 	st, isStruct := t.(*types.Struct)
 	fields := map[string]term{}
 	fieldPos := map[string]token.Pos{}
+	fieldExpr := map[string]ast.Expr{}
 	anonLitInits := map[string]bool{}
 	keyed := false
 	for i, el := range e.Elts {
@@ -1447,6 +1507,7 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 		var fd *types.Var
 		name := ""
 		var kvk term
+		var kvKeyExpr ast.Expr
 		if kv, ok := el.(*ast.KeyValueExpr); ok {
 			keyed = true
 			if isStruct {
@@ -1458,6 +1519,7 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 					}
 				}
 			} else {
+				kvKeyExpr = kv.Key
 				kvk = f.expr(kv.Key)
 				if m, ok := t.(*types.Map); ok {
 					f.implicitNew(kv.Key, m.Key(), kvk)
@@ -1476,7 +1538,7 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 		case *types.Map:
 			to = t.Elem()
 		}
-		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.hasElemInvariants(typ) && !f.hasMapInvariants(typ) && !f.isSpecialType(f.info.TypeOf(inner)) && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
+		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && len(f.st.tied) == 0 && len(f.st.fresh) == 0 && !f.hasElemInvariants(typ) && !f.hasMapInvariants(typ) && !f.isSpecialType(f.info.TypeOf(inner)) && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
 			// Nothing can refer to this element again, so learn nothing about it.
 			was := f.quiet
 			f.quiet = true
@@ -1518,6 +1580,12 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 		if isStruct {
 			fields[name] = f.named(v, el, 0)
 			fieldPos[name] = el.Pos()
+			fieldExpr[name] = el
+		} else {
+			if kvKeyExpr != nil {
+				f.checkTetherEscape("storing "+src(kvKeyExpr)+" in "+src(e), kvk, kvKeyExpr.Pos())
+			}
+			f.checkTetherEscape("storing "+src(el)+" in "+src(e), v, el.Pos())
 		}
 	}
 	if m, ok := t.(*types.Map); ok && !hashable(m.Key()) {
@@ -1536,6 +1604,11 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 			fpos := e.Pos()
 			if set {
 				fpos = fieldPos[fd.Name()]
+				if f.confined[key] {
+					f.checkConfinedStore(f.checker.str(typ)+"."+fd.Name(), key, tk, id, v, fieldExpr[fd.Name()], fpos)
+				} else if !anonLitInits[fd.Name()] {
+					f.checkTetherEscape("storing "+src(fieldExpr[fd.Name()])+" in "+fd.Name(), v, fpos)
+				}
 			} else {
 				v = f.zeroField(e, i, fd)
 				f.learnZeroFacts(fd.Type(), v, e.Pos())
@@ -1550,7 +1623,9 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 					f.madeZero(arr.Elem(), e.Pos())
 				}
 			}
-			if !anonLitInits[fd.Name()] && f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name()) && (f.consts[key] || !addr) {
+			if anonLitInits[fd.Name()] {
+				f.learn(eq(id+"."+fd.Name(), v))
+			} else if f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name()) && (f.consts[key] || !addr) {
 				f.learn(eq(id+"."+fd.Name(), v))
 			}
 		}
@@ -1565,6 +1640,9 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 		}
 		if addr {
 			f.madeKey(tk, typ, id, e.Pos())
+			if tk == typeKey(typ) {
+				f.markFresh(id)
+			}
 		} else {
 			f.madeReqTop(typ, id, e.Pos())
 		}
@@ -1578,6 +1656,7 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 		f.learn(ne(id, "nil"))
 		switch u := u.(type) {
 		case *types.Slice:
+			f.markFresh(id)
 			if !keyed {
 				n := constTerm(constant.MakeInt64(int64(len(e.Elts))))
 				f.learn(le("len("+id+")", n, 0))
@@ -1586,6 +1665,8 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 				f.madeZero(u.Elem(), e.Pos())
 				f.checkZeroElemInvariants(typ, e.Pos())
 			}
+		case *types.Map:
+			f.markFresh(id)
 		case *types.Array:
 			if int64(len(e.Elts)) < u.Len() {
 				f.madeZero(u.Elem(), e.Pos())
@@ -1832,11 +1913,35 @@ func (f *fn) flattenSelector(e *ast.SelectorExpr, s *types.Selection) (base ast.
 
 // path follows a field selection from e, checking every pointer on the way.
 func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool) term {
+	v, _, _ := f.pathFull(e, s, write, addrOnly)
+	return v
+}
+
+func (f *fn) pathFull(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool) (val, owner term, addrTeth []tether) {
 	baseExpr, recv, idx := f.flattenSelector(e, s)
-	return f.pathSteps(e, baseExpr, recv, idx, f.expr(baseExpr), write, addrOnly)
+	return f.pathStepsFull(e, baseExpr, recv, idx, f.expr(baseExpr), write, addrOnly)
 }
 
 func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, idx []int, x term, write, addrOnly bool) term {
+	v, _, _ := f.pathStepsFull(e, baseExpr, typ, idx, x, write, addrOnly)
+	return v
+}
+
+func hasPointerStep(typ types.Type, idx []int) bool {
+	for _, k := range idx {
+		if _, ok := typ.Underlying().(*types.Pointer); ok {
+			return true
+		}
+		st, ok := typ.Underlying().(*types.Struct)
+		if !ok {
+			return false
+		}
+		typ = st.Field(k).Type()
+	}
+	return false
+}
+
+func (f *fn) pathStepsFull(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, idx []int, x term, write, addrOnly bool) (val, owner term, addrTeth []tether) {
 	if write && !isPtr(typ) {
 		if o, ok := f.invariantOnPath(baseExpr); ok {
 			f.report(e.Pos(), "can't modify a field of %s directly because %s has an %s; assign %s as a whole", src(e), o.name, o.kind, o.whole)
@@ -1853,6 +1958,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 		}
 	}
 	curKey := typeKey(typ)
+	var pendingConfined []tether
 	for i, k := range idx {
 		base := typ
 		p, ptr := typ.Underlying().(*types.Pointer)
@@ -1866,16 +1972,33 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 			} else if t == "" || !f.st.entails(ne(t, "nil")) {
 				f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
 			}
+			ths := f.st.tethersOf(t)
+			if addrOnly {
+				if len(pendingConfined) > 0 {
+					addrTeth = pendingConfined
+				} else if len(ths) > 0 {
+					addrTeth = ths
+				} else {
+					addrTeth = nil
+				}
+			} else if len(ths) > 0 {
+				laterPtr := hasPointerStep(base, idx[i:])
+				f.checkTetherAccess(e, t, e.Pos(), write && !laterPtr)
+			}
+			pendingConfined = nil
 		}
 		st, ok := base.Underlying().(*types.Struct)
 		if !ok {
 			f.mayPanic(e.Pos(), src(e))
-			return ""
+			return "", "", nil
 		}
 		fd := st.Field(k)
 		key := fieldKeyOf(curKey, fd)
 		isConst := f.consts[key]
 		last := i == len(idx)-1
+		if last {
+			owner = t
+		}
 		if isConst && last && write && (behindPtr || !private || len(f.structInvariants[curKey]) > 0) {
 			f.report(e.Pos(), "%s is const, so it can only be set when the struct is built", src(e))
 		}
@@ -1918,6 +2041,7 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 				f.report(e.Pos(), "can't copy annotated anonymous struct %s by value", src(e))
 			}
 		}
+		stepOwner := t
 		if t != "" && (isConst || !behindPtr || (isInlineStruct && (!last || addrOnly))) {
 			t += "." + fd.Name()
 		} else {
@@ -1925,6 +2049,17 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 		}
 		if snap != "" {
 			snap += "." + fd.Name()
+		}
+		if f.confined[key] {
+			if !write && !addrOnly && last {
+				if t == "" {
+					t = f.fresh(e.Sel.Pos(), 0, src(e))
+					f.recordKind(t, fd.Type())
+				}
+				f.addTethers(t, f.fieldTethers(curKey, key, stepOwner))
+			} else if addrOnly && !last {
+				pendingConfined = f.fieldTethers(curKey, key, stepOwner)
+			}
 		}
 		if !write && !addrOnly && len(f.invariants[key]) > 0 {
 			if last {
@@ -1964,9 +2099,9 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 		typ = fd.Type()
 	}
 	if t == "" && snap != "" {
-		return snap
+		return snap, owner, addrTeth
 	}
-	return t
+	return t, owner, addrTeth
 }
 
 // isPrivate reports whether e is a value no one else can reach: part of a
@@ -2062,6 +2197,10 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 			} else if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
 				f.mayPanic(e.Pos(), src(e)+" going through a nil pointer")
 			}
+			if len(f.st.tethersOf(curTerm)) > 0 {
+				laterPtr := hasPointerStep(base, idx[i:len(idx)-1])
+				f.checkTetherAccess(e.X, curTerm, e.Pos(), ptrRecv && !laterPtr)
+			}
 		}
 		st, ok := base.Underlying().(*types.Struct)
 		if !ok {
@@ -2092,12 +2231,15 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), e.Sel.Name)
 		}
 		f.copiedDefs(e.Pos(), p.Elem())
+		f.copiedConfined(e.Pos(), p.Elem())
+		f.checkTetherAccess(e.X, curTerm, e.Pos(), false)
 		f.access(e.X, curTerm, cur, e.Pos(), false)
 	} else if !ptr && !ptrRecv {
 		if op := f.op(cur, "copy"); op != nil && op.Never {
 			f.report(e.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), e.Sel.Name)
 		}
 		f.copiedDefs(e.Pos(), cur)
+		f.copiedConfined(e.Pos(), cur)
 	} else if !ptr && ptrRecv {
 		if op := f.op(cur, "addr"); op != nil && op.Never {
 			f.report(e.Pos(), "a %s must never have its address taken", f.checker.str(cur))
@@ -2172,14 +2314,39 @@ func (f *fn) indexPanics(e *ast.IndexExpr, x, i term, store bool) {
 }
 
 func (f *fn) slice(e *ast.SliceExpr) term {
-	x := f.expr(e.X)
 	xt := f.info.TypeOf(e.X)
+	var x term
+	var arrTeth []tether
+	if xt != nil {
+		if _, isArr := under(xt).(*types.Array); isArr {
+			if sel, ok := ast.Unparen(e.X).(*ast.SelectorExpr); ok {
+				if s := f.info.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
+					x, _, arrTeth = f.pathFull(sel, s, false, true)
+				} else {
+					x = f.expr(e.X)
+				}
+			} else {
+				x = f.expr(e.X)
+			}
+		} else {
+			x = f.expr(e.X)
+		}
+	} else {
+		x = f.expr(e.X)
+	}
+	origX := x
 	var arrLen term
 	ptr := false
+	isString := false
 	if tv := f.info.Types[e.X]; tv.Value != nil && tv.Value.Kind() == constant.String {
+		isString = true
 		arrLen = constTerm(constant.MakeInt64(int64(len(constant.StringVal(tv.Value)))))
 	} else if xt != nil {
 		switch u := under(xt).(type) {
+		case *types.Basic:
+			if u.Info()&types.IsString != 0 {
+				isString = true
+			}
 		case *types.Array:
 			arrLen = constTerm(constant.MakeInt64(u.Len()))
 			if op := f.op(xt, "addr"); op != nil && op.Never {
@@ -2221,8 +2388,23 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 			x, lo, hi = "", "", ""
 		}
 	}
+	finishSlice := func(id term) term {
+		if !isString && id != "" {
+			f.addTethers(id, arrTeth)
+			f.propagateTethers(id, origX)
+			f.propagateFresh(id, origX)
+		}
+		return id
+	}
+	hasConfinedInfo := !isString && (len(arrTeth) > 0 || len(f.st.tethersOf(origX)) > 0)
+	if !isString && !hasConfinedInfo {
+		_, hasConfinedInfo = f.st.freshOf(origX)
+	}
 	if ptr && (x == "" || !f.st.entails(ne(x, "nil"))) {
 		f.mayPanic(e.Pos(), "slicing "+src(e.X))
+		if hasConfinedInfo {
+			return finishSlice(f.fresh(e.Lbrack, 0, src(e)))
+		}
 		return ""
 	}
 	if e.High != nil && xt != nil && !isPtr(xt) && f.zeroUnsafeElem[typeKey(xt)] {
@@ -2281,6 +2463,9 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 		}
 	}
 	if lo == "" || hi == "" {
+		if hasConfinedInfo {
+			return finishSlice(f.fresh(e.Lbrack, 0, src(e)))
+		}
 		return ""
 	}
 	id := f.fresh(e.Lbrack, 0, src(e))
@@ -2307,7 +2492,7 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 		}
 		f.learn(le(ln, hi, 0))
 	}
-	return id
+	return finishSlice(id)
 }
 
 func (f *fn) arithPanics(op token.Token, x, y ast.Expr, ty term) {

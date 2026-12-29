@@ -98,6 +98,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 			}
 			f.method(x, s, recv)
 			if len(s.Index()) > 1 { // promoted: find the embedded value
+				origRecv := recv
 				if !isPtr(s.Recv()) && (recv == "" || (methodPtr && f.root(x.X) != nil)) {
 					recv = f.addr(x.X)
 				}
@@ -106,6 +107,9 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 						recv = ""
 					} else {
 						recv = t
+						if methodPtr && origRecv != "" && recv != origRecv {
+							f.propagateTethers(recv, origRecv)
+						}
 					}
 					valToPtr = methodPtr && !isPtr(embTyp)
 				} else {
@@ -293,12 +297,15 @@ func (f *fn) methodExprRecv(arg ast.Expr, s *types.Selection, x term) {
 			f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(p.Elem()), fn.Name())
 		}
 		f.copiedDefs(arg.Pos(), p.Elem())
+		f.copiedConfined(arg.Pos(), p.Elem())
+		f.checkTetherAccess(arg, curTerm, arg.Pos(), false)
 		f.access(arg, curTerm, cur, arg.Pos(), false)
 	} else if !ptr && !ptrRecv {
 		if op := f.op(cur, "copy"); op != nil && op.Never {
 			f.report(arg.Pos(), "a %s must never be copied, and %s has a value receiver", f.checker.str(cur), fn.Name())
 		}
 		f.copiedDefs(arg.Pos(), cur)
+		f.copiedConfined(arg.Pos(), cur)
 	} else if !ptr && ptrRecv {
 		if op := f.op(cur, "addr"); op != nil && op.Never {
 			f.report(arg.Pos(), "a %s must never have its address taken", f.checker.str(cur))
@@ -446,6 +453,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 		}
 	}
 	places := f.places(e, pre)
+	f.checkConfinedCall(e, fun, ct, sig, ops, name)
 	var lent []tok
 	if ct != nil {
 		if !isGoExit {
@@ -552,6 +560,7 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	if fun != nil {
 		f.stdlibCallPost(e, fun, ops, out)
 	}
+	f.applyConfinedCallPost(e, fun, ct, b, places, ops, out, name)
 	if fun != nil && ops[0] != "" && len(out) == 1 && out[0] != "" {
 		switch funcKey(fun) {
 		case "context.Context.Done":
@@ -1138,6 +1147,9 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	if typeKey(from) != typeKey(to) && f.typeHasInvariants(to) {
 		f.checkConvertedInvariants(to, t, e.Pos())
 	}
+	if f.info.Types[e.Args[0]].IsNil() {
+		return "nil"
+	}
 	_, tp1 := types.Unalias(to).(*types.TypeParam)
 	_, tp2 := types.Unalias(from).(*types.TypeParam)
 	if tp1 || tp2 {
@@ -1182,13 +1194,17 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 				if arr.Len() > 0 {
 					f.learn(ne(id, "nil"))
 				}
+				f.escapeFresh(t)
+				f.propagateTethers(id, t)
 				return id
 			}
+			f.checkTetherAccess(e.Args[0], t, e.Pos(), false)
 			if arr.Len() > 0 {
 				if op := f.op(arr.Elem(), "copy"); op != nil && op.Never && !isPtr(arr.Elem()) {
 					f.report(e.Pos(), "a %s must never be copied", f.checker.str(arr.Elem()))
 				}
 				f.copiedDefs(e.Pos(), arr.Elem())
+				f.copiedConfined(e.Pos(), arr.Elem())
 			}
 			return ""
 		}
@@ -1199,9 +1215,18 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	if types.Identical(from.Underlying(), to.Underlying()) {
 		return t
 	}
-	if isStringType(to) && isByteSlice(from) || isByteSlice(to) && isStringType(from) {
+	if isStringType(to) && isByteOrRuneSlice(from) {
+		f.checkTetherAccess(e.Args[0], t, e.Pos(), false)
 		id := f.fresh(e.Lparen, 0, src(e))
-		if t != "" {
+		if isByteSlice(from) && t != "" {
+			f.learn(eq("len("+id+")", "len("+t+")"))
+		}
+		return id
+	}
+	if isByteOrRuneSlice(to) && isStringType(from) {
+		id := f.fresh(e.Lparen, 0, src(e))
+		f.markFresh(id)
+		if isByteSlice(to) && t != "" {
 			f.learn(eq("len("+id+")", "len("+t+")"))
 			if tv := f.info.Types[e.Args[0]]; tv.Value != nil && tv.Value.Kind() == constant.String {
 				f.learn(eq("len("+id+")", intTerm(int64(len(constant.StringVal(tv.Value))))))
@@ -1212,6 +1237,21 @@ func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 			}
 		}
 		return id
+	}
+	if toB, ok := under(to).(*types.Basic); ok && toB.Kind() == types.UnsafePointer {
+		f.escapeFresh(t)
+		if len(f.st.tethersOf(t)) > 0 {
+			id := f.fresh(e.Lparen, 0, src(e))
+			f.propagateTethers(id, t)
+			return id
+		}
+	}
+	if fromB, ok := under(from).(*types.Basic); ok && fromB.Kind() == types.UnsafePointer {
+		if len(f.st.tethersOf(t)) > 0 {
+			id := f.fresh(e.Lparen, 0, src(e))
+			f.propagateTethers(id, t)
+			return id
+		}
 	}
 	if fb, ok1 := under(from).(*types.Basic); ok1 && fb.Info()&types.IsInteger != 0 {
 		if tb, ok2 := under(to).(*types.Basic); ok2 && tb.Info()&types.IsInteger != 0 {
@@ -1296,8 +1336,13 @@ func intFits(from, to types.BasicKind, nonNeg bool) bool {
 func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 	switch name {
 	case "len":
-		if ops[0] != "" && fixedLen(f.info.TypeOf(e.Args[0])) {
-			return "len(" + ops[0] + ")"
+		if len(e.Args) >= 1 && len(ops) >= 1 {
+			if _, isMap := under(f.info.TypeOf(e.Args[0])).(*types.Map); isMap {
+				f.checkTetherAccess(e.Args[0], ops[0], e.Pos(), false)
+			}
+			if ops[0] != "" && fixedLen(f.info.TypeOf(e.Args[0])) {
+				return "len(" + ops[0] + ")"
+			}
 		}
 	case "append":
 		argTypes := callArgTypes(f.info, e)
@@ -1310,12 +1355,26 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 				elem = sl.Elem()
 			}
 		}
+		if len(ops) >= 1 && ops[0] != "" {
+			var sArg ast.Expr
+			if !tupleCall && len(e.Args) >= 1 {
+				sArg = e.Args[0]
+			}
+			f.checkTetherAccess(sArg, ops[0], e.Pos(), true)
+		}
 		hasElemInv := f.hasElemInvariants(sliceTyp)
 		sliceTK := typeKey(sliceTyp)
 		for i := 1; i < len(argTypes); i++ {
 			t := argTypes[i]
 			pos := callArgPos(e, i)
 			if e.Ellipsis.IsValid() {
+				if i < len(ops) && ops[i] != "" {
+					var a ast.Expr
+					if !tupleCall && i < len(e.Args) {
+						a = e.Args[i]
+					}
+					f.checkTetherAccess(a, ops[i], pos, false)
+				}
 				isNilArg := !tupleCall && f.info.Types[e.Args[i]].IsNil()
 				if hasElemInv && !isNilArg && typeKey(t) != sliceTK {
 					f.report(pos, "appending %s to %s would bypass the element invariant on %s", f.checker.str(t), f.checker.str(sliceTyp), f.checker.str(sliceTyp))
@@ -1325,12 +1384,20 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 						f.report(pos, "a %s must never be copied", f.checker.str(sl.Elem()))
 					}
 					f.copiedDefs(pos, sl.Elem())
+					f.copiedConfined(pos, sl.Elem())
 				}
 				continue
 			}
 			var op term
 			if i < len(ops) {
 				op = ops[i]
+			}
+			if op != "" {
+				label := "appending this value"
+				if !tupleCall && i < len(e.Args) {
+					label = "appending " + src(e.Args[i])
+				}
+				f.checkTetherEscape(label, op, pos)
 			}
 			if hasElemInv {
 				f.checkElemInvariants(sliceTK, op, pos, f.checker.str(sliceTyp))
@@ -1340,6 +1407,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 				f.implicitNew(a, elem, op)
 				f.copied(a, t)
 				f.copiedExprDefs(a, t)
+				f.copiedExprConfined(a, t)
 			} else {
 				if elem != nil && t != nil && typeKey(t) != typeKey(elem) {
 					f.channelType(pos, t, elem)
@@ -1357,11 +1425,44 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 					f.report(pos, "a %s must never be copied", f.checker.str(t))
 				}
 				f.copiedDefs(pos, t)
+				f.copiedConfined(pos, t)
+			}
+		}
+		if len(ops) >= 1 {
+			if len(f.st.tethersOf(ops[0])) > 0 {
+				id := f.fresh(e.Lparen, 0, src(e))
+				f.propagateTethers(id, ops[0])
+				return id
+			}
+			isNilBase := ops[0] == "nil" || (!tupleCall && len(e.Args) >= 1 && f.info.Types[e.Args[0]].IsNil()) || (ops[0] != "" && f.st.entails(eq(ops[0], "nil")))
+			if isNilBase {
+				id := f.fresh(e.Lparen, 0, src(e))
+				f.markFresh(id)
+				return id
+			}
+			if _, ok := f.st.freshOf(ops[0]); ok {
+				id := f.fresh(e.Lparen, 0, src(e))
+				f.propagateFresh(id, ops[0])
+				return id
 			}
 		}
 	case "copy":
 		argTypes := callArgTypes(f.info, e)
 		tupleCall := len(e.Args) == 1 && isTuple(f.info, e.Args[0])
+		if len(ops) >= 1 && ops[0] != "" {
+			var dstExpr ast.Expr
+			if !tupleCall && len(e.Args) >= 1 {
+				dstExpr = e.Args[0]
+			}
+			f.checkTetherAccess(dstExpr, ops[0], e.Pos(), true)
+		}
+		if len(ops) >= 2 && ops[1] != "" {
+			var srcExpr ast.Expr
+			if !tupleCall && len(e.Args) >= 2 {
+				srcExpr = e.Args[1]
+			}
+			f.checkTetherAccess(srcExpr, ops[1], e.Pos(), false)
+		}
 		if len(argTypes) >= 2 {
 			dstTyp, srcTyp := argTypes[0], argTypes[1]
 			isNilSrc := !tupleCall && f.info.Types[e.Args[1]].IsNil()
@@ -1376,10 +1477,14 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 					f.report(e.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
 				}
 				f.copiedDefs(e.Pos(), sl.Elem())
+				f.copiedConfined(e.Pos(), sl.Elem())
 			}
 		}
 	case "clear":
 		if len(e.Args) >= 1 {
+			if len(ops) >= 1 && ops[0] != "" {
+				f.checkTetherAccess(e.Args[0], ops[0], e.Pos(), true)
+			}
 			sliceTyp := f.info.TypeOf(e.Args[0])
 			if sl, ok := under(sliceTyp).(*types.Slice); ok {
 				if ct := f.hasConst(sl.Elem()); ct != nil {
@@ -1426,9 +1531,16 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		if len(ops) >= 1 && ops[0] != "" {
 			id := f.fresh(e.Lparen, 0, src(e))
 			f.dataOf[id] = ops[0]
+			if name == "SliceData" {
+				f.escapeFresh(ops[0])
+				f.propagateTethers(id, ops[0])
+			}
 			return id
 		}
 	case "String", "Slice":
+		if name == "String" && len(ops) >= 1 && ops[0] != "" {
+			f.checkTetherEscape("unsafe.String("+src(e.Args[0])+")", ops[0], e.Pos())
+		}
 		safe := false
 		if len(ops) >= 2 && ops[1] != "" {
 			n := ops[1]
@@ -1468,12 +1580,16 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			f.learn(le("len("+id+")", ops[1], 0))
 			f.learn(le(ops[1], "len("+id+")", 0))
 		}
+		if name == "Slice" && len(ops) >= 1 && ops[0] != "" {
+			f.propagateTethers(id, ops[0])
+		}
 		return id
 	case "cap", "print", "println", "recover", "real", "imag", "complex",
 		"Sizeof", "Offsetof", "Alignof", "Add":
 	case "new":
 		id := f.fresh(e.Lparen, 0, src(e))
 		f.learn(ne(id, "nil"))
+		f.markFresh(id)
 		if t := f.info.TypeOf(e.Args[0]); f.info.Types[e.Args[0]].IsType() {
 			if st, ok := t.Underlying().(*types.Struct); ok {
 				f.zeroConstFields(t, st, id, e.Pos())
@@ -1487,8 +1603,12 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 				f.madeZero(arr.Elem(), e.Pos())
 			}
 		} else {
+			if len(ops) >= 1 {
+				f.checkTetherEscape("new("+src(e.Args[0])+")", ops[0], e.Pos())
+			}
 			f.copied(e.Args[0], t)
 			f.copiedExprDefs(e.Args[0], t)
+			f.copiedExprConfined(e.Args[0], t)
 		}
 		return id
 	case "make":
@@ -1522,6 +1642,10 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 		id := f.fresh(e.Lparen, 0, src(e))
 		f.learn(ne(id, "nil"))
+		switch under(f.info.TypeOf(e)).(type) {
+		case *types.Slice, *types.Map:
+			f.markFresh(id)
+		}
 		if sl, ok := under(f.info.TypeOf(e)).(*types.Slice); ok {
 			if f.hasNewReq(sl.Elem()) {
 				capArg := ""
@@ -1556,6 +1680,9 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 		f.mayPanic(e.Pos(), name)
 	case "delete":
+		if len(e.Args) >= 1 && len(ops) >= 1 && ops[0] != "" {
+			f.checkTetherAccess(e.Args[0], ops[0], e.Pos(), true)
+		}
 		if m, ok := under(f.info.TypeOf(e.Args[0])).(*types.Map); !ok || !hashable(m.Key()) {
 			f.mayPanic(e.Pos(), "hashing an interface key")
 		} else if len(e.Args) >= 2 {
@@ -1566,6 +1693,9 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			f.implicitNew(e.Args[1], m.Key(), op)
 		}
 	case "panic":
+		if len(e.Args) >= 1 && len(ops) >= 1 && ops[0] != "" {
+			f.checkTetherEscape("panicking with "+src(e.Args[0]), ops[0], e.Pos())
+		}
 		f.mayPanic(e.Pos(), "this call to panic")
 	default:
 		f.mayPanic(e.Pos(), name)
@@ -1703,8 +1833,11 @@ func (f *fn) goCall(e *ast.CallExpr) {
 					to = sig.Params().At(i).Type()
 				}
 			}
-			ops = append(ops, f.named(f.coerce(f.expr(a), a, to), a, i))
+			op := f.named(f.coerce(f.expr(a), a, to), a, i)
+			f.checkTetherEscape("passing "+src(a)+" to a goroutine", op, a.Pos())
+			ops = append(ops, op)
 		}
+		f.checkClosureCaptureConfined(lit, true)
 		ct := f.litContract(lit, true)
 		var given []Assert
 		if ct != nil {
@@ -1770,6 +1903,18 @@ func (f *fn) goCall(e *ast.CallExpr) {
 		return
 	}
 	ops := f.prepare(e)
+	for i, op := range ops {
+		if op == "" {
+			continue
+		}
+		label := "passing " + f.describe(op) + " to a goroutine"
+		pos := e.Pos()
+		if i > 0 && i-1 < len(e.Args) {
+			label = "passing " + src(e.Args[i-1]) + " to a goroutine"
+			pos = e.Args[i-1].Pos()
+		}
+		f.checkTetherEscape(label, op, pos)
+	}
 	fun, _ := typeutil.Callee(f.info, e).(*types.Func)
 	ct := f.checker.contract(fun)
 	b := binding{{recvPH, ops[0]}}

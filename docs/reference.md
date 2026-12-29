@@ -40,6 +40,7 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 | [`reads`](#reads-writes), [`writes`](#reads-writes) | function | shorthand | needs access to owned data |
 | [`noescape`](#noescape) | function | shorthand | doesn't keep a parameter |
 | [`const`](#const) | field | built in | never changes |
+| [`confined`](#confined) | field, function | built in | ties map/slice/pointer backing storage to a guard token |
 | [`where`](#where) | field | built in | what an abstract token means here |
 | [`guards`](#guards) | field | shorthand | what a lock protects |
 | [`invariant`](#invariant) | field, struct, slice/map type, local var, loop | built in | facts or comparisons that always hold for a field, struct, slice/map elements, local variable, or loop |
@@ -657,6 +658,67 @@ It works on embedded fields too. Use the type's name: `where Inside(Mutex) = ...
 
 Shorthand, on a field `mu`, for `where Inside(mu) = A`. See
 [Locks](guide.md#locks).
+
+### `confined`
+
+On a **struct field**: `//pact:confined`
+
+Marks a map, slice, or pointer field inside a struct with access rules
+([`guarded`](#guarded), [`owned`](#owned), or [`on`](#on) `read`/`write`) as
+shallowly confined to the struct's guard token:
+
+- Reading the field tethers the returned value (and sub-slices or derived
+  pointers) to the struct's guard token.
+- Reading through a tethered value requires read access to the guard token;
+  writing through it requires write access.
+- A tethered value cannot escape into globals, other fields, channels,
+  goroutines, returns (unless declared with `confined` on the function), or
+  calls whose parameter does not promise [`noescape`](#noescape) (and
+  `never write` when only read access is held). Cloning with `maps.Clone`,
+  `slices.Clone`, or `bytes.Clone` produces an untethered copy.
+- Writing into a confined field requires `nil`, a fresh local allocation
+  (which then becomes tethered to the field's guard), or a value already
+  tethered to the same field (such as `s.mu.items = append(s.mu.items, x)`).
+
+On a **function or method**: `//pact:confined [read] result to Token(args)`
+
+Declares that a returned map, slice, or pointer is tethered to `Token(args)`
+(and read-only if `read` is present), allowing a function to return a borrowed
+view without copying.
+
+```go
+type Cache struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		//pact:confined
+		items map[string]int
+	}
+}
+
+func (c *Cache) Put(k string, v int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mu.items == nil {
+		c.mu.items = make(map[string]int)
+	}
+	c.mu.items[k] = v
+}
+
+func (c *Cache) Snapshot() map[string]int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return maps.Clone(c.mu.items)
+}
+
+func (c *Cache) badLeak() map[string]int {
+	c.mu.RLock()
+	m := c.mu.items
+	c.mu.RUnlock()
+	_ = m["k"] // error: reading through m needs read Own(c.mu)
+	return m   // error: returning m would escape its guard Own(c.mu)
+}
+```
 
 ### `invariant`
 

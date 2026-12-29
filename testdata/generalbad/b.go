@@ -2625,3 +2625,243 @@ type badRawAnonStore struct {
 func badGuardedAnonPtrConvert(s *badGuardedAnonStore) *badRawAnonStore {
 	return (*badRawAnonStore)(s) // want "converting .badGuardedAnonStore to .badRawAnonStore would lose track"
 }
+
+// //pact:confined negative tests.
+
+type badConfinedNode struct {
+	v int
+}
+
+var badConfinedGlobalMap map[string]int
+var badConfinedGlobalNode *badConfinedNode
+
+//pact:noescape n
+//pact:never write(n)
+func (n *badConfinedNode) Get() int { return n.v }
+
+//pact:noescape n
+func (n *badConfinedNode) Set(v int) { n.v = v }
+
+func (n *badConfinedNode) Stash() { badConfinedGlobalNode = n }
+
+type badConfinedStore struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		//pact:confined
+		m map[string]int
+		//pact:confined
+		items []int
+		//pact:confined
+		buf []byte
+		//pact:confined
+		node *badConfinedNode
+	}
+}
+
+func badConfinedMapReadAfterUnlock(s *badConfinedStore) {
+	s.mu.RLock()
+	m := s.mu.m
+	s.mu.RUnlock()
+	_ = m["a"] // want "reading through m needs read Own.s.mu."
+	_, _ = m["b"] // want "reading through m needs read Own.s.mu."
+	_ = len(m) // want "reading through m needs read Own.s.mu."
+	for k := range m { // want "reading through m needs read Own.s.mu."
+		_ = k
+	}
+}
+
+func badConfinedMapWriteUnderRLock(s *badConfinedStore, src map[string]int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.mu.m["a"] = 1 // want "writing through s.mu.m needs Own.s.mu."
+	s.mu.m["a"]++ // want "writing through s.mu.m needs Own.s.mu."
+	delete(s.mu.m, "a") // want "writing through s.mu.m needs Own.s.mu."
+	clear(s.mu.m) // want "writing through s.mu.m needs Own.s.mu."
+	maps.Copy(s.mu.m, src) // want "writing through s.mu.m needs Own.s.mu."
+}
+
+func badConfinedEscapes(s *badConfinedStore, ch chan map[string]int, sink func(map[string]int)) map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.mu.m
+	badConfinedGlobalMap = m // want "storing into badConfinedGlobalMap would escape its guard Own.s.mu."
+	ch <- m // want "sending m on ch would escape its guard Own.s.mu."
+	sink(m) // want "passing m to sink would escape its guard Own.s.mu."
+	_ = []map[string]int{m} // want "storing m in .* would escape its guard Own.s.mu."
+	go func() {
+		_ = m // want "capturing m in a goroutine would escape its guard Own.s.mu."
+	}()
+	go sink(m) // want "passing m to a goroutine would escape its guard Own.s.mu."
+	fn := func() {
+		_ = m["a"] // want "reading through m needs read Own.s.mu."
+	}
+	_ = fn
+	var boxed any = m
+	m2 := boxed.(map[string]int)
+	_ = m2
+	return m // want "returning m would escape its guard Own.s.mu."
+}
+
+func badConfinedBoxedAfterUnlock(s *badConfinedStore) {
+	s.mu.RLock()
+	var boxed any = s.mu.m
+	s.mu.RUnlock()
+	m := boxed.(map[string]int)
+	_ = m["a"] // want "reading through m needs read Own.s.mu."
+}
+
+func badConfinedIngress(s, s2 *badConfinedStore, ext map[string]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.m = ext // want "storing ext into confined field s.mu.m may alias it outside its guard"
+
+	leaked := make(map[string]int)
+	badConfinedGlobalMap = leaked
+	s.mu.m = leaked // want "storing leaked into confined field s.mu.m may alias it outside its guard"
+
+	fresh := make(map[string]int)
+	s.mu.m = fresh
+	s2.mu.Lock()
+	defer s2.mu.Unlock()
+	s2.mu.m = fresh // want "storing fresh into confined field s2.mu.m would escape its guard Own.s.mu."
+	s2.mu.m = s.mu.m // want "storing s.mu.m into confined field s2.mu.m would escape its guard Own.s.mu."
+}
+
+func badConfinedFreshAfterUnlock(s *badConfinedStore) {
+	fresh := make(map[string]int)
+	s.mu.Lock()
+	s.mu.m = fresh
+	s.mu.Unlock()
+	_ = fresh["a"] // want "reading through fresh needs read Own.s.mu."
+}
+
+func badConfinedLitInitWithoutLock() {
+	fresh := make(map[string]int)
+	s := &badConfinedStore{
+		mu: struct {
+			sync.RWMutex
+			m     map[string]int
+			items []int
+			buf   []byte
+			node  *badConfinedNode
+		}{m: fresh},
+	}
+	_ = s
+	_ = fresh["a"] // want "reading through fresh needs read Own"
+}
+
+func badConfinedSlice(s *badConfinedStore, src []int) []int {
+	var sub []int
+	var p *int
+	func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		_ = append(s.mu.items, 1) // want "writing through s.mu.items needs Own.s.mu."
+		copy(s.mu.items, src) // want "writing through s.mu.items needs Own.s.mu."
+		slices.Sort(s.mu.items) // want "writing through s.mu.items needs Own.s.mu."
+		sub = s.mu.items[:1]
+		p = &s.mu.items[0]
+		_ = unsafe.String(unsafe.SliceData(s.mu.buf), 1) // want "unsafe.String.* would escape its guard Own.s.mu."
+	}()
+	_ = sub[0] // want "reading through sub needs read Own.s.mu."
+	_ = *p // want "reading through p needs read Own.s.mu."
+	return sub // want "returning sub would escape its guard Own.s.mu."
+}
+
+func badConfinedPtr(s *badConfinedStore) {
+	var p *badConfinedNode
+	var fp *int
+	func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		p = s.mu.node
+		s.mu.node.v = 1 // want "writing through s.mu.node.v needs Own.s.mu."
+		p.Set(1) // want "writing through p needs Own.s.mu."
+		p.Stash() // want "passing p to p.Stash would escape its guard Own.s.mu."
+		mv := p.Get // want "method value p.Get would escape its guard Own.s.mu."
+		_ = mv
+		fp = &s.mu.node.v
+	}()
+	_ = p.v // want "reading through p.v needs read Own.s.mu."
+	*fp = 2 // want "writing through fp needs Own.s.mu."
+}
+
+//pact:owned
+type badConfinedOwned struct {
+	//pact:confined
+	m map[string]int
+}
+
+type badConfinedOwnedRaw struct {
+	m map[string]int
+}
+
+//pact:writes b
+func badConfinedCopyAndConvert(b *badConfinedOwned) badConfinedOwned {
+	_ = (*badConfinedOwnedRaw)(b) // want "converting .badConfinedOwned to .badConfinedOwnedRaw would lose track of confined fields"
+	return *b // want "copying a badConfinedOwned would copy its confined field m"
+}
+
+//pact:reads s.mu
+//pact:confined read r to Own(s.mu)
+func (s *badConfinedStore) badReadView() (r map[string]int) {
+	return s.mu.m
+}
+
+func badConfinedWriteReadView(s *badConfinedStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.badReadView()
+	v["a"] = 1 // want "v is a read-only confined view, so it can't be written through"
+}
+
+//pact:reads s.mu
+//pact:confined r to Own(s.mu)
+func (s *badConfinedStore) badUpgradeReadView() (r map[string]int) {
+	return s.badReadView() // want "returning r would escape its guard Own.s.mu."
+}
+
+//pact:permit BadIterValid(it *badConfinedIter)
+type badConfinedIter struct {
+	key []byte
+}
+
+//pact:assume provides BadIterValid(it)
+func (it *badConfinedIter) First() {}
+
+//pact:borrows BadIterValid(it)
+//pact:confined read r to BadIterValid(it)
+func (it *badConfinedIter) Key() (r []byte) { return it.key }
+
+//pact:clears BadIterValid(it)
+func (it *badConfinedIter) Next() {}
+
+func badConfinedIterUse(it *badConfinedIter) []byte {
+	it.First()
+	k := it.Key()
+	k[0] = 1 // want "k is a read-only confined view, so it can't be written through"
+	it.Next()
+	_ = k[0] // want "reading through k needs read BadIterValid.it."
+	return k // want "returning k would escape its guard BadIterValid.it."
+}
+
+type badViewIface interface {
+	View() map[string]int
+}
+
+type badViewImpl struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		//pact:confined
+		m map[string]int
+	}
+}
+
+//pact:confined read r to Own(v.mu)
+func (v *badViewImpl) View() (r map[string]int) { return nil }
+
+func badConfinedIfaceRefine(v *badViewImpl) { // want "returns a confined result that isn't declared here"
+	var _ badViewIface = v
+}

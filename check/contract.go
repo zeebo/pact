@@ -1443,6 +1443,17 @@ func (c *checker) hasMust(a Assert) bool {
 }
 
 // clause parses "verb asserts [if cond]" into ct.
+func isConfineableType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Underlying().(type) {
+	case *types.Map, *types.Slice, *types.Pointer:
+		return true
+	}
+	return false
+}
+
 func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *types.Signature) error {
 	from := k.c.pkg.Path()
 	switch verb {
@@ -1538,7 +1549,50 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		if inner == "fn" {
 			return fmt.Errorf("function parameters can't nest")
 		}
-		return k2.clause(spec, inner, rest, false, fs)
+		if err := k2.clause(spec, inner, rest, false, fs); err != nil {
+			return err
+		}
+		return nil
+	case "confined":
+		// Syntax: confined [read] <result> to <Token(args)>
+		op := ""
+		word, rest := cutWord(text)
+		if word == "read" {
+			op = "read"
+			word, rest = cutWord(rest)
+		}
+		kw, tokText := cutWord(rest)
+		if word == "" || kw != "to" || strings.TrimSpace(tokText) == "" {
+			return fmt.Errorf("want confined [read] <result> to <Token(args)>")
+		}
+		in := sigLookup(sig, "p", "r")
+		m, found, err := in(word)
+		if err != nil {
+			return err
+		}
+		if !found || !strings.HasPrefix(m.sym.t, idOpen+"r") {
+			return fmt.Errorf("no result named %q", word)
+		}
+		idxStr := strings.TrimSuffix(strings.TrimPrefix(m.sym.t, idOpen+"r"), idClose)
+		resIdx, err := strconv.Atoi(idxStr)
+		if err != nil || resIdx < 0 || resIdx >= sig.Results().Len() {
+			return fmt.Errorf("no result named %q", word)
+		}
+		if !isConfineableType(sig.Results().At(resIdx).Type()) {
+			return fmt.Errorf("confined result %s must be a map, slice, or pointer", word)
+		}
+		as, err := k.asserts(tokText)
+		if err != nil {
+			return err
+		}
+		if len(as) != 1 || as[0].Token == "" || len(as[0].Or) > 0 || len(as[0].Cmp) > 0 {
+			return fmt.Errorf("confined target must be a single token")
+		}
+		if mentionsResult(as) {
+			return fmt.Errorf("confined target can't mention a result")
+		}
+		ct.Clauses = append(ct.Clauses, Clause{Verb: "confined", Op: op, Param: resIdx, A: as, Assumed: assume, From: from})
+		return nil
 	case "requires", "provides", "always", "borrows", "clears", "reads", "writes":
 	default:
 		return fmt.Errorf("unknown directive %q", verb)
@@ -1702,6 +1756,27 @@ func (c *checker) refines(impl, spec *Contract) string {
 			return "doesn't promise " + showNever(cl)
 		}
 	}
+	for _, cl := range impl.Clauses {
+		if cl.Verb != "confined" {
+			continue
+		}
+		matched := false
+		for _, scl := range spec.Clauses {
+			if scl.Verb != "confined" || scl.Param != cl.Param {
+				continue
+			}
+			if cl.Op == "read" && scl.Op != "read" {
+				continue
+			}
+			if len(cl.A) == 1 && len(scl.A) == 1 && assertEqual(cl.A[0], scl.A[0]) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return "returns a confined result that isn't declared here"
+		}
+	}
 	type item struct{ verb, s string }
 	type entry struct {
 		a    Assert
@@ -1711,6 +1786,9 @@ func (c *checker) refines(impl, spec *Contract) string {
 	set := func(ct *Contract) map[item]entry {
 		m := map[item]entry{}
 		for _, cl := range ct.Clauses {
+			if cl.Verb == "confined" {
+				continue
+			}
 			if slices.ContainsFunc(cl.A, func(a Assert) bool { return c.abstract(a.Token) }) {
 				continue // says nothing unless a field defines it
 			}

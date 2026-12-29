@@ -32,7 +32,7 @@ func TestDocs(t *testing.T) {
 
 	files, _ := filepath.Glob("docs/*.md")
 	files = append(files, "README.md")
-	std := regexp.MustCompile(`\b(errors|fmt|io|log|os|sync)\.[A-Z]`)
+	std := regexp.MustCompile(`\b(bytes|errors|fmt|io|log|maps|os|slices|sync)\.[A-Z]`)
 	comment := regexp.MustCompile(`//.*`)
 	want := map[string]string{} // "dir/file:line" to error text
 	where := map[string]string{}

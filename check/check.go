@@ -147,6 +147,7 @@ type exports struct {
 	PureZero         []named[string]
 	Rules            []Rule
 	Consts           []string
+	Confined         []string
 	Owned            []string
 	Recovers         []string
 }
@@ -269,6 +270,7 @@ type checker struct {
 	pureZero         map[string]term              // constant result of pure method on zero receiver, by funcKey
 	rules            *[]Rule
 	consts           map[string]bool
+	confined         map[string]bool
 	owned            map[string]bool
 	recovers         map[string]bool
 	special          map[string]bool // types with operations or marked fields
@@ -278,6 +280,7 @@ type checker struct {
 	sideDefs             map[string]bool
 	sideOps              map[string]bool
 	sideConsts           map[string]bool
+	sideConfined         map[string]bool
 	sideOwned            map[string]bool
 	sideInvariants       map[string]bool
 	sideStructInvariants map[string]bool
@@ -315,7 +318,7 @@ type directive struct {
 	text   string
 }
 
-var contractVerbs = []string{"requires", "provides", "always", "borrows", "clears", "reads", "writes", "nopanic", "noreturn", "goexit", "noescape", "never", "fn", "free", "pure"}
+var contractVerbs = []string{"requires", "provides", "always", "borrows", "clears", "reads", "writes", "nopanic", "noreturn", "goexit", "noescape", "never", "confined", "fn", "free", "pure"}
 
 func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
 	for _, g := range groups {
@@ -351,9 +354,9 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		contracts: map[string]*Contract{}, tokens: map[string]*TokenDecl{}, defs: map[string]*Def{}, ops: map[string]*TypeOp{},
 		invariants: map[string][]Invariant{}, structInvariants: map[string][]Invariant{}, zeroUnsafeInv: map[string]bool{}, elemInvariants: map[string][]Invariant{}, zeroUnsafeElem: map[string]bool{}, mapInvariants: map[string][]Invariant{}, varInvariants: map[*types.Var][]Invariant{}, loopInvs: map[ast.Stmt][]directive{}, litDirs: map[*ast.FuncLit][]directive{}, litVar: map[*ast.FuncLit]*types.Var{}, pure: map[string]bool{}, pureDefs: map[string][]pureDef{}, pureZero: map[string]term{},
 		rules:  new([]Rule),
-		consts: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
+		consts: map[string]bool{}, confined: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
 		side: map[string]*types.Package{}, sidePaths: map[string]bool{},
-		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideOwned: map[string]bool{},
+		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideConfined: map[string]bool{}, sideOwned: map[string]bool{},
 		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
@@ -424,7 +427,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		for _, l := range []struct {
 			from []string
 			to   map[string]bool
-		}{{e.Consts, c.consts}, {e.Owned, c.owned}, {e.Recovers, c.recovers}, {e.ZeroUnsafeInv, c.zeroUnsafeInv}, {e.ZeroUnsafeElem, c.zeroUnsafeElem}} {
+		}{{e.Consts, c.consts}, {e.Confined, c.confined}, {e.Owned, c.owned}, {e.Recovers, c.recovers}, {e.ZeroUnsafeInv, c.zeroUnsafeInv}, {e.ZeroUnsafeElem, c.zeroUnsafeElem}} {
 			for _, s := range l.from {
 				l.to[s] = true
 			}
@@ -460,6 +463,9 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		markSpecial(k)
 	}
 	for k := range c.consts {
+		markSpecial(k[:strings.LastIndex(k, ".")])
+	}
+	for k := range c.confined {
 		markSpecial(k[:strings.LastIndex(k, ".")])
 	}
 	for k := range c.invariants {
@@ -614,7 +620,11 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 			for ta := range u.TypeArgs().Types() {
 				walkType(ta)
 			}
-			walkType(u.Rhs())
+			if orig := u.Origin(); orig != u {
+				walkType(orig)
+			} else {
+				walkType(u.Rhs())
+			}
 		case *types.Named:
 			if o := u.Obj(); o != nil && o.Pkg() != nil {
 				addPkg(o.Pkg().Path())
@@ -622,10 +632,17 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 			for ta := range u.TypeArgs().Types() {
 				walkType(ta)
 			}
-			for m := range u.Methods() {
-				walkType(m.Type())
+			if orig := u.Origin(); orig != u {
+				walkType(orig)
+			} else {
+				for tp := range u.TypeParams().TypeParams() {
+					walkType(tp.Constraint())
+				}
+				for m := range u.Methods() {
+					walkType(m.Type())
+				}
+				walkType(u.Underlying())
 			}
-			walkType(u.Underlying())
 		case *types.Pointer:
 			walkType(u.Elem())
 		case *types.Slice:
@@ -905,6 +922,11 @@ func (c *checker) export() {
 			e.Consts = append(e.Consts, k)
 		}
 	}
+	for _, k := range slices.Sorted(maps.Keys(c.confined)) {
+		if !c.sideConfined[k] && keyInReach(k, reach, 2) {
+			e.Confined = append(e.Confined, k)
+		}
+	}
 	for _, k := range slices.Sorted(maps.Keys(c.owned)) {
 		if !c.sideOwned[k] && keyInReach(k, reach, 1) {
 			e.Owned = append(e.Owned, k)
@@ -1054,7 +1076,7 @@ func (c *checker) export() {
 	if len(e.Contracts) == 0 && len(e.Tokens) == 0 && len(e.Defs) == 0 && len(e.Ops) == 0 &&
 		len(e.Invariants) == 0 && len(e.StructInvariants) == 0 && len(e.ZeroUnsafeInv) == 0 &&
 		len(e.ElemInvariants) == 0 && len(e.ZeroUnsafeElem) == 0 && len(e.MapInvariants) == 0 && len(e.PureZero) == 0 &&
-		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 {
+		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Confined) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 {
 		return
 	}
 	c.pass.ExportPackageFact(e)
@@ -1145,7 +1167,7 @@ func (c *checker) matters(ct *Contract) bool {
 			continue // void, unless a field of a special type defines it
 		}
 		switch cl.Verb {
-		case "requires", "borrows", "clears":
+		case "requires", "borrows", "clears", "confined":
 			return true
 		case "provides", "always":
 			if slices.ContainsFunc(cl.A, c.hasMust) {
@@ -2022,6 +2044,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	}
 	var wheres []fieldMark
 	var invs []fieldMark
+	var confinedMarks []fieldMark
 	var typeInvs []typeMark
 	var ops []typeMark
 	var guardeds []guardedMark
@@ -2145,7 +2168,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 								}
 								continue
 							}
-							if d.verb != "const" && d.verb != "guards" && d.verb != "where" && d.verb != "invariant" && d.verb != "guarded" && d.verb != "owned" {
+							if d.verb != "const" && d.verb != "guards" && d.verb != "where" && d.verb != "invariant" && d.verb != "guarded" && d.verb != "owned" && d.verb != "confined" {
 								continue
 							}
 							c.used[d.pos] = true
@@ -2157,6 +2180,21 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 									if c.reading != "" {
 										c.sideConsts[fk] = true
 									}
+								case "confined":
+									if strings.TrimSpace(d.text) != "" {
+										c.errorf(d.pos, "confined on a field takes no arguments")
+										continue
+									}
+									if !isConfineableType(v.Type()) {
+										c.errorf(d.pos, "confined field %s must be a map, slice, or pointer", v.Name())
+										continue
+									}
+									fk := fieldKeyOf(stKey, v)
+									c.confined[fk] = true
+									if c.reading != "" {
+										c.sideConfined[fk] = true
+									}
+									confinedMarks = append(confinedMarks, fieldMark{stTyp, stKey, v, d})
 								case "invariant":
 									invs = append(invs, fieldMark{stTyp, stKey, v, d})
 								case "guarded":
@@ -2484,6 +2522,11 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	}
 	for _, g := range guardeds {
 		c.applyGuarded(g.st, g.stKey, g.d)
+	}
+	for _, cm := range confinedMarks {
+		if !c.hasAccessKey(cm.stKey) {
+			c.errorf(cm.d.pos, "confined field %s must belong to a struct with access rules (//pact:guarded, //pact:owned, or //pact:on read/write)", cm.f.Name())
+		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(strict)) {
 		sm := strict[k]
