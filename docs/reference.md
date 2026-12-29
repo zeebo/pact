@@ -42,7 +42,7 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 | [`const`](#const) | field | built in | never changes |
 | [`where`](#where) | field | built in | what an abstract token means here |
 | [`guards`](#guards) | field | shorthand | what a lock protects |
-| [`invariant`](#invariant) | field | built in | facts or comparisons that always hold for this field |
+| [`invariant`](#invariant) | field, struct, slice type, local var | built in | facts or comparisons that always hold for a field, local variable, or slice's elements |
 | [`on`](#on) | type | built in | what an operation needs or gives |
 | [`strict`](#strict) | type | built in | every method needs a contract |
 | [`owned`](#owned) | struct type | shorthand | fields need `Own` |
@@ -666,7 +666,9 @@ States that `A` holds for the field's value whenever it is read, and checks `A`
 whenever the field is initialized or assigned. `A` and `C` may mention only the
 field's own name (plus constants, fields, `len`, and [`pure`](#pure) methods).
 `A` may contain only [`fact`](#fact) tokens and comparisons (never permits or
-musts).
+musts). A single-field invariant may also be placed on the enclosing **struct
+declaration** (`//pact:invariant success > 0` above `type S struct { ... }`),
+naming that field directly.
 
 Taking the address of a field with an invariant, mutating a subfield or array
 element of it directly, or calling a pointer-receiver method on it is rejected.
@@ -695,6 +697,62 @@ func setBad(b *Box) {
 func get(b *Box) (n int, ok bool) {
 	n = b.v
 	return n, n > 0
+}
+```
+
+On a **named slice type** (`type S []T`), `//pact:invariant` states that `A`
+holds for every element `v` of the slice. Reading an element (`s[i]` or
+`for _, x := range s`) establishes `A`; constructing, appending, assigning, or
+copying elements checks `A`. Conversions between `S` and `[]T` (or other slice
+types), `&s[i]`, mutating subfields of `s[i]`, pointer-receiver calls on
+`s[i]`, and `unsafe.SliceData(s)` are rejected. If the element's zero value
+doesn't satisfy the invariant, `make(S, n)` with `n != 0`, `clear(s)`, keyed
+literals with omitted elements, and slicing `s[lo:hi]` without proving
+`hi <= len(s)` are also rejected (`make(S, 0, cap)` is allowed).
+
+```go
+//pact:fact Checked(n int)
+
+//pact:invariant Checked(v)
+type CheckedInts []int
+
+//pact:requires Checked(n)
+func addChecked(s CheckedInts, n int) CheckedInts {
+	return append(s, n)
+}
+
+func badSlice(n int) CheckedInts {
+	return CheckedInts{n} // error: element invariant on CheckedInts requires Checked(n)
+}
+
+//pact:requires len(s) > 0
+//pact:provides Checked(result0)
+func firstChecked(s CheckedInts) int {
+	return s[0]
+}
+```
+
+On a **local variable** (`var x T`, `var x = e`, a single-name spec in `var (...)`,
+or a single-variable short declaration `x := e`), `//pact:invariant` states that
+`A` holds whenever `x` is read and checks `A` on initialization and every
+assignment to `x` (including from closures). Taking `&x`, modifying a subfield or
+array element of `x` directly, slicing an array in `x`, or calling a
+pointer-receiver method on `x` is rejected.
+
+```go
+//pact:fact Good(n int)
+
+//pact:requires Good(init)
+//pact:provides Good(result0)
+func keepGood(init int, xs []int) int {
+	//pact:invariant Good(best)
+	best := init
+	for _, x := range xs {
+		if x > best {
+			best = init // checked against the invariant
+		}
+	}
+	return best
 }
 ```
 
@@ -889,7 +947,15 @@ nobody may write it.
 definition after `=`. See [Structs that hold
 something](guide.md#structs-that-hold-something).
 
-### In a `go` statement
+### On function literals
+
+Contract directives (`requires`, `provides`, `always`, `borrows`, `clears`,
+`reads`, `writes`, `nopanic`, `noreturn`, `goexit`, `noescape`, `fn`) can be
+placed directly above a single-variable function literal declaration
+(`f := func(...) { ... }` or `var f = func(...) { ... }`) or at the top of its
+body. The variable must not be reassigned or have its address taken, and using
+it as a plain function value rejects contracts that would be lost (just like a
+named function).
 
 `requires` and `nopanic` can also stand at the top of a function literal in a
 `go` statement, naming either outer variables or the literal's own parameters.

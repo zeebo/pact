@@ -21,6 +21,9 @@ func (f *fn) variable(v *types.Var) term {
 		t = f.fresh(v.Pos(), 0, v.Name())
 		f.st.env[v] = t
 	}
+	if len(f.varInvariants[v]) > 0 {
+		f.giveVarInvariants(v, t, v.Pos())
+	}
 	return t
 }
 
@@ -49,6 +52,7 @@ func (f *fn) coerceType(t term, pos token.Pos, from, to types.Type, e ast.Expr) 
 		return t
 	}
 	f.channelType(pos, from, to)
+	f.sliceType(pos, from, to)
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, pos)
 	}
@@ -77,6 +81,8 @@ func (f *fn) implicitNew(e ast.Expr, to types.Type, t term) {
 	}
 	from := f.info.TypeOf(e)
 	if from != nil && typeKey(from) != typeKey(to) {
+		f.channelType(e.Pos(), from, to)
+		f.sliceType(e.Pos(), from, to)
 		if f.newReq(to) != nil {
 			f.madeReqTop(to, t, e.Pos())
 		}
@@ -138,6 +144,41 @@ func (f *fn) channelType(pos token.Pos, from, to types.Type) {
 			return // receive-only channels cannot be closed
 		}
 		f.report(pos, "converting %s to %s would lose its close restriction", f.checker.str(from), f.checker.str(to))
+	}
+}
+
+// sliceType reports a slice losing or bypassing its element invariant.
+func (f *fn) sliceType(pos token.Pos, from, to types.Type) {
+	if len(f.elemInvariants) == 0 || from == nil || to == nil || from == types.Typ[types.UntypedNil] {
+		return
+	}
+	if pFrom, ok1 := under(from).(*types.Pointer); ok1 {
+		if pTo, ok2 := under(to).(*types.Pointer); ok2 {
+			if typeKey(pFrom.Elem()) != typeKey(pTo.Elem()) && (f.hasElemInvariants(pFrom.Elem()) || f.hasElemInvariants(pTo.Elem())) {
+				f.report(pos, "converting %s to %s would lose track of the slice element invariant", f.checker.str(from), f.checker.str(to))
+			}
+			return
+		}
+	}
+	if f.hasElemInvariants(from) {
+		if pTo, ok := under(to).(*types.Pointer); ok {
+			if _, isArr := under(pTo.Elem()).(*types.Array); isArr {
+				f.report(pos, "converting %s to %s would expose a pointer that could break its element invariant", f.checker.str(from), f.checker.str(to))
+				return
+			}
+		}
+	}
+	if typeKey(from) == typeKey(to) {
+		return
+	}
+	if f.hasElemInvariants(to) {
+		f.report(pos, "converting %s to %s would bypass the element invariant on %s", f.checker.str(from), f.checker.str(to), f.checker.str(to))
+		return
+	}
+	_, fromSlice := under(from).(*types.Slice)
+	_, toSlice := under(to).(*types.Slice)
+	if fromSlice && toSlice && f.hasElemInvariants(from) {
+		f.report(pos, "converting %s to %s would lose track of the slice element invariant", f.checker.str(from), f.checker.str(to))
 	}
 }
 
@@ -249,7 +290,20 @@ func (f *fn) exprVal(e ast.Expr) term {
 	case *ast.Ident:
 		switch obj := f.info.ObjectOf(e).(type) {
 		case *types.Var:
-			return f.variable(obj)
+			if lc := f.localFnContract(obj); lc != nil {
+				if why := f.refines(lc, nil); why != "" {
+					f.report(e.Pos(), "%s can't be used as a plain function value: it %s", obj.Name(), why)
+				}
+			}
+			t := f.variable(obj)
+			if t == "" && len(f.varInvariants[obj]) > 0 {
+				t = f.fresh(e.Pos(), 0, obj.Name())
+				f.recordKind(t, obj.Type())
+				f.learnTypeBounds(t, obj.Type())
+				f.learnPureDefs(obj.Type(), t, e.Pos())
+				f.giveVarInvariants(obj, t, e.Pos())
+			}
+			return t
 		case *types.Func:
 			f.funcValue(obj, e.Pos())
 			f.checkZeroTypeParams(obj, e, e.Pos())
@@ -333,6 +387,14 @@ func (f *fn) exprVal(e ast.Expr) term {
 				return id
 			}
 		}
+		if sl, ok := under(f.info.TypeOf(e.X)).(*types.Slice); ok && f.hasElemInvariants(f.info.TypeOf(e.X)) {
+			id := f.fresh(e.Pos(), 0, src(e))
+			f.recordKind(id, sl.Elem())
+			f.learnTypeBounds(id, sl.Elem())
+			f.learnPureDefs(sl.Elem(), id, e.Pos())
+			f.giveElemInvariants(typeKey(f.info.TypeOf(e.X)), id, e.Pos())
+			return id
+		}
 		return ""
 
 	case *ast.IndexListExpr:
@@ -365,12 +427,29 @@ func (f *fn) exprVal(e ast.Expr) term {
 		return ""
 
 	case *ast.FuncLit:
-		ct, _ := f.head(e)
-		if ct != nil && len(ct.Clauses) > 0 {
-			f.report(e.Pos(), "a contract on a function literal is only understood in a go statement")
+		ct := f.litContract(e, false)
+		v := f.litVar[e]
+		hasContract := ct != nil && (len(ct.Clauses) > 0 || len(ct.Fns) > 0)
+		var checkCT *Contract
+		closureName := "this closure"
+		if hasContract {
+			switch {
+			case v == nil:
+				f.report(e.Pos(), "a contract on a function literal is only understood on a variable declaration or in a go statement")
+			case !f.clean(v) || f.assigned[v]:
+				f.report(e.Pos(), "%s has a contract, so it can't be reassigned or have its address taken", v.Name())
+			default:
+				checkCT = ct
+				closureName = v.Name()
+				stored := ct
+				if f.probe && ct.has("nopanic") && !f.probeLitNoPanic(e, ct) {
+					stored = stripNoPanic(ct)
+				}
+				f.localFns[v] = stored
+			}
 		}
 		if !f.probe {
-			f.closure(e, nil, nil, nil, "this closure")
+			f.closure(e, checkCT, nil, nil, closureName)
 		}
 		id := f.fresh(e.Pos(), 0, "the closure")
 		f.learn(ne(id, "nil"))
@@ -494,6 +573,12 @@ func (f *fn) lvalueAddr(x ast.Expr) {
 	}
 	if field := f.invariantFieldOnPath(x); field != "" {
 		f.report(x.Pos(), "a pointer to %s could break the invariant on %s", src(x), field)
+	}
+	if sl := f.invariantSliceOnPath(x); sl != "" {
+		f.report(x.Pos(), "a pointer to %s could break the element invariant on %s", src(x), sl)
+	}
+	if v := f.invariantVarOnPath(x); v != "" {
+		f.report(x.Pos(), "a pointer to %s could break the invariant on %s", src(x), v)
 	}
 	switch x := x.(type) {
 	case *ast.Ident:
@@ -629,7 +714,7 @@ func (f *fn) binary(e *ast.BinaryExpr) term {
 
 func (f *fn) merge(e ast.Expr, states ...*state) *state {
 	at := "c" + strings.TrimSuffix(strings.TrimPrefix(f.siteName(e), idOpen), idClose)
-	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(s *state, t tok) {
+	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, derive: f.deriveInState, lost: func(s *state, t tok) {
 		old := f.st
 		f.st = s
 		f.report(e.Pos(), "%s is still held when its value goes out of reach here", f.tokStr(t))
@@ -725,25 +810,84 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 		}
 		return ""
 	}
-	if op == token.SHR && b.Info()&types.IsUnsigned != 0 {
+	if op == token.SHR {
 		if k, ok := intConst(ty); ok && k > 0 {
-			if _, maxBits, _, okBits := intRange(b.Kind()); okBits {
-				var hi uint64
-				if uint(k) < uint(maxBits) {
-					if maxBits == 64 {
-						hi = ^uint64(0) >> uint(k)
-					} else {
-						hi = ((uint64(1) << maxBits) - 1) >> uint(k)
+			if b.Info()&types.IsUnsigned != 0 {
+				if _, maxBits, _, okBits := intRange(b.Kind()); okBits {
+					var hi uint64
+					if uint(k) < uint(maxBits) {
+						if maxBits == 64 {
+							hi = ^uint64(0) >> uint(k)
+						} else {
+							hi = ((uint64(1) << maxBits) - 1) >> uint(k)
+						}
 					}
-				}
-				if hi < 1<<40 {
 					id := f.fresh(pos, 0, "")
 					f.intKinds[id] = b.Kind()
 					f.learn(le(zero, id, 0))
-					f.learn(le(id, constTerm(constant.MakeInt64(int64(hi))), 0))
+					if hi < 1<<40 {
+						f.learn(le(id, constTerm(constant.MakeInt64(int64(hi))), 0))
+					}
+					if tx != "" {
+						if f.st.entails(le(zero, tx, -1)) {
+							f.learn(le(id, tx, -1))
+						} else {
+							f.learn(le(id, tx, 0))
+						}
+					}
+					if maxV, okMax := intMax(b.Kind()); okMax {
+						s := min(uint(k), 62)
+						f.intHeadroom[id] = maxV - (maxV >> s)
+					}
 					return id
 				}
+			} else if tx != "" && f.st.entails(le(zero, tx, 0)) {
+				id := f.fresh(pos, 0, "")
+				f.intKinds[id] = b.Kind()
+				f.learn(le(zero, id, 0))
+				if f.st.entails(le(zero, tx, -1)) {
+					f.learn(le(id, tx, -1))
+				} else {
+					f.learn(le(id, tx, 0))
+				}
+				if maxV, okMax := intMax(b.Kind()); okMax {
+					s := min(uint(k), 62)
+					f.intHeadroom[id] = maxV - (maxV >> s)
+				}
+				return id
 			}
+		}
+		return ""
+	}
+	if op == token.REM {
+		nonNegX := b.Info()&types.IsUnsigned != 0 || (tx != "" && f.st.entails(le(zero, tx, 0)))
+		if !nonNegX || ty == "" {
+			return ""
+		}
+		if k, ok := intConst(ty); ok && k > 0 {
+			if k == 1 {
+				return zero
+			}
+			id := f.fresh(pos, 0, "")
+			f.intKinds[id] = b.Kind()
+			f.learn(le(zero, id, 0))
+			if k-1 < 1<<40 {
+				f.learn(le(id, intTerm(k-1), 0))
+			}
+			if tx != "" {
+				f.learn(le(id, tx, 0))
+			}
+			return id
+		}
+		if f.st.entails(le(zero, ty, -1)) {
+			id := f.fresh(pos, 0, "")
+			f.intKinds[id] = b.Kind()
+			f.learn(le(zero, id, 0))
+			f.learn(le(id, ty, -1))
+			if tx != "" {
+				f.learn(le(id, tx, 0))
+			}
+			return id
 		}
 		return ""
 	}
@@ -782,28 +926,60 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 		return id
 	}
 	if op == token.QUO {
-		k, ok := intConst(ty)
-		if !ok || k <= 0 || tx == "" {
-			return ""
+		if k, ok := intConst(ty); ok && k > 0 {
+			if k == 1 {
+				return tx
+			}
+			if tx == "" {
+				return ""
+			}
+			th := f.st.theory()
+			ntx := th.norm(tx)
+			dLo, okLo := th.dist(zero, ntx)
+			okLo = okLo && -dLo > -1<<40 && -dLo < 1<<40
+			dHi, okHi := th.dist(ntx, zero)
+			okHi = okHi && dHi > -1<<40 && dHi < 1<<40
+			maxV, okMax := intMax(b.Kind())
+			if !okLo && !okHi && !okMax {
+				return ""
+			}
+			id := f.fresh(pos, 0, "")
+			f.intKinds[id] = b.Kind()
+			if okLo {
+				f.learn(le(intTerm((-dLo)/k), id, 0))
+				if -dLo >= 1 {
+					f.learn(le(id, tx, -1))
+				} else if -dLo >= 0 {
+					f.learn(le(id, tx, 0))
+				}
+			}
+			if okHi {
+				f.learn(le(id, intTerm(dHi/k), 0))
+			}
+			if okMax {
+				f.intHeadroom[id] = maxV - maxV/k
+			}
+			return id
 		}
-		th := f.st.theory()
-		ntx := th.norm(tx)
-		dLo, okLo := th.dist(zero, ntx)
-		okLo = okLo && -dLo > -1<<40 && -dLo < 1<<40
-		dHi, okHi := th.dist(ntx, zero)
-		okHi = okHi && dHi > -1<<40 && dHi < 1<<40
-		if !okLo && !okHi {
-			return ""
+		if tx != "" && ty != "" && f.st.entails(le(zero, tx, 0)) && f.st.entails(le(zero, ty, -1)) {
+			id := f.fresh(pos, 0, "")
+			f.intKinds[id] = b.Kind()
+			f.learn(le(zero, id, 0))
+			if f.st.entails(le(intTerm(2), ty, 0)) {
+				if f.st.entails(le(zero, tx, -1)) {
+					f.learn(le(id, tx, -1))
+				} else {
+					f.learn(le(id, tx, 0))
+				}
+				if maxV, okMax := intMax(b.Kind()); okMax {
+					f.intHeadroom[id] = maxV - maxV/2
+				}
+			} else {
+				f.learn(le(id, tx, 0))
+			}
+			return id
 		}
-		id := f.fresh(pos, 0, "")
-		f.intKinds[id] = b.Kind()
-		if okLo {
-			f.learn(le(intTerm((-dLo)/k), id, 0))
-		}
-		if okHi {
-			f.learn(le(id, intTerm(dHi/k), 0))
-		}
-		return id
+		return ""
 	}
 	if op != token.ADD && op != token.SUB {
 		return ""
@@ -818,6 +994,10 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 	if k, ok := intConst(ty); ok && tx != "" && k >= 0 {
 		th := f.st.theory()
 		safe := false
+		headroom := f.intHeadroom[tx]
+		if nh := f.intHeadroom[th.norm(tx)]; nh > headroom {
+			headroom = nh
+		}
 		if op == token.SUB {
 			d, ok := th.dist(zero, th.norm(tx))
 			if b.Info()&types.IsUnsigned != 0 {
@@ -829,6 +1009,9 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 			if maxV, okMax := intMax(b.Kind()); okMax {
 				d, ok := th.dist(th.norm(tx), zero)
 				safe = ok && k <= maxV && d <= maxV-k
+			}
+			if headroom > 0 && k <= headroom {
+				safe = true
 			}
 			for _, a := range th.le { // x+k <= some other value of the same type
 				if !isConst(a.B) && f.termKind(a.B) == b.Kind() {
@@ -844,6 +1027,11 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 			}
 			id := f.fresh(pos, 0, "")
 			f.intKinds[id] = b.Kind()
+			if op == token.ADD && headroom > k {
+				f.intHeadroom[id] = headroom - k
+			} else if op == token.SUB && headroom > 0 {
+				f.intHeadroom[id] = headroom
+			}
 			f.learn(le(id, tx, k))
 			f.learn(le(tx, id, -k))
 			return id
@@ -864,27 +1052,40 @@ func (f *fn) arithTerms(op token.Token, x ast.Expr, tx, ty term, pos token.Pos) 
 	dLo2, okLo2 := th.dist(zero, nty)
 	dHi2, okHi2 := th.dist(nty, zero)
 	const lim = int64(1) << 38
-	if !okLo1 || !okHi1 || !okLo2 || !okHi2 {
-		return ""
+	if okLo1 && okHi1 && okLo2 && okHi2 {
+		lo1, hi1, lo2, hi2 := -dLo1, dHi1, -dLo2, dHi2
+		if lo1 > -lim && hi1 < lim && lo2 > -lim && hi2 < lim {
+			var resLo, resHi int64
+			if op == token.ADD {
+				resLo, resHi = lo1+lo2, hi1+hi2
+			} else {
+				resLo, resHi = lo1-hi2, hi1-lo2
+			}
+			if resLo >= minV && resHi <= maxV {
+				id := f.fresh(pos, 0, "")
+				f.intKinds[id] = b.Kind()
+				f.learn(le(intTerm(resLo), id, 0))
+				f.learn(le(id, intTerm(resHi), 0))
+				return id
+			}
+		}
 	}
-	lo1, hi1, lo2, hi2 := -dLo1, dHi1, -dLo2, dHi2
-	if lo1 <= -lim || hi1 >= lim || lo2 <= -lim || hi2 >= lim {
-		return ""
+	if op == token.SUB && f.st.entails(le(zero, ty, 0)) && f.st.entails(le(ty, tx, 0)) {
+		id := f.fresh(pos, 0, "")
+		f.intKinds[id] = b.Kind()
+		if f.st.entails(le(ty, tx, -1)) {
+			f.learn(le(zero, id, -1))
+		} else {
+			f.learn(le(zero, id, 0))
+		}
+		if f.st.entails(le(zero, ty, -1)) {
+			f.learn(le(id, tx, -1))
+		} else {
+			f.learn(le(id, tx, 0))
+		}
+		return id
 	}
-	var resLo, resHi int64
-	if op == token.ADD {
-		resLo, resHi = lo1+lo2, hi1+hi2
-	} else {
-		resLo, resHi = lo1-hi2, hi1-lo2
-	}
-	if resLo < minV || resHi > maxV {
-		return ""
-	}
-	id := f.fresh(pos, 0, "")
-	f.intKinds[id] = b.Kind()
-	f.learn(le(intTerm(resLo), id, 0))
-	f.learn(le(id, intTerm(resHi), 0))
-	return id
+	return ""
 }
 
 func isDisjCond(e ast.Expr) bool {
@@ -1001,21 +1202,34 @@ func (f *fn) split(a Atom) (yes, no *state) {
 }
 
 // simple reports whether == on x and y is ordinary equality of values, which
-// it isn't for floats (NaN) or interfaces.
+// it isn't for floats (NaN), interfaces, or structs with blank fields.
 func (f *fn) simple(x, y ast.Expr) bool {
 	if f.info.Types[x].IsNil() || f.info.Types[y].IsNil() {
 		return true
 	}
-	ok := func(t types.Type) bool {
-		switch t := under(t).(type) {
-		case *types.Basic:
-			return t.Info()&(types.IsInteger|types.IsString|types.IsBoolean) != 0
-		case *types.Pointer, *types.Chan:
-			return true
-		}
+	return simpleType(f.info.TypeOf(x)) && simpleType(f.info.TypeOf(y))
+}
+
+func simpleType(t types.Type) bool {
+	if t == nil {
 		return false
 	}
-	return ok(f.info.TypeOf(x)) && ok(f.info.TypeOf(y))
+	switch t := under(t).(type) {
+	case *types.Basic:
+		return t.Info()&(types.IsInteger|types.IsString|types.IsBoolean) != 0
+	case *types.Pointer, *types.Chan:
+		return true
+	case *types.Array:
+		return simpleType(t.Elem())
+	case *types.Struct:
+		for fd := range t.Fields() {
+			if fd.Name() == "_" || !simpleType(fd.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
@@ -1058,7 +1272,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 		case *types.Map:
 			to = t.Elem()
 		}
-		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.isSpecialType(f.info.TypeOf(inner)) && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
+		if inner, ok := el.(*ast.CompositeLit); ok && !isStruct && !f.hasElemInvariants(typ) && !f.isSpecialType(f.info.TypeOf(inner)) && !f.typeContainsNewReq(f.info.TypeOf(inner)) && !f.typeContainsNewReq(to) {
 			// Nothing can refer to this element again, so learn nothing about it.
 			was := f.quiet
 			f.quiet = true
@@ -1067,6 +1281,9 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 			continue
 		}
 		v := f.coerce(f.expr(el), el, to)
+		if f.hasElemInvariants(typ) {
+			f.checkElemInvariants(typeKey(typ), v, el.Pos(), f.checker.str(typ))
+		}
 		if isStruct {
 			fields[name] = f.named(v, el, 0)
 			fieldPos[name] = el.Pos()
@@ -1130,6 +1347,7 @@ func (f *fn) composite(e *ast.CompositeLit, addr bool) term {
 				f.learn(le(n, "len("+id+")", 0))
 			} else if maxLen, _ := sliceLitLen(f.info, e); int64(len(e.Elts)) < maxLen {
 				f.madeZero(u.Elem(), e.Pos())
+				f.checkZeroElemInvariants(typ, e.Pos())
 			}
 		case *types.Array:
 			if int64(len(e.Elts)) < u.Len() {
@@ -1356,6 +1574,14 @@ func (f *fn) path(e *ast.SelectorExpr, s *types.Selection, write, addrOnly bool)
 }
 
 func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, idx []int, x term, write, addrOnly bool) term {
+	if write && !isPtr(typ) {
+		if sl := f.invariantSliceOnPath(baseExpr); sl != "" {
+			f.report(e.Pos(), "can't modify a field of %s directly because %s has an element invariant; assign the element as a whole", src(e), sl)
+		}
+		if v := f.invariantVarOnPath(baseExpr); v != "" {
+			f.report(e.Pos(), "can't modify a field of %s directly because %s has an invariant; assign %s as a whole", src(e), v, v)
+		}
+	}
 	t := x
 	snap := term("")
 	private := f.isPrivate(baseExpr)
@@ -1433,9 +1659,11 @@ func (f *fn) pathSteps(e *ast.SelectorExpr, baseExpr ast.Expr, typ types.Type, i
 				f.giveFieldInvariants(key, t, e.Pos())
 			} else if t != "" && (isConst || !behindPtr) {
 				f.giveFieldInvariants(key, t, e.Pos())
-			} else if isInlineStruct && behindPtr {
+			} else if isInlineStruct {
 				if snap == "" {
 					snap = f.fresh(e.Pos(), 50+i, fd.Name())
+					f.recordKind(snap, fd.Type())
+					f.learnPureDefs(fd.Type(), snap, e.Pos())
 				}
 				f.giveFieldInvariants(key, snap, e.Pos())
 			}
@@ -1578,7 +1806,19 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 			if field := f.invariantFieldOnPath(e.X); field != "" {
 				f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), field)
 			}
+			if sl := f.invariantSliceOnPath(e.X); sl != "" {
+				f.report(e.Pos(), "calling %s on %s takes its address and could break the element invariant on %s", e.Sel.Name, src(e.X), sl)
+			}
+			if v := f.invariantVarOnPath(e.X); v != "" {
+				f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), v)
+			}
 		} else {
+			if sl := f.invariantSliceOnPath(e.X); sl != "" {
+				f.report(e.Pos(), "calling %s on %s takes its address and could break the element invariant on %s", e.Sel.Name, src(e.X), sl)
+			}
+			if v := f.invariantVarOnPath(e.X); v != "" {
+				f.report(e.Pos(), "calling %s on %s takes its address and could break the invariant on %s", e.Sel.Name, src(e.X), v)
+			}
 			c2 := s.Recv()
 			for _, k := range idx[:len(idx)-1] {
 				if p, ok := c2.Underlying().(*types.Pointer); ok {
@@ -1659,6 +1899,15 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 			if op := f.op(xt, "addr"); op != nil && op.Never {
 				f.report(e.X.Pos(), "a %s must never have its address taken", f.checker.str(xt))
 			}
+			if field := f.invariantFieldOnPath(e.X); field != "" {
+				f.report(e.X.Pos(), "slicing %s takes its address and could break the invariant on %s", src(e.X), field)
+			}
+			if sl := f.invariantSliceOnPath(e.X); sl != "" {
+				f.report(e.X.Pos(), "slicing %s takes its address and could break the element invariant on %s", src(e.X), sl)
+			}
+			if v := f.invariantVarOnPath(e.X); v != "" {
+				f.report(e.X.Pos(), "slicing %s takes its address and could break the invariant on %s", src(e.X), v)
+			}
 		case *types.Pointer:
 			ptr = true
 			if arr, ok := under(u.Elem()).(*types.Array); ok {
@@ -1683,6 +1932,11 @@ func (f *fn) slice(e *ast.SliceExpr) term {
 	if ptr && (x == "" || !f.st.entails(ne(x, "nil"))) {
 		f.mayPanic(e.Pos(), "slicing "+src(e.X))
 		return ""
+	}
+	if e.High != nil && xt != nil && !isPtr(xt) && f.zeroUnsafeElem[typeKey(xt)] {
+		if hi == "" || x == "" || !f.st.entails(le(hi, "len("+x+")", 0)) {
+			f.report(e.Pos(), "slicing %s past its length could expose zero elements, breaking the element invariant on %s", src(e.X), f.checker.str(xt))
+		}
 	}
 	if arrLen != "" {
 		ok := lo != "" && hi != "" && f.st.entails(le(zero, lo, 0)) && f.st.entails(le(lo, hi, 0))

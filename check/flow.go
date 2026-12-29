@@ -31,24 +31,27 @@ type fn struct {
 	nonEscapingAddr map[*types.Var]bool
 	callMutates     map[*ast.CallExpr][]callMut
 	outerFns        map[*types.Var]*Contract
+	localFns        map[*types.Var]*Contract
 	inlined         map[*ast.FuncLit]bool
 	noAddr          map[*types.Var]bool
 
-	st        *state
-	frames    []*frame
-	graphs     map[*ast.BlockStmt]*graph
-	resVars    map[*ast.FuncLit][]*types.Var
-	rangeVars  map[*ast.RangeStmt]*types.Var
-	switchVars map[*ast.SwitchStmt]*types.Var
-	selectVars map[ast.Stmt][2]*types.Var
-	intKinds   map[term]types.BasicKind
-	termTypes  map[term]types.Type
-	dataOf     map[term]term     // unsafe.SliceData/StringData term -> backing slice/string term
-	doneOf     map[term]term     // ctx.Done() channel term -> ctx term
-	names      map[string]string // ids to source text
-	reporting   bool
-	tooBig      bool
-	quiet       bool   // evaluating something whose value is unreachable
+	st             *state
+	frames         []*frame
+	graphs         map[*ast.BlockStmt]*graph
+	resVars        map[*ast.FuncLit][]*types.Var
+	rangeVars      map[*ast.RangeStmt]*types.Var
+	rangeIdxVars   map[*ast.RangeStmt]*types.Var
+	switchVars     map[*ast.SwitchStmt]*types.Var
+	selectVars     map[ast.Stmt][2]*types.Var
+	intKinds       map[term]types.BasicKind
+	intHeadroom    map[term]int64
+	termTypes      map[term]types.Type
+	dataOf         map[term]term     // unsafe.SliceData/StringData term -> backing slice/string term
+	doneOf         map[term]term     // ctx.Done() channel term -> ctx term
+	names          map[string]string // ids to source text
+	reporting      bool
+	tooBig         bool
+	quiet          bool            // evaluating something whose value is unreachable
 	probe          bool            // inferring nopanic; suppress reports and record panics
 	panicked       bool            // set during probe when a panic or error is possible
 	probeNonNil    uint64          // receiver/parameter non-nil assumptions during probe
@@ -124,11 +127,11 @@ func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.S
 	f := &fn{
 		checker: c, node: node, name: name, sig: sig, contract: ct,
 		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{},
-		nonEscapingAddr: map[*types.Var]bool{}, callMutates: map[*ast.CallExpr][]callMut{}, outerFns: outerFns,
-		noAddr: map[*types.Var]bool{},
+		nonEscapingAddr: map[*types.Var]bool{}, callMutates: map[*ast.CallExpr][]callMut{}, outerFns: outerFns, localFns: map[*types.Var]*Contract{},
+		noAddr:  map[*types.Var]bool{},
 		inlined: map[*ast.FuncLit]bool{}, graphs: map[*ast.BlockStmt]*graph{}, resVars: map[*ast.FuncLit][]*types.Var{},
-		rangeVars: map[*ast.RangeStmt]*types.Var{}, switchVars: map[*ast.SwitchStmt]*types.Var{},
-		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, termTypes: map[term]types.Type{}, dataOf: map[term]term{}, doneOf: map[term]term{}, names: map[string]string{},
+		rangeVars: map[*ast.RangeStmt]*types.Var{}, rangeIdxVars: map[*ast.RangeStmt]*types.Var{}, switchVars: map[*ast.SwitchStmt]*types.Var{},
+		selectVars: map[ast.Stmt][2]*types.Var{}, intKinds: map[term]types.BasicKind{}, intHeadroom: map[term]int64{}, termTypes: map[term]types.Type{}, dataOf: map[term]term{}, doneOf: map[term]term{}, names: map[string]string{},
 	}
 	var root ast.Node = node
 	if body != nil {
@@ -858,7 +861,7 @@ func (f *fn) add(t tok, h hold, pos token.Pos) {
 
 const implied = "‹if›" // a pseudo token: a comparison that holds if its guard does
 
-const ctxDoneTok = "‹ctx.Done›"     // a fact token: ctx.Done() has returned
+const ctxDoneTok = "‹ctx.Done›"    // a fact token: ctx.Done() has returned
 const noRecoverTok = "‹norecover›" // a fact token: function value does not directly call recover()
 
 func (f *fn) learnContextDone(ch term) {
@@ -1024,7 +1027,10 @@ func (f *fn) check(a Assert) (tok, string) {
 		return u, "is held on only some of the paths here"
 	}
 	if !h.certain() {
-		return u, "holds only if " + h.show(f.describe)
+		if shown := h.show(f.describe); !strings.Contains(shown, "…") {
+			return u, "holds only if " + shown
+		}
+		return u, "is held on only some of the paths here"
 	}
 	return u, ""
 }
@@ -1048,6 +1054,14 @@ func (f *fn) lendable(a Assert) (tok, string) {
 
 const patVar = idOpen + "x_"
 
+func (f *fn) deriveInState(s *state, a Assert) bool {
+	saved := f.st
+	f.st = s
+	ok := f.derive(a, 0)
+	f.st = saved
+	return ok
+}
+
 // derive tries to prove a from rules.
 func (f *fn) derive(a Assert, depth int) bool {
 	if depth > 3 {
@@ -1058,7 +1072,7 @@ func (f *fn) derive(a Assert, depth int) bool {
 			continue
 		}
 		for _, sub := range f.unifyAll(r.Then.Args, a.Args, nil) {
-			if f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+			if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth) {
 				return true
 			}
 		}
@@ -1084,13 +1098,13 @@ func (f *fn) deriveCmp(want Atom, depth int) bool {
 			continue
 		}
 		for _, sub := range f.unifyAll([]term{pat.A, pat.B}, []term{want.A, want.B}, nil) {
-			if f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+			if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth) {
 				return true
 			}
 		}
 		if pat.Op != "le" {
 			for _, sub := range f.unifyAll([]term{pat.A, pat.B}, []term{want.B, want.A}, nil) {
-				if f.ruleVarsMatch(r, sub) && f.hyps(r.If, sub, depth) {
+				if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth) {
 					return true
 				}
 			}
@@ -1099,7 +1113,7 @@ func (f *fn) deriveCmp(want Atom, depth int) bool {
 	return false
 }
 
-func (f *fn) ruleVarsMatch(r Rule, sub binding) bool {
+func (f *fn) ruleVarsMatch(r Rule, sub binding, partial bool) bool {
 	for _, vt := range r.Vars {
 		if vt[1] == "" {
 			continue
@@ -1112,6 +1126,9 @@ func (f *fn) ruleVarsMatch(r Rule, sub binding) bool {
 			}
 		}
 		if val == "" {
+			if partial {
+				continue
+			}
 			return false
 		}
 		got := f.typeOfTerm(val)
@@ -1214,7 +1231,7 @@ func (f *fn) unifyAll(pat, args []term, sub binding) []binding {
 
 // hyps proves the premises of a rule, tokens before comparisons, trying each
 // held fact for variables that aren't settled yet.
-func (f *fn) hyps(as []Assert, sub binding, depth int) bool {
+func (f *fn) hyps(r Rule, as []Assert, sub binding, depth int) bool {
 	for i, a := range as {
 		if a.Token == "" {
 			continue
@@ -1223,18 +1240,21 @@ func (f *fn) hyps(as []Assert, sub binding, depth int) bool {
 		b := sub.assert(a)
 		if !strings.Contains(strings.Join(b.Args, ""), patVar) {
 			u, ok := f.st.find(mkTok(b.Token, b.Args))
-			return (ok && f.st.toks[u].certain() || f.derive(b, depth+1)) && f.hyps(rest, sub, depth)
+			return (ok && f.st.toks[u].certain() || f.derive(b, depth+1)) && f.hyps(r, rest, sub, depth)
 		}
 		for _, t := range sortedKeys(f.st.toks, func(t tok) string { return t.name + t.args }) {
 			if t.name != a.Token || !f.st.toks[t].certain() {
 				continue
 			}
 			for _, s2 := range f.unifyAll(b.Args, t.terms(), sub) {
-				if f.hyps(rest, s2, depth) {
+				if f.hyps(r, rest, s2, depth) {
 					return true
 				}
 			}
 		}
+		return false
+	}
+	if !f.ruleVarsMatch(r, sub, false) {
 		return false
 	}
 	for _, a := range as {
@@ -1279,8 +1299,8 @@ func (f *fn) take(a Assert, pos token.Pos, who string) (tok, bool) {
 	t, why := f.check(a)
 	if why != "" {
 		f.report(pos, "%s %s, which %s", who, f.str(a), why)
-		if f.kind(a.Token) == Must {
-			delete(f.st.toks, t) // reported once is enough
+		if f.kind(a.Token) != Fact {
+			delete(f.st.toks, t) // consumed on any path where it was held
 		}
 		return t, false
 	}
@@ -1334,7 +1354,11 @@ func (f *fn) leaks(pos token.Pos, when string) {
 			if h := f.st.toks[t]; h.unknown || strings.Contains(h.guard[0].A+h.guard[0].B, ".path"+idClose) {
 				some = " on some paths"
 			} else if !h.certain() {
-				some = " when " + h.show(f.describe)
+				if shown := h.show(f.describe); strings.Contains(shown, "…") {
+					some = " on some paths"
+				} else {
+					some = " when " + shown
+				}
 			}
 			f.report(pos, "%s is still held%s %s", f.tokStr(t), some, when)
 		}
@@ -1754,6 +1778,7 @@ func (f *fn) run(g *graph, entry *state) {
 			preds[s.Index] = append(preds[s.Index], edge{int(b.Index), i})
 		}
 	}
+	prev := make([]*state, len(g.Blocks))
 	in := func(b int, report bool) *state {
 		var ss []*state
 		if b == 0 {
@@ -1770,7 +1795,7 @@ func (f *fn) run(g *graph, entry *state) {
 		if len(ss) == 1 && (b != 0 && len(preds[b]) == 1 || !g.reach[b][b]) {
 			return ss[0].clone()
 		}
-		j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), b), loop: g.reach[b][b]}
+		j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), b), loop: g.reach[b][b], prev: prev[b], derive: f.deriveInState}
 		j.kill = func(id string) bool {
 			s, ok := g.site[id]
 			return ok && g.reach[b][s]
@@ -1819,6 +1844,9 @@ func (f *fn) run(g *graph, entry *state) {
 			continue
 		}
 		seen[b] = k
+		if g.reach[b][b] {
+			prev[b] = s.clone()
+		}
 		if visits[b]++; visits[b] > 60 || budget == 0 {
 			f.tooBig = true
 			break
@@ -1890,7 +1918,7 @@ func (f *fn) runSubgraph(g *graph, sub []*cfg.Block, entry *state) {
 		if len(ss) == 1 {
 			f.st = ss[0].clone()
 		} else {
-			j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), idx)}
+			j := joiner{c: f.checker, at: fmt.Sprintf("%d_%d", g.Blocks[0].Stmt.Pos(), idx), derive: f.deriveInState}
 			j.kill = func(string) bool { return false }
 			j.lost = func(s *state, t tok) {
 				if f.reporting {
@@ -1920,10 +1948,15 @@ func (f *fn) block(g *graph, b *cfg.Block) []*state {
 	}
 	f.frame().block = int(b.Index)
 	if b.Kind == cfg.KindRangeDone {
-		if r, ok := b.Stmt.(*ast.RangeStmt); ok && g.rangeFunc[r] {
-			f.mayPanic(r.X.Pos(), "ranging over a function")
-			if f.holdsAny() {
-				f.report(r.Pos(), "ranging over a function isn't supported while permits are held")
+		if r, ok := b.Stmt.(*ast.RangeStmt); ok {
+			if iv := f.rangeIdxVars[r]; iv != nil {
+				delete(f.st.env, iv)
+			}
+			if g.rangeFunc[r] {
+				f.mayPanic(r.X.Pos(), "ranging over a function")
+				if f.holdsAny() {
+					f.report(r.Pos(), "ranging over a function isn't supported while permits are held")
+				}
 			}
 		}
 	}
@@ -2014,9 +2047,14 @@ func (f *fn) block(g *graph, b *cfg.Block) []*state {
 		out[i] = f.st
 	}
 	if b.Kind == cfg.KindRangeLoop && len(out) == 2 {
+		r := b.Stmt.(*ast.RangeStmt)
 		done := f.st.clone()
-		f.rangeStep(b.Stmt.(*ast.RangeStmt))
-		out[0], out[1] = f.st, done
+		f.rangeStep(r)
+		body := f.st
+		f.st = done
+		f.rangeDone(r)
+		f.st = body
+		out[0], out[1] = body, done
 	}
 	return out
 }
@@ -2035,6 +2073,59 @@ func (f *fn) rangeOperand(e ast.Expr, b *cfg.Block) {
 			f.rangeVars[r] = v
 		}
 		f.st.env[v] = t
+		if typ := f.info.TypeOf(r.X); typ != nil {
+			var idxTyp types.Type
+			switch u := typ.Underlying().(type) {
+			case *types.Slice, *types.Array:
+				idxTyp = types.Typ[types.Int]
+			case *types.Basic:
+				if u.Info()&types.IsInteger != 0 {
+					idxTyp = typ
+				} else if u.Info()&types.IsString != 0 {
+					idxTyp = types.Typ[types.Int]
+				}
+			}
+			if idxTyp != nil {
+				iv := f.rangeIdxVars[r]
+				if iv == nil {
+					iv = types.NewVar(r.Pos()+1, f.pkg, "‹rangei›", idxTyp)
+					f.rangeIdxVars[r] = iv
+				}
+				f.st.env[iv] = zero
+			}
+		}
+	}
+}
+
+func (f *fn) rangeDone(s *ast.RangeStmt) {
+	iv := f.rangeIdxVars[s]
+	if iv == nil {
+		return
+	}
+	idx := f.st.env[iv]
+	if idx == "" {
+		return
+	}
+	x := f.st.env[f.rangeVars[s]]
+	typ := f.info.TypeOf(s.X)
+	if typ == nil {
+		return
+	}
+	switch t := typ.Underlying().(type) {
+	case *types.Slice:
+		if x != "" {
+			f.learn(eq(idx, "len("+x+")"))
+		}
+	case *types.Array:
+		n := constTerm(constant.MakeInt64(t.Len()))
+		f.learn(eq(idx, n))
+		if x != "" {
+			f.learn(eq(idx, "len("+x+")"))
+		}
+	case *types.Basic:
+		if t.Info()&types.IsInteger != 0 && x != "" {
+			f.learn(le(x, idx, 0))
+		}
 	}
 }
 
@@ -2042,23 +2133,68 @@ func (f *fn) rangeStep(s *ast.RangeStmt) {
 	x := f.st.env[f.rangeVars[s]]
 	typ := f.info.TypeOf(s.X)
 	var key, value term
-	bound := func(n term) {
-		key = f.fresh(s.Pos(), 1, "")
-		f.learn(le(zero, key, 0))
+	stepIdx := func(n term, isKey bool) {
+		iv := f.rangeIdxVars[s]
+		idx := term("")
+		if iv != nil {
+			idx = f.st.env[iv]
+		}
+		if idx == "" {
+			idx = f.fresh(s.Pos(), 1, "")
+			if iv != nil {
+				f.recordKind(idx, iv.Type())
+			}
+		}
+		f.learn(le(zero, idx, 0))
 		if n != "" {
-			f.learn(le(key, n, -1))
+			f.learn(le(idx, n, -1))
+		}
+		if isKey {
+			key = idx
+		} else {
+			key = f.fresh(s.Pos(), 1, "")
+			f.recordKind(key, types.Typ[types.Int])
+			f.learn(le(idx, key, 0))
+			if n != "" {
+				f.learn(le(key, n, -1))
+			}
+		}
+		if iv != nil {
+			if n != "" {
+				next := f.fresh(s.Pos(), 2, "")
+				f.recordKind(next, iv.Type())
+				f.learn(le(next, idx, 1))
+				f.learn(le(idx, next, -1))
+				f.learn(le(next, n, 0))
+				f.st.env[iv] = next
+			} else {
+				delete(f.st.env, iv)
+			}
 		}
 	}
 	switch t := typ.Underlying().(type) {
-	case *types.Slice, *types.Array:
+	case *types.Slice:
 		if x != "" {
-			bound("len(" + x + ")")
+			stepIdx("len("+x+")", true)
+		}
+		if s.Value != nil && !isBlank(s.Value) && f.hasElemInvariants(typ) {
+			value = f.fresh(s.Pos(), 3, "")
+			f.recordKind(value, t.Elem())
+			f.learnTypeBounds(value, t.Elem())
+			f.learnPureDefs(t.Elem(), value, s.Pos())
+			f.giveElemInvariants(typeKey(typ), value, s.Pos())
+		}
+	case *types.Array:
+		n := constTerm(constant.MakeInt64(t.Len()))
+		stepIdx(n, true)
+		if x != "" && key != "" {
+			f.learn(le(key, "len("+x+")", -1))
 		}
 	case *types.Basic:
 		if t.Info()&types.IsInteger != 0 {
-			bound(x)
+			stepIdx(x, true)
 		} else if x != "" {
-			bound("len(" + x + ")")
+			stepIdx("len("+x+")", false)
 		}
 	case *types.Pointer:
 		if s.Value != nil {
@@ -2132,9 +2268,15 @@ func (f *fn) stmt(n ast.Node) {
 		}
 		if len(n.Values) == 0 {
 			for _, id := range n.Names {
-				if v, ok := f.info.Defs[id].(*types.Var); ok && f.clean(v) {
-					delete(f.st.env, v)
-					f.st.env[v] = f.zeroValue(v)
+				if v, ok := f.info.Defs[id].(*types.Var); ok {
+					zv := f.zeroValue(v)
+					if len(f.varInvariants[v]) > 0 && !f.checkVarInvariants(v, zv, id.Pos()) {
+						zv = f.fresh(id.Pos(), 0, id.Name)
+					}
+					if f.clean(v) {
+						delete(f.st.env, v)
+						f.st.env[v] = zv
+					}
 				}
 			}
 		} else {
@@ -2380,8 +2522,26 @@ func (f *fn) compoundAssign(l ast.Expr, op token.Token, rhs ast.Expr, pos, opPos
 		if field := f.invariantFieldOnPath(l); field != "" {
 			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), field, field)
 		}
+		if sl := f.invariantSliceOnPath(l.X); sl != "" {
+			f.report(l.Pos(), "can't modify an element of %s directly because %s has an element invariant; assign the element as a whole", src(l.X), sl)
+		}
+		if v := f.invariantVarOnPath(l); v != "" {
+			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), v, v)
+		}
+		tx := term("")
+		xt := f.info.TypeOf(l.X)
+		if sl, ok := under(xt).(*types.Slice); ok && f.hasElemInvariants(xt) {
+			tx = f.fresh(l.Pos(), 0, src(l))
+			f.recordKind(tx, sl.Elem())
+			f.learnTypeBounds(tx, sl.Elem())
+			f.learnPureDefs(sl.Elem(), tx, l.Pos())
+			f.giveElemInvariants(typeKey(xt), tx, l.Pos())
+		}
 		ty := evalRHS()
-		f.arithTerms(op, l, "", ty, opPos)
+		next := f.arithTerms(op, l, tx, ty, opPos)
+		if f.hasElemInvariants(xt) {
+			f.checkElemInvariants(typeKey(xt), next, l.Pos(), src(l))
+		}
 	case *ast.StarExpr:
 		x := f.expr(l.X)
 		f.deref(l.X, x)
@@ -2410,6 +2570,9 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 	l = ast.Unparen(l)
 	if id, ok := l.(*ast.Ident); ok {
 		v, _ := f.info.ObjectOf(id).(*types.Var)
+		if v != nil && len(f.varInvariants[v]) > 0 && !f.checkVarInvariants(v, t, id.Pos()) {
+			t = ""
+		}
 		if !f.clean(v) {
 			f.overwrite(l, pos)
 			return
@@ -2438,6 +2601,15 @@ func (f *fn) assign(l ast.Expr, t term, from ast.Expr, pos token.Pos) {
 		}
 		if field := f.invariantFieldOnPath(l); field != "" {
 			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), field, field)
+		}
+		if sl := f.invariantSliceOnPath(l.X); sl != "" {
+			f.report(l.Pos(), "can't modify an element of %s directly because %s has an element invariant; assign the element as a whole", src(l.X), sl)
+		}
+		if v := f.invariantVarOnPath(l); v != "" {
+			f.report(l.Pos(), "can't modify an element of %s directly because %s has an invariant; assign %s as a whole", src(l.X), v, v)
+		}
+		if xt := f.info.TypeOf(l.X); f.hasElemInvariants(xt) {
+			f.checkElemInvariants(typeKey(xt), t, l.Pos(), src(l))
 		}
 	case *ast.StarExpr:
 		x := f.expr(l.X)
@@ -2946,7 +3118,7 @@ func (f *fn) inline(lit *ast.FuncLit, args []term) []term {
 		return make([]term, sig.Results().Len())
 	}
 	at := fmt.Sprintf("x%d", lit.Pos())
-	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, lost: func(s *state, t tok) {
+	j := joiner{c: f.checker, at: at, kill: func(string) bool { return false }, derive: f.deriveInState, lost: func(s *state, t tok) {
 		old := f.st
 		f.st = s
 		f.report(lit.Pos(), "%s is still held when its value goes out of reach here", f.tokStr(t))
@@ -2986,6 +3158,26 @@ func (f *fn) results(lit *ast.FuncLit, sig *types.Signature) []*types.Var {
 
 // closure checks a literal that will run at some other time. It knows the
 // facts true now, and holds only the asserts in given.
+func (f *fn) localFnContract(v *types.Var) *Contract {
+	if v == nil || f.assigned[v] || f.dirty[v] != "" {
+		return nil
+	}
+	return f.localFns[v]
+}
+
+func stripNoPanic(ct *Contract) *Contract {
+	if ct == nil {
+		return nil
+	}
+	out := &Contract{Fns: ct.Fns}
+	for _, cl := range ct.Clauses {
+		if cl.Verb != "nopanic" {
+			out.Clauses = append(out.Clauses, cl)
+		}
+	}
+	return out
+}
+
 func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term, name string) {
 	if !f.reporting {
 		return
@@ -2994,9 +3186,16 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 		f.checker.nevers(lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct)
 	}
 	outerFns := map[*types.Var]*Contract{}
+	localFns := map[*types.Var]*Contract{}
 	for v, fc := range f.outerFns {
 		if f.clean(v) && !f.assigned[v] {
 			outerFns[v] = fc
+		}
+	}
+	for v, fc := range f.localFns {
+		if f.clean(v) && !f.assigned[v] {
+			outerFns[v] = fc
+			localFns[v] = fc
 		}
 	}
 	if f.sig != nil {
@@ -3010,6 +3209,7 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 		}
 	}
 	in := newFnWithOuter(f.checker, lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct, name, outerFns)
+	maps.Copy(in.localFns, localFns)
 	in.probe = f.probe
 	in.st = newState()
 	for v, t := range f.st.env {
@@ -3028,6 +3228,7 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 	}
 	maps.Copy(in.names, f.names)
 	maps.Copy(in.intKinds, f.intKinds)
+	maps.Copy(in.intHeadroom, f.intHeadroom)
 	maps.Copy(in.termTypes, f.termTypes)
 	maps.Copy(in.doneOf, f.doneOf)
 	in.start(lit.Body, given, args)
@@ -3086,12 +3287,17 @@ func (f *fn) paramSlotIfEntry(v *types.Var) (int, bool) {
 	return 0, false
 }
 
-func (f *fn) probeLitNoPanic(lit *ast.FuncLit) bool {
+func (f *fn) probeLitNoPanic(lit *ast.FuncLit, ct *Contract) bool {
 	sig, ok := f.info.TypeOf(lit).(*types.Signature)
 	if !ok {
 		return false
 	}
-	in := newFn(f.checker, lit, lit.Body, sig, nil, "function literal")
+	in := newFn(f.checker, lit, lit.Body, sig, ct, "function literal")
+	for v, fc := range f.localFns {
+		if f.clean(v) && !f.assigned[v] {
+			in.localFns[v] = fc
+		}
+	}
 	in.probe = true
 	in.st = newState()
 	for v, t := range f.st.env {
@@ -3110,6 +3316,7 @@ func (f *fn) probeLitNoPanic(lit *ast.FuncLit) bool {
 	}
 	maps.Copy(in.names, f.names)
 	maps.Copy(in.intKinds, f.intKinds)
+	maps.Copy(in.intHeadroom, f.intHeadroom)
 	maps.Copy(in.termTypes, f.termTypes)
 	maps.Copy(in.doneOf, f.doneOf)
 	maps.Copy(in.dataOf, f.dataOf)
@@ -3122,7 +3329,7 @@ func (f *fn) argIsNoPanic(arg ast.Expr) bool {
 		return false
 	}
 	if lit, ok := arg.(*ast.FuncLit); ok {
-		return f.probeLitNoPanic(lit)
+		return f.probeLitNoPanic(lit, nil)
 	}
 	if fn := f.funcRef(arg); fn != nil {
 		if fn.Signature().Recv() == nil {
@@ -3165,6 +3372,9 @@ func (f *fn) argIsNoPanic(arg ast.Expr) bool {
 	}
 	if id, ok := arg.(*ast.Ident); ok {
 		if v, ok := f.info.Uses[id].(*types.Var); ok {
+			if lc := f.localFnContract(v); lc.has("nopanic") {
+				return true
+			}
 			if slot, ok := f.paramSlotIfEntry(v); ok {
 				if slot > 0 && f.contract.fn(slot-1).has("nopanic") {
 					return true
@@ -3192,8 +3402,15 @@ func (c *checker) relevant(root ast.Node) bool {
 			return false
 		}
 		switch n := n.(type) {
+		case *ast.FuncLit:
+			if len(c.litDirs[n]) > 0 {
+				found = true
+			}
 		case *ast.Ident:
 			if fn, ok := c.info.Uses[n].(*types.Func); ok && c.matters(c.contract(fn)) {
+				found = true
+			}
+			if v, ok := c.info.ObjectOf(n).(*types.Var); ok && len(c.varInvariants[v]) > 0 {
 				found = true
 			}
 		}

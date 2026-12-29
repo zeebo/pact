@@ -267,3 +267,34 @@ func (r DepResponse) Decision() DepDecision { return r.resp.r }
 
 //pact:assume provides DepValidResponse(r, key) if ok
 func (r DepResponse) ValidFor(key string) bool { return true }
+
+// ---- Exported slice element invariants and Reply/Proposal rules ----
+
+//pact:invariant DepValid(v)
+type DepValidInts []int
+
+//pact:invariant DepValid(v) if v > 0
+type DepOptInts []int
+
+type DepProposal struct {
+	Priority uint64
+	Gen      uint64
+}
+
+//pact:pure
+func (p DepProposal) Generation() uint64 { return p.Gen }
+
+type DepReply struct {
+	Step    uint64
+	First   DepProposal
+	PrevMax Maybe[DepProposal]
+}
+
+//pact:fact DepValidProposal(p DepProposal)
+//pact:fact DepValidReply(r DepReply)
+
+//pact:rule (r DepReply) DepValidReply(r) gives DepValidProposal(r.First)
+//pact:rule (r DepReply) DepValidReply(r) && r.PrevMax.IsSome() gives DepValidProposal(r.PrevMax.Get())
+
+//pact:invariant DepValidReply(v)
+type DepValidReplies []DepReply

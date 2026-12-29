@@ -27,9 +27,10 @@ func mkTok(name string, args []term) tok { return tok{name, strings.Join(args, "
 // A hold says when a token is held: always (no guard), or exactly when a guard
 // is true, or on some unknown set of paths.
 type hold struct {
-	guard   [4]Atom // conditions that all mean the same; the first is zero if unconditional
+	guard   [4]Atom // conditions that all mean the same (or, if suff, each implies the fact); first is zero if unconditional
 	and     [4]Atom
 	unknown bool
+	suff    bool
 }
 
 func when(a Atom) hold { return hold{guard: [4]Atom{a}} }
@@ -144,16 +145,55 @@ func (s *state) learn(a Atom) {
 			}
 			continue
 		}
+		if !h.suff {
+			for _, g := range h.guard {
+				if g == (Atom{}) {
+					break
+				}
+				if s.entails(g) {
+					s.toks[t] = hold{}
+					break
+				} else if s.entails(g.not()) {
+					delete(s.toks, t)
+					break
+				}
+			}
+			continue
+		}
+		settled := false
 		for _, g := range h.guard {
 			if g == (Atom{}) {
 				break
 			}
 			if s.entails(g) {
 				s.toks[t] = hold{}
+				settled = true
 				break
-			} else if s.entails(g.not()) {
+			}
+		}
+		if settled {
+			continue
+		}
+		var rem [4]Atom
+		rn := 0
+		changed := false
+		for _, g := range h.guard {
+			if g == (Atom{}) {
+				break
+			}
+			if s.entails(g.not()) {
+				changed = true
+				continue
+			}
+			rem[rn] = g
+			rn++
+		}
+		if changed {
+			if rn == 0 {
 				delete(s.toks, t)
-				break
+			} else {
+				h.guard = rem
+				s.toks[t] = h
 			}
 		}
 	}
@@ -311,11 +351,13 @@ func ids(t string) (out []string) {
 
 // joiner merges the states arriving at one point.
 type joiner struct {
-	c    *checker
-	at   string               // names the point, for the ids of merged variables
-	loop bool                 // true at loop headers (avoid widening intervals)
-	kill func(id string) bool // the id may mean different things in different states
-	lost func(*state, tok)    // a must token became unreachable
+	c      *checker
+	at     string                    // names the point, for the ids of merged variables
+	loop   bool                      // true at loop headers (avoid widening intervals)
+	prev   *state                    // previous converged/iterated state at this block (for loop widening)
+	kill   func(id string) bool      // the id may mean different things in different states
+	lost   func(*state, tok)         // a must token became unreachable
+	derive func(*state, Assert) bool // optional rule derivation in a pre-join state
 }
 
 // join returns a state that is true of every input. A must token held in only
@@ -362,6 +404,14 @@ func (j *joiner) join(in []*state) *state {
 
 	out := newState()
 	groups := map[string]string{}
+	type phiInfo struct {
+		id  string
+		typ types.Type
+	}
+	var intPhis []string
+	var phis []phiInfo
+	phiSeen := map[string]bool{}
+	intPhiSeen := map[string]bool{}
 	for _, v := range slices.SortedFunc(maps.Keys(pre[0].env), byPos) {
 		same, missing := true, false
 		tuple := ""
@@ -386,6 +436,14 @@ func (j *joiner) join(in []*state) *state {
 				s.atoms[eq(id, s.env[v])] = true
 				s.th = nil
 			}
+		}
+		if !phiSeen[id] {
+			phiSeen[id] = true
+			phis = append(phis, phiInfo{id: id, typ: v.Type()})
+		}
+		if b, ok := under(v.Type()).(*types.Basic); ok && b.Info()&types.IsInteger != 0 && !intPhiSeen[id] {
+			intPhiSeen[id] = true
+			intPhis = append(intPhis, id)
 		}
 		out.env[v] = id
 	}
@@ -479,6 +537,71 @@ func (j *joiner) join(in []*state) *state {
 			out.atoms[a] = true
 		}
 	}
+	if len(intPhis) > 0 && len(intPhis) <= 16 {
+		var upperBounds []string
+		upperSeen := map[string]bool{}
+		for _, s := range pre {
+			for a := range s.atoms {
+				if a.Op == "le" && !isConst(a.B) && !bad(a.B) && !intPhiSeen[a.B] && !upperSeen[a.B] {
+					upperSeen[a.B] = true
+					upperBounds = append(upperBounds, a.B)
+				}
+			}
+		}
+		allEntail := func(a Atom) bool {
+			return !slices.ContainsFunc(pre, func(s *state) bool { return !s.entails(a) })
+		}
+		for _, a := range intPhis {
+			if allEntail(le(zero, a, -1)) {
+				out.atoms[le(zero, a, -1)] = true
+			} else if allEntail(le(zero, a, 0)) {
+				out.atoms[le(zero, a, 0)] = true
+			}
+			if len(upperBounds) <= 16 {
+				for _, u := range upperBounds {
+					if allEntail(le(a, u, -1)) {
+						out.atoms[le(a, u, -1)] = true
+					} else if allEntail(le(a, u, 0)) {
+						out.atoms[le(a, u, 0)] = true
+					}
+				}
+			}
+			for _, b := range intPhis {
+				if a == b {
+					continue
+				}
+				for _, k := range [3]int64{-1, 0, 1} {
+					if allEntail(le(a, b, k)) {
+						out.atoms[le(a, b, k)] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if j.loop && j.prev != nil {
+		pth := j.prev.theory()
+		for a := range out.atoms {
+			if a.Op != "le" {
+				continue
+			}
+			if strings.HasPrefix(a.A, prefix) && isConst(a.B) {
+				if c, ok := intConst(a.B); ok && c > -(1<<60) && c < 1<<60 && j.prev.mentions(a.A) {
+					d, okPrev := pth.dist(pth.norm(a.A), zero)
+					if !okPrev || c+a.K > d {
+						delete(out.atoms, a)
+					}
+				}
+			} else if isConst(a.A) && strings.HasPrefix(a.B, prefix) {
+				if c, ok := intConst(a.A); ok && c > -(1<<60) && c < 1<<60 && j.prev.mentions(a.B) {
+					d, okPrev := pth.dist(zero, pth.norm(a.B))
+					if !okPrev || c-a.K < -d {
+						delete(out.atoms, a)
+					}
+				}
+			}
+		}
+	}
 	if !j.loop {
 		for _, id := range groups {
 			hasLo, hasHi := true, true
@@ -510,6 +633,41 @@ func (j *joiner) join(in []*state) *state {
 			}
 			if hasHi {
 				out.atoms[le(id, intTerm(hi), 0)] = true
+			}
+		}
+	}
+
+	// Materialize rule-derived unary facts about phi variables before joining
+	// tokens, so facts derived from local terms that die at the join survive.
+	if j.derive != nil && len(phis) > 0 && len(*j.c.rules) > 0 {
+		var ruleToks []string
+		seenTok := map[string]bool{}
+		for _, r := range *j.c.rules {
+			if !r.Becomes && r.Then.Token != "" && len(r.Then.Args) == 1 && j.c.kind(r.Then.Token) == Fact && !seenTok[r.Then.Token] {
+				seenTok[r.Then.Token] = true
+				ruleToks = append(ruleToks, r.Then.Token)
+			}
+		}
+		slices.Sort(ruleToks)
+		for _, tk := range ruleToks {
+			td := j.c.tokens[tk]
+			if td == nil || len(td.Params) != 1 {
+				continue
+			}
+			for _, p := range phis {
+				if p.typ == nil || (!td.Loose[0] && canonType(p.typ) != td.Params[0]) {
+					continue
+				}
+				want := mkTok(tk, []term{p.id})
+				a := Assert{Token: tk, Args: []term{p.id}}
+				for _, s := range pre {
+					if u, ok := s.find(want); ok && s.toks[u].certain() {
+						continue
+					}
+					if j.derive(s, a) {
+						s.toks[want] = hold{}
+					}
+				}
 			}
 		}
 	}
@@ -649,7 +807,7 @@ func (j *joiner) join(in []*state) *state {
 				if onPath {
 					path = eq(prefix+"path"+idClose, fmt.Sprint(occ[0].ok))
 				}
-				if g, ok := findGuard(pre, func(k int) (hold, bool) { return occ[k].h, occ[k].ok }, cand, bad, alias); ok {
+				if g, ok := findGuard(pre, func(k int) (hold, bool) { return occ[k].h, occ[k].ok }, fact, bad, alias); ok {
 					for i := range g.guard {
 						if onPath && (g.guard[i] == Atom{} || i == len(g.guard)-1) {
 							g.guard[i] = path
@@ -792,13 +950,17 @@ func invert(m map[string]string) map[string]bool {
 }
 
 // findGuard looks for a condition that is true in exactly the inputs that hold
-// the token.
-func findGuard(pre []*state, occ func(int) (hold, bool), _ map[Atom]bool, bad func(string) bool, alias func(*state, string) []string) (hold, bool) {
+// the token (or, for facts, a sufficient condition that holds on at least one
+// input that holds the fact and is false on every input that doesn't).
+func findGuard(pre []*state, occ func(int) (hold, bool), fact bool, bad func(string) bool, alias func(*state, string) []string) (hold, bool) {
 	cands := map[Atom]bool{}
 	for i, s := range pre {
 		h, ok := occ(i)
 		if h.unknown || h.and[0] != (Atom{}) {
-			return hold{}, false
+			if !fact {
+				return hold{}, false
+			}
+			ok, h = false, hold{}
 		}
 		add := func(a Atom, neg bool) {
 			for _, x := range alias(s, a.A) {
@@ -822,34 +984,75 @@ func findGuard(pre []*state, occ func(int) (hold, bool), _ map[Atom]bool, bad fu
 		}
 		for a := range s.atoms {
 			add(a, !ok)
+			if fact && ok && !h.certain() {
+				add(a, true)
+			}
 		}
 	}
-	var out hold
-	n := 0
+	var exact, suffSimple, suffComp []Atom
 	for _, g := range slices.SortedFunc(maps.Keys(cands), cmpAtom) {
 		if bad(g.A) || bad(g.B) || g.A == g.B {
 			continue
 		}
-		good := true
+		goodExact, goodSuff, someTrue := true, fact, false
 		for i, s := range pre {
 			h, ok := occ(i)
+			if h.unknown || h.and[0] != (Atom{}) {
+				ok, h = false, hold{}
+			}
 			switch {
 			case !ok:
-				good = s.entails(g.not())
+				neg := s.entails(g.not())
+				goodExact = goodExact && neg
+				goodSuff = goodSuff && neg
 			case h.certain():
-				good = s.entails(g)
+				pos := s.entails(g)
+				goodExact = goodExact && pos
+				if !s.entails(g.not()) {
+					someTrue = true
+				}
 			default:
 				th := s.theory()
-				good = slices.ContainsFunc(h.guard[:], func(hg Atom) bool {
+				eqv := slices.ContainsFunc(h.guard[:], func(hg Atom) bool {
 					return hg != (Atom{}) && atomsEquiv(th, hg, g)
 				})
+				if !eqv && fact {
+					neg := s.entails(g.not())
+					goodExact = goodExact && neg
+					goodSuff = goodSuff && neg
+				} else {
+					goodExact = goodExact && eqv
+					goodSuff = goodSuff && eqv
+					if eqv && !s.entails(g.not()) {
+						someTrue = true
+					}
+				}
 			}
-			if !good {
+			if !goodExact && !goodSuff {
 				break
 			}
 		}
-		if good && n < len(out.guard) {
+		if goodExact && (!fact || someTrue) {
+			exact = append(exact, g)
+		} else if goodSuff && someTrue {
+			if (atomicID(g.A) || isConst(g.A)) && (atomicID(g.B) || isConst(g.B)) {
+				suffSimple = append(suffSimple, g)
+			} else {
+				suffComp = append(suffComp, g)
+			}
+		}
+	}
+	var out hold
+	n := 0
+	for i, list := range [][]Atom{exact, suffSimple, suffComp} {
+		for _, g := range list {
+			if n == len(out.guard) {
+				break
+			}
 			out.guard[n] = g
+			if i > 0 {
+				out.suff = true
+			}
 			n++
 		}
 	}

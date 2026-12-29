@@ -134,17 +134,19 @@ var prelude string
 // including those of its imports, but not those that are visible everywhere.
 // Slices are sorted, so encoding is stable.
 type exports struct {
-	Contracts     []named[Contract]
-	Tokens        []named[TokenDecl]
-	Defs          []named[Def]    // by token@field
-	Ops           []named[TypeOp] // by type#operation
-	Invariants    []Invariant
-	ZeroUnsafeInv []string
-	PureZero      []named[string]
-	Rules         []Rule
-	Consts        []string
-	Owned         []string
-	Recovers      []string
+	Contracts      []named[Contract]
+	Tokens         []named[TokenDecl]
+	Defs           []named[Def]    // by token@field
+	Ops            []named[TypeOp] // by type#operation
+	Invariants     []Invariant
+	ZeroUnsafeInv  []string
+	ElemInvariants []Invariant
+	ZeroUnsafeElem []string
+	PureZero       []named[string]
+	Rules          []Rule
+	Consts         []string
+	Owned          []string
+	Recovers       []string
 }
 
 type named[T any] struct {
@@ -152,7 +154,7 @@ type named[T any] struct {
 	V   T
 }
 
-func (*exports) AFact()           {}
+func (*exports) AFact() {}
 
 type minLenReq struct {
 	Slot int   // 0 = receiver, i+1 = param i
@@ -245,32 +247,39 @@ type checker struct {
 	info  *types.Info
 	files []*ast.File
 
-	contracts     map[string]*Contract
-	tokens        map[string]*TokenDecl
-	defs          map[string]*Def
-	ops           map[string]*TypeOp
-	invariants    map[string][]Invariant // by fieldKey
-	zeroUnsafeInv map[string]bool        // struct typeKeys whose zero value breaks an invariant
-	pure          map[string]bool        // pure method funcKeys
-	pureDefs      map[string][]pureDef   // intra-package pure defining equations by receiver typeKey
-	pureZero      map[string]term        // constant result of pure method on zero receiver, by funcKey
-	rules         *[]Rule
-	consts        map[string]bool
-	owned         map[string]bool
-	recovers      map[string]bool
-	special       map[string]bool // types with operations or marked fields
+	contracts      map[string]*Contract
+	tokens         map[string]*TokenDecl
+	defs           map[string]*Def
+	ops            map[string]*TypeOp
+	invariants     map[string][]Invariant       // by fieldKey
+	zeroUnsafeInv  map[string]bool              // struct typeKeys whose zero value breaks an invariant
+	elemInvariants map[string][]Invariant       // by slice typeKey
+	varInvariants  map[*types.Var][]Invariant   // by local variable
+	litDirs        map[*ast.FuncLit][]directive // contract directives attached to a function literal
+	litVar         map[*ast.FuncLit]*types.Var  // local variable declared with v := func(...) or var v = func(...)
+	zeroUnsafeElem map[string]bool              // slice typeKeys whose element zero value breaks an invariant
+	pure           map[string]bool              // pure method funcKeys
+	pureDefs       map[string][]pureDef         // intra-package pure defining equations by receiver typeKey
+	pureZero       map[string]term              // constant result of pure method on zero receiver, by funcKey
+	rules          *[]Rule
+	consts         map[string]bool
+	owned          map[string]bool
+	recovers       map[string]bool
+	special        map[string]bool // types with operations or marked fields
 
-	side              map[string]*types.Package // packages whose contracts apply everywhere
-	sidePaths         map[string]bool
-	sideDefs          map[string]bool
-	sideOps           map[string]bool
-	sideConsts        map[string]bool
-	sideOwned         map[string]bool
-	sideInvariants    map[string]bool
-	sideZeroUnsafeInv map[string]bool
-	distrust          map[string]bool
-	workspace  string
-	reading    string // the side package being read, or ""
+	side               map[string]*types.Package // packages whose contracts apply everywhere
+	sidePaths          map[string]bool
+	sideDefs           map[string]bool
+	sideOps            map[string]bool
+	sideConsts         map[string]bool
+	sideOwned          map[string]bool
+	sideInvariants     map[string]bool
+	sideZeroUnsafeInv  map[string]bool
+	sideElemInvariants map[string]bool
+	sideZeroUnsafeElem map[string]bool
+	distrust           map[string]bool
+	workspace          string
+	reading            string // the side package being read, or ""
 
 	externs         map[ast.Expr]bool
 	body            map[token.Pos]directive // directives inside function bodies
@@ -332,12 +341,12 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 	c := &checker{
 		pass: pass, pkg: pass.Pkg, info: pass.TypesInfo, files: pass.Files, workspace: workspace, auditMode: auditMode,
 		contracts: map[string]*Contract{}, tokens: map[string]*TokenDecl{}, defs: map[string]*Def{}, ops: map[string]*TypeOp{},
-		invariants: map[string][]Invariant{}, zeroUnsafeInv: map[string]bool{}, pure: map[string]bool{}, pureDefs: map[string][]pureDef{}, pureZero: map[string]term{},
+		invariants: map[string][]Invariant{}, zeroUnsafeInv: map[string]bool{}, elemInvariants: map[string][]Invariant{}, zeroUnsafeElem: map[string]bool{}, varInvariants: map[*types.Var][]Invariant{}, litDirs: map[*ast.FuncLit][]directive{}, litVar: map[*ast.FuncLit]*types.Var{}, pure: map[string]bool{}, pureDefs: map[string][]pureDef{}, pureZero: map[string]term{},
 		rules:  new([]Rule),
 		consts: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
 		side: map[string]*types.Package{}, sidePaths: map[string]bool{},
 		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideOwned: map[string]bool{},
-		sideInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{},
+		sideInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
 		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, neverClosed: map[*types.Var]bool{},
@@ -389,6 +398,9 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		for _, inv := range e.Invariants {
 			c.addInvariant(inv)
 		}
+		for _, inv := range e.ElemInvariants {
+			c.addElemInvariant(inv)
+		}
 		for _, pz := range e.PureZero {
 			c.pureZero[pz.Key] = pz.V
 		}
@@ -398,7 +410,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		for _, l := range []struct {
 			from []string
 			to   map[string]bool
-		}{{e.Consts, c.consts}, {e.Owned, c.owned}, {e.Recovers, c.recovers}, {e.ZeroUnsafeInv, c.zeroUnsafeInv}} {
+		}{{e.Consts, c.consts}, {e.Owned, c.owned}, {e.Recovers, c.recovers}, {e.ZeroUnsafeInv, c.zeroUnsafeInv}, {e.ZeroUnsafeElem, c.zeroUnsafeElem}} {
 			for _, s := range l.from {
 				l.to[s] = true
 			}
@@ -432,6 +444,9 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 	}
 	for k := range c.invariants {
 		c.special[k[:strings.LastIndex(k, ".")]] = true
+	}
+	for k := range c.elemInvariants {
+		c.special[k] = true
 	}
 	if len(c.zeroUnsafeInv) > 0 {
 		c.hasAnyNewReq = true
@@ -589,6 +604,21 @@ func (c *checker) export() {
 			e.ZeroUnsafeInv = append(e.ZeroUnsafeInv, k)
 		}
 	}
+	for _, k := range slices.Sorted(maps.Keys(c.elemInvariants)) {
+		if c.sideElemInvariants[k] {
+			continue
+		}
+		invs := slices.Clone(c.elemInvariants[k])
+		slices.SortFunc(invs, func(a, b Invariant) int {
+			return strings.Compare(invariantKey(a), invariantKey(b))
+		})
+		e.ElemInvariants = append(e.ElemInvariants, invs...)
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.zeroUnsafeElem)) {
+		if !c.sideZeroUnsafeElem[k] {
+			e.ZeroUnsafeElem = append(e.ZeroUnsafeElem, k)
+		}
+	}
 	for _, k := range slices.Sorted(maps.Keys(c.pureZero)) {
 		e.PureZero = append(e.PureZero, named[string]{Key: k, V: c.pureZero[k]})
 	}
@@ -598,7 +628,8 @@ func (c *checker) export() {
 		}
 	}
 	if len(e.Contracts) == 0 && len(e.Tokens) == 0 && len(e.Defs) == 0 && len(e.Ops) == 0 &&
-		len(e.Invariants) == 0 && len(e.ZeroUnsafeInv) == 0 && len(e.PureZero) == 0 &&
+		len(e.Invariants) == 0 && len(e.ZeroUnsafeInv) == 0 &&
+		len(e.ElemInvariants) == 0 && len(e.ZeroUnsafeElem) == 0 && len(e.PureZero) == 0 &&
 		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 {
 		return
 	}
@@ -608,6 +639,12 @@ func (c *checker) export() {
 func (c *checker) addInvariant(inv Invariant) {
 	if !slices.ContainsFunc(c.invariants[inv.Field], func(o Invariant) bool { return invariantEqual(o, inv) }) {
 		c.invariants[inv.Field] = append(c.invariants[inv.Field], inv)
+	}
+}
+
+func (c *checker) addElemInvariant(inv Invariant) {
+	if !slices.ContainsFunc(c.elemInvariants[inv.Field], func(o Invariant) bool { return invariantEqual(o, inv) }) {
+		c.elemInvariants[inv.Field] = append(c.elemInvariants[inv.Field], inv)
 	}
 }
 
@@ -1276,6 +1313,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	}
 	var wheres []fieldMark
 	var invs []fieldMark
+	var typeInvs []typeMark
 	var ops []typeMark
 	type strictMark struct {
 		n   *types.Named
@@ -1354,6 +1392,14 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						on(d.text)
 					case "strict":
 						strict[typeKey(n)] = strictMark{n, d.pos}
+					case "invariant":
+						typeInvs = append(typeInvs, typeMark{n, d})
+					case "assume":
+						if v, _ := cutWord(d.text); v == "invariant" {
+							c.used[d.pos] = true
+							c.errorf(d.pos, "invariant can't be assumed")
+						}
+						continue
 					default:
 						continue
 					}
@@ -1519,6 +1565,12 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	}
 	for _, inv := range invs {
 		c.invariant(inv.st, inv.f, inv.d)
+	}
+	for _, inv := range typeInvs {
+		c.typeInvariant(inv.n, inv.d)
+	}
+	if c.reading == "" {
+		c.collectBodyDecls()
 	}
 	for _, o := range ops {
 		if err := c.typeOp(o.n, o.d); err != nil {
@@ -1980,6 +2032,15 @@ func (c *checker) isSpecialTypeWalk(t types.Type, seen map[types.Type]bool) bool
 	}
 	if arr, ok := t.Underlying().(*types.Array); ok {
 		return c.isSpecialTypeWalk(arr.Elem(), seen)
+	}
+	if sl, ok := t.Underlying().(*types.Slice); ok {
+		return c.isSpecialTypeWalk(sl.Elem(), seen)
+	}
+	if m, ok := t.Underlying().(*types.Map); ok {
+		return c.isSpecialTypeWalk(m.Key(), seen) || c.isSpecialTypeWalk(m.Elem(), seen)
+	}
+	if ch, ok := t.Underlying().(*types.Chan); ok {
+		return c.isSpecialTypeWalk(ch.Elem(), seen)
 	}
 	return false
 }

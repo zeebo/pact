@@ -951,9 +951,9 @@ type lockedDeep struct{ w lockedWrap }
 type lockedArrWrap struct{ arr [2]LockedType }
 type fakeLocked struct{ v int }
 
-var badPkgLocked LockedType             // want "making a LockedType requires Impossible"
-var badPkgWrap lockedWrap               // want "making a LockedType requires Impossible"
-var badPkgArr [2]LockedType             // want "making a LockedType requires Impossible"
+var badPkgLocked LockedType                    // want "making a LockedType requires Impossible"
+var badPkgWrap lockedWrap                      // want "making a LockedType requires Impossible"
+var badPkgArr [2]LockedType                    // want "making a LockedType requires Impossible"
 var badPkgAnon LockedType = struct{ v int }{1} // want "making a LockedType requires Impossible"
 
 func mkLocked() LockedType {
@@ -1392,13 +1392,13 @@ func badInvLitInvalid() invBox {
 }
 
 func badInvWrite(b *invBox) {
-	b.r = invRoot{ver: 2}         // want "invariant on b.r requires InvValidRoot"
-	b.seen = dep.Some(invRoot{})  // want "invariant on b.seen requires InvValidRoot"
-	b.n--                         // want "invariant on b.n requires"
-	b.r.ver = 3                   // want "can't modify a field of b.r.ver directly because r has an invariant"
-	_ = &b.seen                   // want "a pointer to b.seen could break the invariant on seen"
-	_ = &b.r.ver                  // want "a pointer to b.r.ver could break the invariant on r"
-	b.seen.Clear()                // want "calling Clear on b.seen takes its address and could break the invariant on seen"
+	b.r = invRoot{ver: 2}        // want "invariant on b.r requires InvValidRoot"
+	b.seen = dep.Some(invRoot{}) // want "invariant on b.seen requires InvValidRoot"
+	b.n--                        // want "invariant on b.n requires"
+	b.r.ver = 3                  // want "can't modify a field of b.r.ver directly because r has an invariant"
+	_ = &b.seen                  // want "a pointer to b.seen could break the invariant on seen"
+	_ = &b.r.ver                 // want "a pointer to b.r.ver could break the invariant on r"
+	b.seen.Clear()               // want "calling Clear on b.seen takes its address and could break the invariant on seen"
 }
 
 func badInvArrElem(a *invArrBox) {
@@ -1409,12 +1409,12 @@ func badInvArrElem(a *invArrBox) {
 func badInvZeroSites(m map[string]invBox, ch chan invBox) {
 	var b invBox // want "invariant on invBox.r requires InvValidRoot"
 	_ = b
-	_ = new(invBox)            // want "invariant on invBox.r requires InvValidRoot"
-	_ = make([]invBox, 1)      // want "invariant on invBox.r requires InvValidRoot"
-	_ = m["k"]                 // want "invariant on invBox.r requires InvValidRoot"
-	_ = <-ch                   // want "invariant on invBox.r requires InvValidRoot"
+	_ = new(invBox)               // want "invariant on invBox.r requires InvValidRoot"
+	_ = make([]invBox, 1)         // want "invariant on invBox.r requires InvValidRoot"
+	_ = m["k"]                    // want "invariant on invBox.r requires InvValidRoot"
+	_ = <-ch                      // want "invariant on invBox.r requires InvValidRoot"
 	_ = dep.GenericZero[invBox]() // want "invariant on invBox.r requires InvValidRoot"
-	var dh dep.DepHolder       // want "invariant on dep.DepHolder.Val requires dep.DepValid"
+	var dh dep.DepHolder          // want "invariant on dep.DepHolder.Val requires dep.DepValid"
 	_ = dh
 }
 
@@ -1789,3 +1789,285 @@ type badStepImpl struct{}
 func (b *badStepImpl) Step(x int) {}
 
 var _ badStepIface = (*badStepImpl)(nil) // want "badStepImpl can't be used as badStepIface: method Step clears BadStepReady"
+
+// ---- slice element invariant & loop overflow negative tests ----
+
+//pact:invariant v > 0 // want "invariant on a type is only for struct or slice types"
+type badInvNotSlice int
+
+//pact:invariant a > 0 && b > 0 // want "invariant on badStructTwoFields can only name one field"
+type badStructTwoFields struct {
+	a, b int
+}
+
+//pact:invariant 1 > 0 // want "invariant on badStructNoField must name a field"
+type badStructNoField struct {
+	a int
+}
+
+//pact:invariant missing > 0 // want "unknown name missing"
+type badStructUnknownField struct {
+	a int
+}
+
+//pact:invariant success > 0
+type badTopStructInv struct {
+	success int
+}
+
+func useBadTopStructInv() {
+	var b badTopStructInv // want "invariant on badTopStructInv.success requires"
+	_ = b
+	_ = badTopStructInv{success: 0} // want "invariant on badTopStructInv.success requires"
+}
+
+//pact:assume invariant v > 0 // want "invariant can't be assumed"
+type badAssumeSliceInv []int
+
+//pact:invariant InvPermit(v) // want "an invariant can only hold facts and comparisons, not the permit"
+type badSliceInvPermit []int
+
+//pact:invariant InvFact(x) // want "unknown name x"
+type badSliceInvUnknown []int
+
+//pact:invariant InvValidRoot(v)
+type badValidRoots []invRoot
+
+func (r *invRoot) mutate() {}
+
+//pact:invariant v > 0
+type badPosInts []int
+
+//pact:invariant v > 0
+type badNonZeroBytes []byte
+
+func takeVariadicRoots(rs ...invRoot) {}
+
+func badSliceInvOps(r invRoot, n int, plain []invRoot, ds dep.DepValidInts) {
+	_ = badValidRoots{r} // want "element invariant on badValidRoots requires InvValidRoot"
+	//pact:assume InvValidRoot(r)
+	_ = badValidRoots{2: r} // want "element invariant on badValidRoots requires InvValidRoot"
+	var s badValidRoots
+	var unval invRoot
+	s = append(s, unval)       // want "element invariant on badValidRoots requires InvValidRoot"
+	s = append(s, plain...)    // want "appending .* to badValidRoots would bypass the element invariant"
+	copy(s, plain)             // want "copying .* into badValidRoots would bypass the element invariant"
+	_ = make(badValidRoots, 3) // want "element invariant on badValidRoots requires InvValidRoot"
+	_ = make(badValidRoots, n) // want "element invariant on badValidRoots requires InvValidRoot"
+	clear(s)                   // want "element invariant on badValidRoots requires InvValidRoot"
+	if len(s) > 0 {
+		s[0] = unval  // want "element invariant on s.0. requires InvValidRoot"
+		_ = &s[0]     // want "a pointer to s.0. could break the element invariant on badValidRoots"
+		_ = &s[0].ver // want "a pointer to s.0..ver could break the element invariant on badValidRoots"
+		s[0].ver = 1  // want "can't modify a field of s.0..ver directly because badValidRoots has an element invariant"
+		s[0].mutate() // want "calling mutate on s.0. takes its address and could break the element invariant on badValidRoots"
+	}
+	_ = s[:5]                // want "slicing s past its length could expose zero elements, breaking the element invariant on badValidRoots"
+	_ = s[:n]                // want "slicing s past its length could expose zero elements, breaking the element invariant on badValidRoots"
+	_ = unsafe.SliceData(s)  // want "unsafe.SliceData on badValidRoots would expose a pointer that could break its element invariant"
+	_ = badValidRoots(plain) // want "converting .* to badValidRoots would bypass the element invariant"
+	_ = []invRoot(s)         // want "converting badValidRoots to .* would lose track of the slice element invariant"
+	var p []invRoot = s      // want "converting badValidRoots to .* would lose track of the slice element invariant"
+	_ = p
+	var q badValidRoots = plain // want "converting .* to badValidRoots would bypass the element invariant"
+	_ = q
+	_ = (*[]invRoot)(&s) // want "converting .* to .* would lose track of the slice element invariant"
+	if len(s) >= 2 {
+		_ = (*[2]invRoot)(s) // want "converting badValidRoots to .* would expose a pointer that could break its element invariant"
+	}
+	takeVariadicRoots(s...) // want "converting badValidRoots to .* would lose track of the slice element invariant"
+	var list []badValidRoots
+	list = append(list, plain) // want "converting .* to badValidRoots would bypass the element invariant"
+	_ = list
+	_ = badNonZeroBytes("abc") // want "converting string to badNonZeroBytes would bypass the element invariant"
+	var pos badPosInts
+	if len(pos) > 0 {
+		pos[0]-- // want "element invariant on pos.0. requires"
+	}
+	_ = make(dep.DepValidInts, 2) // want "element invariant on dep.DepValidInts requires dep.DepValid"
+	clear(ds)                     // want "element invariant on dep.DepValidInts requires dep.DepValid"
+	ds = append(ds, 1)            // want "element invariant on dep.DepValidInts requires dep.DepValid"
+	_ = ds[:2]                    // want "slicing ds past its length could expose zero elements, breaking the element invariant on dep.DepValidInts"
+	_ = []int(ds)                 // want "converting dep.DepValidInts to .* would lose track of the slice element invariant"
+}
+
+//pact:provides dep.DepValidProposal(result0.Left()) if result0.IsLeft()
+func badLeaderQuorumNoMajorityReq(replies dep.DepValidReplies, majority int) dep.Either[dep.DepProposal, bool] {
+	var first dep.DepProposal
+	votes := 0
+	for _, reply := range replies {
+		if votes == 0 {
+			first = reply.First
+		}
+		votes++
+	}
+	if votes >= majority {
+		return dep.Left[dep.DepProposal, bool](first) // want "badLeaderQuorumNoMajorityReq provides dep.DepValidProposal"
+	}
+	return dep.Right[dep.DepProposal, bool](false)
+}
+
+//pact:provides result0 >= 0
+func badCountDoubleInc(replies dep.DepValidReplies) int {
+	votes := 0
+	for range replies {
+		votes += 2
+	}
+	return votes // want "badCountDoubleInc provides 0 <= votes"
+}
+
+//pact:provides result0 >= 0
+func badCountNestedLoop(replies dep.DepValidReplies) int {
+	votes := 0
+	for range replies {
+		for range replies {
+			votes++
+		}
+	}
+	return votes // want "badCountNestedLoop provides 0 <= votes"
+}
+
+// ---- local variable invariant negative tests ----
+
+func badLocalVarInvariants(cond bool, r invRoot) {
+	//pact:invariant x > 0
+	var x int // want "invariant on x requires 0 < 0"
+	_ = x
+
+	//pact:invariant y > 0
+	y := 0 // want "invariant on y requires 0 < 0"
+	if cond {
+		y = -1 // want "invariant on y requires 0 < -1"
+	}
+	_ = y
+
+	//pact:invariant z > 0
+	z := 1
+	_ = &z // want "a pointer to z could break the invariant on z"
+	z++    // want "invariant on z requires 0 < z"
+
+	//pact:invariant InvValidRoot(rv)
+	var rv invRoot // want "invariant on rv requires InvValidRoot"
+	rv.ver = 1     // want "can't modify a field of rv.ver directly because rv has an invariant"
+	rv.mutate()    // want "calling mutate on rv takes its address and could break the invariant on rv"
+	_ = &rv.ver    // want "a pointer to rv.ver could break the invariant on rv"
+
+	//pact:invariant len(arr) == 2
+	var arr [2]int
+	arr[0] = 1  // want "can't modify an element of arr directly because arr has an invariant"
+	_ = arr[:]  // want "slicing arr takes its address and could break the invariant on arr"
+	_ = &arr[0] // want "a pointer to arr.0. could break the invariant on arr"
+
+	//pact:invariant capVar > 0
+	capVar := 1
+	fn := func() {
+		capVar = 0 // want "invariant on capVar requires 0 < 0"
+	}
+	fn()
+	_ = capVar
+
+	//pact:assume invariant w > 0 // want "invariant can't be assumed"
+	w := 1
+	_ = w
+
+	//pact:invariant a > 0 // want "invariant inside a function must be on a single-variable var or := declaration"
+	a, b := 1, 2
+	_ = a
+	_ = b
+
+	//pact:invariant InvValidRoot(r) // want "invariant inside a function must be on a single-variable var or := declaration"
+	_ = r
+}
+
+type badEqFloat struct {
+	x float64
+}
+
+type badEqBlank struct {
+	a int
+	_ int
+}
+
+//pact:fact BadEqF(s badEqFloat)
+//pact:fact BadEqB(s badEqBlank)
+
+func badStructEqNotSimple(a, b badEqFloat, c, d badEqBlank) {
+	//pact:assume BadEqF(a)
+	if a == b {
+		//pact:assert BadEqF(b) // want "assert BadEqF"
+	}
+	//pact:assume BadEqB(c)
+	if c == d {
+		//pact:assert BadEqB(d) // want "assert BadEqB"
+	}
+}
+
+// ---- local function literal contract negative tests ----
+
+func takePlainFn(fn func(int)) { fn(0) }
+
+//pact:fn cb nopanic
+func takeNoPanicFn(cb func(int)) { cb(0) }
+
+func badLocalClosureContracts(n int, r invRoot) {
+	//pact:requires x > 0
+	needPos := func(x int) {
+		_ = x
+	}
+	needPos(n)             // want "needPos requires 0 < n"
+	takePlainFn(needPos)   // want "needPos can't be used as a plain function value: it requires"
+	takeNoPanicFn(needPos) // want "needPos can't be passed to takeNoPanicFn"
+
+	//pact:provides result0 > 0
+	badProvides := func() int {
+		return 0 // want "badProvides provides 0 < 0"
+	}
+	_ = badProvides()
+
+	//pact:requires x > 0
+	reassigned := func(x int) {} // want "reassigned has a contract, so it can't be reassigned or have its address taken"
+	reassigned = func(x int) {}
+	reassigned(1)
+
+	//pact:requires x > 0
+	addrTaken := func(x int) {} // want "addrTaken has a contract, so it can't be reassigned or have its address taken"
+	_ = &addrTaken
+
+	_ = func(x int) { // want "a contract on a function literal is only understood on a variable declaration or in a go statement"
+		//pact:requires x > 0
+		_ = x
+	}
+
+	//pact:requires n > 0 // want "//pact:requires inside a function must be on a function literal"
+	_ = n
+
+	//pact:nopanic
+	badNoPanic := func(x int) {
+		_ = 10 / x // want "badNoPanic is nopanic, but dividing by x may panic"
+	}
+	badNoPanic(1)
+}
+
+//pact:nopanic
+func badCallerOfPanickingLocalClosure(n int) {
+	//pact:nopanic
+	f := func() {
+		_ = 10 / n // want "f is nopanic, but dividing by n may panic"
+	}
+	f()
+}
+
+type badPersistToken struct {
+	gen uint64
+}
+
+//pact:fact BadPersisted(tok badPersistToken)
+//pact:rule (a, b badPersistToken) BadPersisted(b) && a.gen <= b.gen gives BadPersisted(a)
+
+func badPersistTokenRule() {
+	hi := badPersistToken{gen: 10}
+	//pact:assume BadPersisted(hi)
+	tooHigh := badPersistToken{gen: 11}
+	//pact:assert BadPersisted(tooHigh) // want "assert BadPersisted"
+	_, _ = hi, tooHigh
+}

@@ -62,6 +62,17 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 	fnTerm := ""
 	fun, _ := callee.(*types.Func)
 	ct := f.checker.contract(fun)
+	if fun == nil {
+		if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
+			if v, ok := f.info.Uses[id].(*types.Var); ok {
+				if i := f.paramIndex(v); i >= 0 && f.contract.fn(i) != nil {
+					ct = f.contract.fn(i)
+				} else if lc := f.localFnContract(v); lc != nil {
+					ct = lc
+				}
+			}
+		}
+	}
 	noPanicInfo, _ := f.checker.inferredNoPanicInfo(fun)
 	need := ct != nil || noPanicInfo.NonNil != 0 || noPanicInfo.FnNoPanic != 0 || len(noPanicInfo.MinLen) != 0
 	switch x := called(f.info, e).(type) {
@@ -130,6 +141,13 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 	case *ast.FuncLit:
 	default:
 		if fun == nil {
+			if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
+				if v, ok := f.info.Uses[id].(*types.Var); ok && f.localFnContract(v) != nil {
+					fnTerm = f.variable(v)
+					need = true
+					break
+				}
+			}
 			fnTerm = f.expr(e.Fun)
 			need = true
 		}
@@ -145,7 +163,9 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 			if tup != nil && i < tup.Len() {
 				var to types.Type
 				if n := sig.Params().Len(); sig.Variadic() && i >= n-1 {
-					if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok && !e.Ellipsis.IsValid() {
+					if e.Ellipsis.IsValid() {
+						to = sig.Params().At(n - 1).Type()
+					} else if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok {
 						to = s.Elem()
 					}
 				} else if i < n {
@@ -175,7 +195,9 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 		}
 		var to types.Type
 		if n := sig.Params().Len(); sig.Variadic() && i >= n-1 {
-			if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok && !e.Ellipsis.IsValid() {
+			if e.Ellipsis.IsValid() {
+				to = sig.Params().At(n - 1).Type()
+			} else if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok {
 				to = s.Elem()
 			}
 		} else if i < n {
@@ -286,7 +308,9 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 		return []term{f.builtin(e, b.Name(), ops[1:])}
 	}
 	if lit, ok := ast.Unparen(e.Fun).(*ast.FuncLit); ok {
-		f.head(lit)
+		if len(f.litDirs[lit]) > 0 {
+			f.report(lit.Pos(), "a contract on a function literal is only understood on a variable declaration or in a go statement")
+		}
 		return f.inline(lit, ops[1:])
 	}
 
@@ -305,13 +329,15 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	b := binding{{recvPH, ops[0]}}
 	pre, res := "p", "r"
 	safe := false
-	if fun == nil { // perhaps one of our own parameters
+	if fun == nil { // perhaps one of our own parameters or a contracted local closure
 		if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
 			if v, ok := f.info.Uses[id].(*types.Var); ok {
 				if i := f.paramIndex(v); i >= 0 && f.contract.fn(i) != nil {
 					ct = f.contract.fn(i)
 					pre, res = "a", "b"
 					b = append(b, f.bind...)
+				} else if lc := f.localFnContract(v); lc != nil {
+					ct = lc
 				}
 				if f.probe {
 					if slot, ok := f.paramSlotIfEntry(v); ok && slot < 64 && f.probeFnNoPanic&(1<<slot) != 0 {
@@ -332,79 +358,79 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	var retNonNil uint64
 	if !isGoExit {
 		if info, ok := f.checker.inferredNoPanicInfo(fun); ok {
-		nonNilOK := true
-		if info.NonNil&1 != 0 {
-			nonNilOK = ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
-		}
-		for i := 0; nonNilOK && info.NonNil>>(i+1) != 0; i++ {
-			if info.NonNil&(1<<(i+1)) != 0 {
-				argIdx := i + 1
-				nonNilOK = argIdx < len(ops) && ops[argIdx] != "" && f.st.entails(ne(ops[argIdx], "nil"))
+			nonNilOK := true
+			if info.NonNil&1 != 0 {
+				nonNilOK = ops[0] != "" && f.st.entails(ne(ops[0], "nil"))
 			}
-		}
-		if nonNilOK && info.FnNoPanic != 0 {
-			shift := 0
-			if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
-				if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
-					shift = 1
+			for i := 0; nonNilOK && info.NonNil>>(i+1) != 0; i++ {
+				if info.NonNil&(1<<(i+1)) != 0 {
+					argIdx := i + 1
+					nonNilOK = argIdx < len(ops) && ops[argIdx] != "" && f.st.entails(ne(ops[argIdx], "nil"))
 				}
 			}
-			tupleArg := len(e.Args) == 1 && isTuple(f.info, e.Args[0])
-			for slot := 0; nonNilOK && info.FnNoPanic>>slot != 0; slot++ {
-				if info.FnNoPanic&(1<<slot) == 0 {
-					continue
+			if nonNilOK && info.FnNoPanic != 0 {
+				shift := 0
+				if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
+					if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
+						shift = 1
+					}
 				}
-				var arg ast.Expr
-				if slot == 0 {
-					if shift == 1 && !tupleArg && len(e.Args) > 0 {
-						arg = e.Args[0]
-					} else if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
-						if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodVal {
-							arg = s.X
+				tupleArg := len(e.Args) == 1 && isTuple(f.info, e.Args[0])
+				for slot := 0; nonNilOK && info.FnNoPanic>>slot != 0; slot++ {
+					if info.FnNoPanic&(1<<slot) == 0 {
+						continue
+					}
+					var arg ast.Expr
+					if slot == 0 {
+						if shift == 1 && !tupleArg && len(e.Args) > 0 {
+							arg = e.Args[0]
+						} else if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
+							if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodVal {
+								arg = s.X
+							}
+						}
+					} else {
+						idx := slot - 1 + shift
+						if !tupleArg && idx < len(e.Args) {
+							arg = e.Args[idx]
 						}
 					}
-				} else {
-					idx := slot - 1 + shift
-					if !tupleArg && idx < len(e.Args) {
-						arg = e.Args[idx]
+					if arg == nil || !f.argIsNoPanic(ast.Unparen(arg)) {
+						nonNilOK = false
 					}
 				}
-				if arg == nil || !f.argIsNoPanic(ast.Unparen(arg)) {
-					nonNilOK = false
-				}
 			}
-		}
-		if nonNilOK {
-			minLenOK := true
-			var need []minLenReq
-			for _, req := range info.MinLen {
-				if req.Slot >= len(ops) || ops[req.Slot] == "" {
-					minLenOK = false
-					break
-				}
-				n := constTerm(constant.MakeInt64(req.Min))
-				if !f.st.entails(le(n, "len("+ops[req.Slot]+")", 0)) {
-					if f.discoverMinLen {
-						if slot, minVal, okNeed := f.resolveNeedLen(ops[req.Slot], req.Min); okNeed {
-							need = append(need, minLenReq{Slot: slot, Min: minVal})
-							continue
+			if nonNilOK {
+				minLenOK := true
+				var need []minLenReq
+				for _, req := range info.MinLen {
+					if req.Slot >= len(ops) || ops[req.Slot] == "" {
+						minLenOK = false
+						break
+					}
+					n := constTerm(constant.MakeInt64(req.Min))
+					if !f.st.entails(le(n, "len("+ops[req.Slot]+")", 0)) {
+						if f.discoverMinLen {
+							if slot, minVal, okNeed := f.resolveNeedLen(ops[req.Slot], req.Min); okNeed {
+								need = append(need, minLenReq{Slot: slot, Min: minVal})
+								continue
+							}
 						}
+						minLenOK = false
+						break
 					}
-					minLenOK = false
-					break
+				}
+				if minLenOK {
+					for _, r := range need {
+						f.recordNeedMinLen(r.Slot, r.Min)
+					}
+					safe = true
+					if len(need) == 0 {
+						retBounds = info.Bounds
+						retNonNil = info.RetNonNil
+					}
 				}
 			}
-			if minLenOK {
-				for _, r := range need {
-					f.recordNeedMinLen(r.Slot, r.Min)
-				}
-				safe = true
-				if len(need) == 0 {
-					retBounds = info.Bounds
-					retNonNil = info.RetNonNil
-				}
-			}
-		}
 		}
 	}
 	places := f.places(e, pre)
@@ -762,6 +788,9 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 			want.Clauses = append(want.Clauses, c2)
 		}
 		if lit, ok := arg.(*ast.FuncLit); ok {
+			if len(f.litDirs[lit]) > 0 {
+				f.report(lit.Pos(), "a contract on a function literal is only understood on a variable declaration or in a go statement")
+			}
 			f.closure(lit, &want, nil, nil, "the function passed to "+name)
 			continue
 		}
@@ -778,6 +807,12 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 		}
 		if id, ok := arg.(*ast.Ident); ok {
 			if v, ok := f.info.Uses[id].(*types.Var); ok {
+				if lc := f.localFnContract(v); lc != nil {
+					if why := f.refines(lc, &want); why != "" {
+						f.report(arg.Pos(), "%s can't be passed to %s: it %s", v.Name(), name, why)
+					}
+					continue
+				}
 				if i := f.paramIndex(v); i >= 0 {
 					have := Contract{}
 					if own := f.contract.fn(i); own != nil {
@@ -806,6 +841,9 @@ func (f *fn) functionArgs(e *ast.CallExpr, ct *Contract, b binding, name string)
 func (f *fn) conversion(e *ast.CallExpr, to types.Type, t term) term {
 	from := f.info.TypeOf(e.Args[0])
 	f.channelType(e.Pos(), from, to)
+	if !f.info.Types[e.Args[0]].IsNil() {
+		f.sliceType(e.Pos(), from, to)
+	}
 	if f.newReq(to) != nil && typeKey(from) != typeKey(to) {
 		f.madeReqTop(to, t, e.Pos())
 	} else if pTo, ok := under(to).(*types.Pointer); ok && f.newReq(pTo.Elem()) != nil {
@@ -983,13 +1021,20 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 	case "append":
 		var elem types.Type
+		var sliceTyp types.Type
 		if len(e.Args) >= 1 {
-			if sl, ok := under(f.info.TypeOf(e.Args[0])).(*types.Slice); ok {
+			sliceTyp = f.info.TypeOf(e.Args[0])
+			if sl, ok := under(sliceTyp).(*types.Slice); ok {
 				elem = sl.Elem()
 			}
 		}
+		hasElemInv := f.hasElemInvariants(sliceTyp)
+		sliceTK := typeKey(sliceTyp)
 		for i, a := range e.Args[1:] {
 			if e.Ellipsis.IsValid() {
+				if hasElemInv && !f.info.Types[a].IsNil() && typeKey(f.info.TypeOf(a)) != sliceTK {
+					f.report(a.Pos(), "appending %s to %s would bypass the element invariant on %s", f.checker.str(f.info.TypeOf(a)), f.checker.str(sliceTyp), f.checker.str(sliceTyp))
+				}
 				if sl, ok := under(f.info.TypeOf(a)).(*types.Slice); ok {
 					if op := f.op(sl.Elem(), "copy"); op != nil && op.Never && !isPtr(sl.Elem()) {
 						f.report(a.Pos(), "a %s must never be copied", f.checker.str(sl.Elem()))
@@ -1003,13 +1048,20 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			if i+1 < len(ops) {
 				op = ops[i+1]
 			}
+			if hasElemInv {
+				f.checkElemInvariants(sliceTK, op, a.Pos(), f.checker.str(sliceTyp))
+			}
 			f.implicitNew(a, elem, op)
 			f.copied(a, t)
 			f.copiedExprDefs(a, t)
 		}
 	case "copy":
 		if len(e.Args) >= 2 {
-			if sl, ok := under(f.info.TypeOf(e.Args[0])).(*types.Slice); ok {
+			dstTyp := f.info.TypeOf(e.Args[0])
+			if f.hasElemInvariants(dstTyp) && !f.info.Types[e.Args[1]].IsNil() && typeKey(f.info.TypeOf(e.Args[1])) != typeKey(dstTyp) {
+				f.report(e.Pos(), "copying %s into %s would bypass the element invariant on %s", f.checker.str(f.info.TypeOf(e.Args[1])), f.checker.str(dstTyp), f.checker.str(dstTyp))
+			}
+			if sl, ok := under(dstTyp).(*types.Slice); ok {
 				if ct := f.hasConst(sl.Elem()); ct != nil {
 					f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
 				}
@@ -1021,12 +1073,16 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 	case "clear":
 		if len(e.Args) >= 1 {
-			if sl, ok := under(f.info.TypeOf(e.Args[0])).(*types.Slice); ok {
+			sliceTyp := f.info.TypeOf(e.Args[0])
+			if sl, ok := under(sliceTyp).(*types.Slice); ok {
 				if ct := f.hasConst(sl.Elem()); ct != nil {
 					f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
 				}
-				if f.hasNewReq(sl.Elem()) && (len(ops) == 0 || ops[0] == "" || !f.st.entails(eq("len("+ops[0]+")", zero))) {
+				if f.hasNewReq(sl.Elem()) && (len(ops) == 0 || ops[0] == "" || (!f.st.entails(eq("len("+ops[0]+")", zero)) && !f.st.entails(eq(ops[0], "nil")))) {
 					f.madeZero(sl.Elem(), e.Pos())
+				}
+				if f.hasElemInvariants(sliceTyp) && (len(ops) == 0 || ops[0] == "" || (!f.st.entails(eq("len("+ops[0]+")", zero)) && !f.st.entails(eq(ops[0], "nil")))) {
+					f.checkZeroElemInvariants(sliceTyp, e.Pos())
 				}
 			}
 		}
@@ -1055,6 +1111,11 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 			return id
 		}
 	case "StringData", "SliceData":
+		if name == "SliceData" && len(e.Args) >= 1 {
+			if sliceTyp := f.info.TypeOf(e.Args[0]); f.hasElemInvariants(sliceTyp) {
+				f.report(e.Pos(), "unsafe.SliceData on %s would expose a pointer that could break its element invariant", f.checker.str(sliceTyp))
+			}
+		}
 		if len(ops) >= 1 && ops[0] != "" {
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.dataOf[id] = ops[0]
@@ -1166,6 +1227,11 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 					f.madeZero(sl.Elem(), e.Pos())
 				}
 			}
+			if f.hasElemInvariants(f.info.TypeOf(e)) {
+				if len(ops) <= 1 || ops[1] == "" || !f.st.entails(eq(ops[1], zero)) {
+					f.checkZeroElemInvariants(f.info.TypeOf(e), e.Pos())
+				}
+			}
 			if len(ops) > 1 && ops[1] != "" {
 				f.learn(le("len("+id+")", ops[1], 0))
 				f.learn(le(ops[1], "len("+id+")", 0))
@@ -1200,48 +1266,72 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 	return ""
 }
 
-// head compiles the contract written at the top of a literal's body.
-func (f *fn) head(lit *ast.FuncLit) (*Contract, []directive) {
-	first := lit.Body.Rbrace
-	if len(lit.Body.List) > 0 {
-		first = lit.Body.List[0].Pos()
+// litContract compiles the contract directives attached to a function literal.
+func (f *fn) litContract(lit *ast.FuncLit, forGo bool) *Contract {
+	ds := f.litDirs[lit]
+	if len(ds) == 0 {
+		return nil
 	}
 	sig := f.info.TypeOf(lit).(*types.Signature)
-	in := sigLookup(sig, "p", "")
-	var ct *Contract
-	var ds []directive
-	for _, d := range f.body {
-		if d.pos <= lit.Body.Lbrace || d.pos >= first {
+	resPrefix := "r"
+	if forGo {
+		resPrefix = ""
+	}
+	in := sigLookup(sig, "p", resPrefix)
+	ct := new(Contract)
+	for _, d := range ds {
+		if forGo && d.verb != "requires" && d.verb != "nopanic" {
+			f.report(d.pos, "a goroutine can only use //pact:requires or //pact:nopanic")
 			continue
 		}
-		switch d.verb {
-		case "requires", "nopanic":
-			ds = append(ds, d)
-			if ct == nil {
-				ct = new(Contract)
+		if d.verb == "free" || d.verb == "pure" {
+			f.report(d.pos, "//pact:%s can't be used on a function literal", d.verb)
+			continue
+		}
+		trusts := d.verb != "requires" && d.verb != "fn"
+		if d.assume && !trusts {
+			f.report(d.pos, "%s is a demand on callers, so there is nothing to assume", d.verb)
+			continue
+		}
+		outer := f.compiler(d.pos)
+		k := &compiler{c: f.checker, pos: d.pos, lookup: func(name string) (symbol, error) {
+			m, ok, err := in(name)
+			if err != nil {
+				return symbol{}, err
 			}
-			outer := f.compiler(d.pos)
-			k := &compiler{c: f.checker, pos: d.pos, lookup: func(name string) (symbol, error) {
-				m, ok, err := in(name)
-				if err != nil {
-					return symbol{}, err
+			if ok {
+				if !m.explicit {
+					if _, outerErr := outer.lookup(name); outerErr == nil {
+						return symbol{}, ambiguousError(name + " is ambiguous: matches both " + name + " and " + m.desc)
+					}
 				}
-				if ok {
-					if !m.explicit {
-						if _, outerErr := outer.lookup(name); outerErr == nil {
-							return symbol{}, ambiguousError(name + " is ambiguous: matches both " + name + " and " + m.desc)
+				return m.sym, nil
+			}
+			if !forGo {
+				if scope := f.pass.Pkg.Scope().Innermost(d.pos); scope != nil {
+					if _, obj := scope.LookupParent(name, d.pos); obj != nil {
+						if v, ok := obj.(*types.Var); ok && f.assigned[v] {
+							return symbol{}, errText(name + " is reassigned, so it can't be named in a closure contract")
 						}
 					}
-					return m.sym, nil
 				}
-				return outer.lookup(name)
-			}, addr: outer.addr}
-			if err := k.clause(ct, d.verb, d.text, d.assume, sig); err != nil {
-				f.report(d.pos, "%v", err)
 			}
+			return outer.lookup(name)
+		}, addr: outer.addr}
+		one := new(Contract)
+		if err := k.clause(one, d.verb, d.text, d.assume, sig); err != nil {
+			f.report(d.pos, "%v", err)
+			continue
 		}
+		if len(one.Fns) > 0 && ct.fn(one.Fns[0].Param) != nil {
+			have := ct.fn(one.Fns[0].Param)
+			have.Clauses = append(have.Clauses, one.Fns[0].C[0].Clauses...)
+		} else {
+			ct.Fns = append(ct.Fns, one.Fns...)
+		}
+		ct.Clauses = append(ct.Clauses, one.Clauses...)
 	}
-	return ct, ds
+	return ct
 }
 
 // compiler resolves names to the values variables hold now.
@@ -1297,7 +1387,9 @@ func (f *fn) goCall(e *ast.CallExpr) {
 			var to types.Type
 			if sig != nil {
 				if n := sig.Params().Len(); sig.Variadic() && i >= n-1 {
-					if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok && !e.Ellipsis.IsValid() {
+					if e.Ellipsis.IsValid() {
+						to = sig.Params().At(n - 1).Type()
+					} else if s, ok := under(sig.Params().At(n - 1).Type()).(*types.Slice); ok {
 						to = s.Elem()
 					}
 				} else if i < n {
@@ -1306,7 +1398,7 @@ func (f *fn) goCall(e *ast.CallExpr) {
 			}
 			ops = append(ops, f.named(f.coerce(f.expr(a), a, to), a, i))
 		}
-		ct, _ := f.head(lit)
+		ct := f.litContract(lit, true)
 		var given []Assert
 		if ct != nil {
 			b := binding{}
@@ -1386,6 +1478,8 @@ func (f *fn) goCall(e *ast.CallExpr) {
 					ct = f.contract.fn(i)
 					pre = "a"
 					b = append(b, f.bind...)
+				} else if lc := f.localFnContract(v); lc != nil {
+					ct = lc
 				}
 			}
 		}
@@ -1515,7 +1609,6 @@ func (f *fn) directive(d directive) {
 				}
 			}
 		}
-	case "requires", "nopanic": // handled where the literal is used
 	default:
 		f.report(d.pos, "unknown directive //pact:%s in a function body", d.verb)
 	}

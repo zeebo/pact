@@ -1981,3 +1981,478 @@ func (n *noopIter) Next() (ok bool) { return false }
 func (n *noopIter) Key() string { return "" }
 
 var _ ifaceIter = (*noopIter)(nil)
+
+// ---- slice element invariants & bounded loop induction ----
+
+//pact:invariant ValidRoot(v)
+type validRoots []fakeRoot
+
+//pact:invariant ValidRoot(v) if v.version > 0
+type optRoots []fakeRoot
+
+//pact:invariant v != nil
+type nonNilPtrs []*int
+
+//pact:invariant v >= 0
+type nonNegInts []int
+
+func sliceInvOps(r fakeRoot, n int) {
+	//pact:assume ValidRoot(r)
+	var s validRoots
+	s = nil
+	s = validRoots(nil)
+	s = make(validRoots, 0)
+	s = make(validRoots, 0, n)
+	s = validRoots{r}
+	s = append(s, r)
+	var s2 validRoots
+	s = append(s, s2...)
+	s = append(s, nil...)
+	copy(s, s2)
+	if len(s) > 0 {
+		s[0] = r
+		x := s[0]
+		//pact:assert ValidRoot(x)
+		_ = x
+		_ = s[:len(s)-1]
+	}
+	_ = s[:]
+	_ = s[:0]
+	if len(s) >= 2 {
+		_ = s[:2]
+		_ = s[1:]
+	}
+	var empty validRoots
+	clear(empty)
+	var plain []fakeRoot
+	copy(plain, s) // copying values out to a plain slice is safe
+	var opt optRoots = make(optRoots, n)
+	clear(opt)
+	if cap(opt) >= 5 {
+		_ = opt[:5]
+	}
+	var nn nonNegInts = make(nonNegInts, n)
+	clear(nn)
+	if len(nn) > 0 {
+		nn[0] = 5
+	}
+	_ = dep.DepValidInts(nil)
+	ds := make(dep.DepValidInts, 0, n)
+	dep.MarkDepValid(7)
+	ds = append(ds, 7)
+	if len(ds) > 0 {
+		y := ds[0]
+		//pact:assert dep.DepValid(y)
+		_ = y
+	}
+	var do dep.DepOptInts = make(dep.DepOptInts, n)
+	clear(do)
+}
+
+//pact:nopanic
+func readNonNilPtrs(ps nonNilPtrs) int {
+	total := 0
+	for _, p := range ps {
+		total += *p
+	}
+	if len(ps) > 0 {
+		total += *ps[0]
+	}
+	return total
+}
+
+const leaderPriority = ^uint64(0)
+
+//pact:requires majority > 0
+//pact:provides dep.DepValidProposal(result0.Left()) if result0.IsLeft()
+func leaderQuorum(replies dep.DepValidReplies, generation uint64, majority, remaining int) dep.Either[dep.DepProposal, bool] {
+	var first dep.DepProposal
+	votes := 0
+	for _, reply := range replies {
+		if reply.Step != 1 || reply.First.Priority != leaderPriority || reply.First.Generation() != generation {
+			continue
+		}
+		if votes == 0 {
+			first = reply.First
+		} else if reply.First != first {
+			return dep.Right[dep.DepProposal, bool](false)
+		}
+		votes++
+	}
+	if votes >= majority {
+		return dep.Left[dep.DepProposal, bool](first)
+	}
+	return dep.Right[dep.DepProposal, bool](votes+remaining >= majority)
+}
+
+//pact:requires majority > 0
+//pact:provides dep.DepValidProposal(result0.Left()) if result0.IsLeft()
+func leaderQuorumIndexed(replies dep.DepValidReplies, generation uint64, majority int) dep.Either[dep.DepProposal, bool] {
+	var first dep.DepProposal
+	votes := 0
+	for i := 0; i < len(replies); i++ {
+		reply := replies[i]
+		if reply.Step != 1 || reply.First.Priority != leaderPriority || reply.First.Generation() != generation {
+			continue
+		}
+		if votes == 0 {
+			first = reply.First
+		} else if reply.First != first {
+			return dep.Right[dep.DepProposal, bool](false)
+		}
+		votes++
+	}
+	if votes >= majority {
+		return dep.Left[dep.DepProposal, bool](first)
+	}
+	return dep.Right[dep.DepProposal, bool](false)
+}
+
+//pact:requires len(replies) > 0
+//pact:provides dep.DepValidProposal(result0)
+func lastProposal(replies dep.DepValidReplies) dep.DepProposal {
+	var last dep.DepProposal
+	for _, reply := range replies {
+		last = reply.First
+	}
+	return last
+}
+
+//pact:requires dep.DepValidReply(r1) && dep.DepValidReply(r2)
+//pact:provides dep.DepValidProposal(result0)
+func chooseProposal(cond bool, r1, r2 dep.DepReply) dep.DepProposal {
+	var p dep.DepProposal
+	if cond {
+		p = r1.First
+	} else {
+		p = r2.First
+	}
+	return p
+}
+
+//pact:provides result0 >= 0 && result0 <= len(replies)
+func countMatchingReplies(replies dep.DepValidReplies) int {
+	n := 0
+	for _, r := range replies {
+		if r.Step == 1 {
+			n++
+		}
+	}
+	return n
+}
+
+//pact:provides result0 >= 0 && result0 <= len(replies)
+func countMatchingRepliesIndexed(replies dep.DepValidReplies) int {
+	n := 0
+	for i := 0; i < len(replies); i++ {
+		if replies[i].Step == 1 {
+			n++
+		}
+	}
+	return n
+}
+
+//pact:requires majority > 0
+//pact:provides dep.DepValidProposal(result0.Left()) if result0.IsLeft()
+func leaderQuorumNestedSettled(replies dep.DepValidReplies, majority int) dep.Either[dep.DepProposal, bool] {
+	var first dep.DepProposal
+	votes := 0
+	for _, reply := range replies {
+		for range replies {
+			if votes == 0 {
+				first = reply.First
+			}
+			votes++
+		}
+	}
+	if votes >= majority {
+		return dep.Left[dep.DepProposal, bool](first)
+	}
+	return dep.Right[dep.DepProposal, bool](false)
+}
+
+func accumulateBoundedInNestedRange(rows [][]int, target []int) int {
+	total := 0
+	for _, row := range rows {
+		for _, want := range row {
+			count := 0
+			for _, v := range target {
+				if v == want {
+					count++
+				}
+			}
+			if count <= 1 {
+				total += count
+			}
+		}
+	}
+	return total
+}
+
+// ---- top-level struct invariants & integer math ----
+
+//pact:invariant success > 0
+//pact:invariant ValidRoot(seen.Get()) if seen.IsSome()
+type topStructInv struct {
+	success int //pact:const
+	seen    dep.Maybe[fakeRoot]
+}
+
+//pact:invariant ValidRoot(fakeRoot)
+type topEmbeddedInv struct {
+	fakeRoot
+}
+
+//pact:provides result0 > 0
+func majorityThreshold(replicas []int) int {
+	return len(replicas)/2 + 1
+}
+
+//pact:requires len(replicas) > 0
+//pact:provides result0 > 0 && result0 <= len(replicas)
+func majorityBounded(replicas []int) int {
+	return len(replicas)/2 + 1
+}
+
+func useTopStructInv(replicas []int, r fakeRoot) {
+	//pact:assume ValidRoot(r)
+	h := topStructInv{success: len(replicas)/2 + 1, seen: dep.Some(r)}
+	//pact:assert h.success > 0
+	if h.seen.IsSome() {
+		x := h.seen.Get()
+		//pact:assert ValidRoot(x)
+		_ = x
+	}
+	e := topEmbeddedInv{fakeRoot: r}
+	er := e.fakeRoot
+	//pact:assert ValidRoot(er)
+	_ = er
+}
+
+//pact:nopanic
+//pact:requires len(shards) > 0
+func modIndex(h uint64, shards []int) int {
+	idx := h % uint64(len(shards))
+	return shards[idx]
+}
+
+//pact:requires n > 0 && i >= 0 && i < n
+//pact:provides result0 > 0 && result0 <= n
+func remainingAfter(n, i int) int {
+	return n - i
+}
+
+//pact:requires n >= 0
+//pact:provides result0 > 0
+func shiftPlusOne(n int) int {
+	return (n >> 1) + 1
+}
+
+//pact:requires a >= 0 && b >= 2
+//pact:provides result0 > 0
+func divVarPlusOne(a, b int) int {
+	return a/b + 1
+}
+
+// ---- local variable invariants ----
+
+//pact:provides dep.DepValidProposal(result0.Get()) if result0.IsSome()
+func localVarInvLoop(replies dep.DepValidReplies) dep.Maybe[dep.DepProposal] {
+	//pact:invariant dep.DepValidProposal(best.Get()) if best.IsSome()
+	var best dep.Maybe[dep.DepProposal]
+	for _, r := range replies {
+		if r.PrevMax.IsSome() {
+			best = r.PrevMax
+		}
+	}
+	return best
+}
+
+//pact:requires ValidRoot(init)
+//pact:provides ValidRoot(result0)
+func localVarInvShortDecl(init fakeRoot, cond bool) fakeRoot {
+	//pact:invariant ValidRoot(cur)
+	cur := init
+	if cond {
+		cur = init
+	}
+	return cur
+}
+
+func localVarInvGroupedAndTrailing(cond bool) int {
+	var (
+		//pact:invariant a > 0
+		a = 1
+		b = 2 //pact:invariant b > 0
+	)
+	c := 3 //pact:invariant c > 0
+	if cond {
+		a = b
+		c = a
+	}
+	//pact:assert a > 0 && b > 0 && c > 0
+	return 100 / c
+}
+
+//pact:nopanic
+func localVarInvNoPanic(cond bool) int {
+	//pact:invariant d > 0
+	d := 1
+	if cond {
+		d = 2
+	}
+	return 10 / d
+}
+
+func localVarInvCaptured(cond bool) int {
+	//pact:invariant x > 0
+	x := 1
+	fn := func() {
+		if cond {
+			x = 2
+		}
+	}
+	fn()
+	y := x
+	//pact:assert y > 0
+	return y
+}
+
+func localVarInvInSwitch(step int, replies dep.DepValidReplies, proposal dep.DepProposal) (dep.DepProposal, bool) {
+	switch step % 4 {
+	case 3:
+		//pact:invariant dep.DepValidProposal(bestPrev.Get()) if bestPrev.IsSome()
+		var bestPrev dep.Maybe[dep.DepProposal]
+		for _, resp := range replies {
+			if resp.PrevMax.IsSome() {
+				bestPrev = resp.PrevMax
+			}
+		}
+		if bestPrev.IsSome() && bestPrev.Get() == proposal {
+			//pact:assert dep.DepValidProposal(proposal)
+			return proposal, true
+		}
+	}
+	return dep.DepProposal{}, false
+}
+
+// ---- local function literal contracts ----
+
+//pact:requires dep.DepValidProposal(initial)
+//pact:provides dep.DepValidProposal(result0)
+func localClosureAdopt(initial dep.DepProposal, replies dep.DepValidReplies) dep.DepProposal {
+	//pact:invariant dep.DepValidProposal(proposal)
+	proposal := initial
+
+	//pact:requires dep.DepValidProposal(next)
+	adopt := func(next dep.DepProposal) {
+		proposal = next
+	}
+
+	adopt(initial)
+	for _, r := range replies {
+		adopt(r.First)
+	}
+	return proposal
+}
+
+//pact:nopanic
+func localClosureProvidesAndNoPanic(n int) int {
+	//pact:requires x > 0
+	//pact:provides result0 > 0
+	//pact:nopanic
+	inc := func(x int) int {
+		if x < 100 {
+			return x + 1
+		}
+		return x
+	}
+	var incBody = func(x int) int {
+		//pact:requires x > 0
+		//pact:provides result0 > 0
+		//pact:nopanic
+		return inc(x)
+	}
+	v := incBody(1)
+	return 100 / v
+}
+
+//pact:fn cb requires x > 0
+//pact:fn cb nopanic
+//pact:nopanic
+func callPositiveNoPanic(cb func(x int)) {
+	cb(1)
+}
+
+//pact:nopanic
+func localClosurePassToFnParam() {
+	//pact:requires x > 0
+	//pact:nopanic
+	h := func(x int) {
+		_ = 10 / x
+	}
+	callPositiveNoPanic(h)
+}
+
+func localClosureNestedContract() {
+	outer := func() {
+		//pact:requires x > 0
+		inner := func(x int) {
+			//pact:assert x > 0
+			_ = x
+		}
+		inner(1)
+	}
+	outer()
+}
+
+func localClosureWithOuterVar(r fakeRoot) {
+	//pact:assume ValidRoot(r)
+	//pact:provides ValidRoot(result0)
+	get := func() fakeRoot {
+		return r
+	}
+	got := get()
+	//pact:assert ValidRoot(got)
+	_ = got
+}
+
+//pact:invariant dep.DepValidReply(DepReply)
+type embeddedValidReply struct {
+	dep.DepReply
+}
+
+//pact:requires len(resps) > 0
+//pact:provides dep.DepValidProposal(result0)
+func indexedStructEmbeddedInv(resps []embeddedValidReply) dep.DepProposal {
+	best := resps[0].First
+	for _, r := range resps[1:] {
+		best = r.First
+	}
+	return best
+}
+
+type persistToken struct {
+	gen uint64
+}
+
+//pact:pure
+func (t persistToken) Gen() uint64 { return t.gen }
+
+//pact:fact Persisted(tok persistToken)
+//pact:rule (a, b persistToken) Persisted(b) && a.gen <= b.gen gives Persisted(a)
+
+func usePersistTokenRule(a, b persistToken) {
+	hi := persistToken{gen: 10}
+	//pact:assume Persisted(hi)
+	lo := persistToken{gen: 5}
+	//pact:assert Persisted(lo)
+	_, _ = hi, lo
+	//pact:assume Persisted(b)
+	if a.gen <= b.gen {
+		//pact:assert Persisted(a)
+	}
+	if a.Gen() <= b.Gen() {
+		//pact:assert Persisted(a)
+	}
+}
