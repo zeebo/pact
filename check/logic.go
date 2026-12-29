@@ -256,6 +256,9 @@ func newTheory(atoms map[Atom]bool) *theory {
 }
 
 func (th *theory) buildGraph() {
+	th.apsp = nil
+	th.edges = nil
+	th.sssp = nil
 	idx := map[term]int{zero: 0}
 	addNode := func(t term) int {
 		if i, ok := idx[t]; ok {
