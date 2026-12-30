@@ -782,12 +782,12 @@ func (c *checker) inferZeroTypeParamsFromEvents() {
 	}
 
 	// Pre-pass: compute FreshRet / FreshIfNil and per-call slice safety (keyed
-	// by call.Lparen) to a fixed point.
+	// by call event Pos) to a fixed point.
 	sliceInfo := map[*types.Func]sliceSafety{}
 	for range 4 {
 		changed := false
 		for _, g := range gens {
-			ss := c.analyzeSliceSafety(g.fd, g.fd.Body, g.sig, c.typeParamOps)
+			ss := c.analyzeSliceSafetyFromEvents(g.ef, c.typeParamOps)
 			sliceInfo[g.fn] = ss
 			cur := c.zeroTypeParams[g.fn]
 			next := cur
@@ -876,46 +876,11 @@ func (c *checker) inferZeroTypeParamsFromEvents() {
 		fn := g.fn
 		tpBit := g.tpBit
 		ss := sliceInfo[fn]
-
-		// Index sliceSafety per-call maps by call.Lparen (which matches ev.Pos).
-		safeAppendPos := map[token.Pos]bool{}
-		for call := range ss.safeAppendCalls {
-			safeAppendPos[call.Lparen] = true
-		}
-		safeCopyPos := map[token.Pos]bool{}
-		for call := range ss.safeCopyCalls {
-			safeCopyPos[call.Lparen] = true
-		}
-		appendParamPos := map[token.Pos]int{}
-		for call, pi := range ss.appendParamOf {
-			appendParamPos[call.Lparen] = pi
-		}
-		safeArgsPos := map[token.Pos]map[int]bool{}
-		for call, m := range ss.safeAppendArgs {
-			safeArgsPos[call.Lparen] = m
-		}
-		argParamPos := map[token.Pos]map[int]int{}
-		for call, m := range ss.argParamOf {
-			argParamPos[call.Lparen] = m
-		}
-		// Also include literal/nil/clipped args directly on call sites.
-		ast.Inspect(g.fd.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok || (len(call.Args) == 1 && isTuple(c.info, call.Args[0])) {
-				return true
-			}
-			for i, a := range call.Args {
-				if c.isSafeAppendBaseExpr(a, c.typeParamOps) {
-					m := safeArgsPos[call.Lparen]
-					if m == nil {
-						m = map[int]bool{}
-						safeArgsPos[call.Lparen] = m
-					}
-					m[i] = true
-				}
-			}
-			return true
-		})
+		safeAppendPos := ss.safeAppendCalls
+		safeCopyPos := ss.safeCopyCalls
+		appendParamPos := ss.appendParamOf
+		safeArgsPos := ss.safeAppendArgs
+		argParamPos := ss.argParamOf
 
 		var tpValMask func(t types.Type, seen map[*types.Named]bool) uint64
 		tpValMask = func(t types.Type, seen map[*types.Named]bool) uint64 {

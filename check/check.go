@@ -3592,19 +3592,18 @@ func (c *checker) conversions() {
 							if fd := enclosingDecl[id]; fd != nil && fd.Body != nil {
 								ss, ok := declSliceCache[fd]
 								if !ok {
-									if fobj, ok := c.info.Defs[fd.Name].(*types.Func); ok {
-										ss = c.analyzeSliceSafety(fd, fd.Body, fobj.Signature(), c.typeParamOps)
-									}
+									ss = c.analyzeSliceSafetyFromEvents(c.evFuncForNode(fd), c.typeParamOps)
 									declSliceCache[fd] = ss
 								}
-								safeArgs = ss.safeAppendArgs[call]
-							} else if len(call.Args) != 1 || !isTuple(c.info, call.Args[0]) {
-								for i, a := range call.Args {
-									if c.isSafeAppendBaseExpr(a, c.typeParamOps) {
-										if safeArgs == nil {
-											safeArgs = map[int]bool{}
+								safeArgs = ss.safeAppendArgs[call.Lparen]
+							} else if epkg := c.eventsPkg(); epkg != nil {
+								for _, ef := range epkg.Funcs {
+									if ef.Kind == events.FuncInit {
+										ss := c.analyzeSliceSafetyFromEvents(ef, c.typeParamOps)
+										if m := ss.safeAppendArgs[call.Lparen]; len(m) > 0 {
+											safeArgs = m
+											break
 										}
-										safeArgs[i] = true
 									}
 								}
 							}

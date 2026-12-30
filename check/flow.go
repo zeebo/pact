@@ -152,7 +152,7 @@ func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.S
 
 func (f *fn) getSliceSafety() *sliceSafety {
 	if f.sliceSafe == nil {
-		ss := f.checker.analyzeSliceSafety(f.node, f.fnBody, f.sig, f.checker.typeParamOps)
+		ss := f.checker.analyzeSliceSafetyFromEvents(f.checker.evFuncForNode(f.node), f.checker.typeParamOps)
 		f.sliceSafe = &ss
 	}
 	return f.sliceSafe

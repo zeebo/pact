@@ -1226,6 +1226,9 @@ func (fl *fnLower) lowerInstr(eb *events.Block, in ssa.Instruction) (events.Even
 
 	case *ssa.MakeClosure:
 		sfn := x.Fn.(*ssa.Function)
+		if !pos.IsValid() && sfn.Pos().IsValid() {
+			pos = fl.clampPos(sfn.Pos())
+		}
 		var ops []events.Operand
 		bi := 0
 		for _, b := range x.Bindings {

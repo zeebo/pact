@@ -2021,7 +2021,7 @@ func (f *fn) checkZeroTypeParams(fn *types.Func, instIdent *ast.Ident, pos token
 	}
 	var safeAppendArgs map[int]bool
 	if call != nil && len(ops.AppendParams) > 0 {
-		safeAppendArgs = f.getSliceSafety().safeAppendArgs[call]
+		safeAppendArgs = f.getSliceSafety().safeAppendArgs[call.Lparen]
 	}
 	argPos := pos
 	if instIdent != nil {

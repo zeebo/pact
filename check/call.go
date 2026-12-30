@@ -1642,7 +1642,7 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 		isNilBase := len(ops) >= 1 && (ops[0] == "nil" || (!tupleCall && len(e.Args) >= 1 && f.info.Types[e.Args[0]].IsNil()) || (ops[0] != "" && f.st.entails(eq(ops[0], "nil"))))
 		if ct := f.hasConst(elem); ct != nil && len(argTypes) > 1 && !isNilBase {
-			safeAppend := !tupleCall && f.getSliceSafety().safeAppendCalls[e]
+			safeAppend := !tupleCall && f.getSliceSafety().safeAppendCalls[e.Lparen]
 			if !safeAppend {
 				f.report(e.Pos(), "appending could overwrite a whole %s in its backing array and change its const fields", f.checker.str(ct))
 			}
