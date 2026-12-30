@@ -3466,3 +3466,29 @@ func goodAppendConstSlice(rs []initConstReplica, l *int) []initConstReplica {
 func goodPtrEq[T any](a, b *T) bool { return a == b }
 
 func goodUsePtrEq(a, b *state) bool { return goodPtrEq(a, b) }
+
+// Learning != nil on non-panicking continuation of interface/function dispatch.
+//pact:must GoodSyncNeeded(b goodSyncBatch)
+
+type goodSyncBatch interface {
+	Put()
+	//pact:provides GoodSyncNeeded(recv)
+	CommitNoSyncWait()
+	//pact:requires GoodSyncNeeded(recv)
+	SyncWait()
+}
+
+func goodIfaceCallLearnsNonNil(b goodSyncBatch) {
+	b.Put()
+	b.CommitNoSyncWait()
+	b.SyncWait()
+}
+
+func goodFnCallLearnsNonNil(fn func(), c goodCloser, l *Spin) {
+	fn()
+	if fn == nil {
+		// Unreachable: fn() would have panicked if fn == nil.
+		l.Acquire()
+	}
+	_ = c
+}

@@ -2427,6 +2427,9 @@ func (f *fn) methodValIface(e *ast.SelectorExpr, s *types.Selection, x term) {
 	if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
 		f.mayPanic(e.Pos(), "evaluating method value "+src(e)+" on a nil interface")
 	}
+	if curTerm != "" {
+		f.learn(ne(curTerm, "nil"))
+	}
 }
 
 func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {

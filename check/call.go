@@ -599,6 +599,13 @@ func (f *fn) performCall(e *ast.CallExpr, ops []term, fnTerm term, fnNonNil bool
 	give()
 	clearToks()
 	resetMutated()
+	if fun != nil && types.IsInterface(recvType(fun)) {
+		if ops[0] != "" {
+			f.learn(ne(ops[0], "nil"))
+		}
+	} else if fun == nil && !isLit(e.Fun) && fnTerm != "" {
+		f.learn(ne(fnTerm, "nil"))
+	}
 
 	out := make([]term, sig.Results().Len())
 	if fun != nil && len(out) == 1 && ops[0] != "" && f.checker.isPure(fun) {
