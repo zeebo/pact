@@ -43,7 +43,7 @@ func New(path string, files fs.FS) *analysis.Analyzer {
 	a := &analysis.Analyzer{
 		Name:      "pact",
 		Doc:       "check //pact: contracts",
-		FactTypes: []analysis.Fact{new(exports), new(noPanicFact), new(neverFact), new(zeroTypeParamFact)},
+		FactTypes: []analysis.Fact{new(exports), new(noPanicFact), new(neverFact), new(shallowEscapeFact), new(zeroTypeParamFact)},
 	}
 	a.Run = func(pass *analysis.Pass) (any, error) {
 		return run(pass, path, files, audit, eventsFilter)
@@ -166,6 +166,17 @@ type neverFact struct {
 }
 
 func (*neverFact) AFact() {}
+
+// shallowEscapeFact is an object fact attached to functions and methods whose
+// Go bodies do not shallowly escape their receiver/parameters (i.e. neither
+// the parameter itself nor an address derived directly from it leaves via
+// store, return, or goroutine). Ops is indexed by param + 1 (0 = receiver,
+// 1+i = parameter i) using neverStore, neverReturn, and neverGo bits.
+type shallowEscapeFact struct {
+	Ops []uint8
+}
+
+func (*shallowEscapeFact) AFact() {}
 
 // zeroTypeParamFact is an object fact attached to generic functions and
 // methods recording which type parameters (bit i = type param i, receiver
@@ -324,6 +335,7 @@ type checker struct {
 	addrs           map[*types.Var]*types.Var
 	inferredNoPanic map[*types.Func]noPanicFact
 	inferredNever   map[*types.Func]neverFact
+	inferredShallow map[*types.Func]shallowEscapeFact
 	neverClosed     map[*types.Var]bool
 	hiddenStrict    []hiddenStrictMethod
 	strictTypes     []types.Type
@@ -396,7 +408,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
-		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, inferredNever: map[*types.Func]neverFact{}, neverClosed: map[*types.Var]bool{},
+		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, inferredNever: map[*types.Func]neverFact{}, inferredShallow: map[*types.Func]shallowEscapeFact{}, neverClosed: map[*types.Var]bool{},
 		zeroTypeParams: map[*types.Func]zeroTypeParamFact{}, newReqCache: map[types.Type]bool{}, specialCache: map[types.Type]bool{},
 	}
 	at := pass.Files[0].Name.Pos()
@@ -538,6 +550,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 	c.inferZeroTypeParamsFromEvents()
 	needLocalBodies := len(c.special) > 0 || c.anyDirective() || c.anyContract()
 	c.inferNeverFromEvents(decls, needLocalBodies)
+	c.inferShallowEscapeFromEvents(decls, needLocalBodies)
 	c.inferNoPanic(decls, needLocalBodies)
 	c.conversions()
 	if !needLocalBodies {
@@ -1403,6 +1416,54 @@ func (c *checker) funcNoEscape(fn *types.Func, ct *Contract, param int) bool {
 	return c.funcNever(fn, ct, param, "store") &&
 		c.funcNever(fn, ct, param, "go") &&
 		c.funcNever(fn, ct, param, "return")
+}
+
+func (c *checker) inferredShallowInfo(fn *types.Func) (shallowEscapeFact, bool) {
+	if fn == nil {
+		return shallowEscapeFact{}, false
+	}
+	orig := fn.Origin()
+	if orig == nil {
+		orig = fn
+	}
+	if orig.Pkg() == c.pkg {
+		info, ok := c.inferredShallow[orig]
+		return info, ok
+	}
+	var fact shallowEscapeFact
+	if c.pass.ImportObjectFact(orig, &fact) {
+		return fact, true
+	}
+	return shallowEscapeFact{}, false
+}
+
+// funcShallowNever reports whether fn/ct promises not to shallowly escape
+// parameter param via op ("store", "return", or "go").
+func (c *checker) funcShallowNever(fn *types.Func, ct *Contract, param int, op string) bool {
+	if c.funcNever(fn, ct, param, op) {
+		return true
+	}
+	if fn == nil {
+		return false
+	}
+	bit := neverOpBit(op)
+	if bit&(neverStore|neverReturn|neverGo) == 0 {
+		return false
+	}
+	info, ok := c.inferredShallowInfo(fn)
+	if !ok {
+		return false
+	}
+	slot := param + 1
+	return slot >= 0 && slot < len(info.Ops) && info.Ops[slot]&bit != 0
+}
+
+// funcShallowNoEscape reports whether fn/ct promises not to shallowly escape
+// parameter param via store, return, or goroutine.
+func (c *checker) funcShallowNoEscape(fn *types.Func, ct *Contract, param int) bool {
+	return c.funcShallowNever(fn, ct, param, "store") &&
+		c.funcShallowNever(fn, ct, param, "go") &&
+		c.funcShallowNever(fn, ct, param, "return")
 }
 
 func (c *checker) effectiveContract(fn *types.Func) *Contract {
