@@ -326,6 +326,13 @@ func (*depStrictHidden) DepHiddenAck(n int) {}
 
 func GetDepStrictHidden() any { return &depStrictHidden{} }
 
+type depHiddenBox[T any] struct{ v T }
+
+//pact:requires Good(n)
+func (*depHiddenBox[T]) DepBoxStore(n int) {}
+
+func GetDepHiddenBox() any { return &depHiddenBox[int]{} }
+
 // ---- Cross-package inferred never/noescape helpers ----
 
 type DepReadOnlyBox struct{ n int }

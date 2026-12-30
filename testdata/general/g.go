@@ -2818,8 +2818,8 @@ func usePreludeSliceSort(s []int) {
 	slices.Sort(s)
 }
 
-//pact:noescape dst, src
-//pact:never write(src)
+//pact:noescape dst
+//pact:never return(src), go(src), write(src)
 func usePreludeMapsCopy(dst, src map[string]int) {
 	maps.Copy(dst, src)
 }
@@ -3593,6 +3593,20 @@ func goodGenericAndStdlibConstSlices(ls []*int, rs []initConstReplica, m map[str
 func goodPtrLockBuiltFromFreshLocal() *goodPtrLockNode {
 	m := new(sync.Mutex)
 	return &goodPtrLockNode{mu: m, st: &state{}}
+}
+
+func goodPtrLockBuiltThenUsed() *goodPtrLockNode {
+	n := &goodPtrLockNode{mu: new(sync.Mutex), st: &state{}}
+	n.mu.Lock()
+	n.st.term++
+	n.mu.Unlock()
+
+	m := &sync.Mutex{}
+	n2 := &goodPtrLockNode{mu: m, st: &state{}}
+	n2.mu.Lock()
+	defer n2.mu.Unlock()
+	n2.st.term = 1
+	return n2
 }
 
 type goodCountedLock struct {

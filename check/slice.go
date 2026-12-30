@@ -22,6 +22,31 @@ type sliceSafety struct {
 	freshIfNil      uint64
 }
 
+func isSideEffectFreeExpr(info *types.Info, e ast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.BasicLit, *ast.Ident:
+		return true
+	case *ast.SelectorExpr:
+		return isSideEffectFreeExpr(info, x.X)
+	case *ast.UnaryExpr:
+		return x.Op != token.ARROW && isSideEffectFreeExpr(info, x.X)
+	case *ast.BinaryExpr:
+		return isSideEffectFreeExpr(info, x.X) && isSideEffectFreeExpr(info, x.Y)
+	case *ast.CallExpr:
+		if info.Types[x.Fun].IsType() {
+			return len(x.Args) == 1 && isSideEffectFreeExpr(info, x.Args[0])
+		}
+		if b, ok := typeutil.Callee(info, x).(*types.Builtin); ok && (b.Name() == "len" || b.Name() == "cap") {
+			return len(x.Args) == 1 && isSideEffectFreeExpr(info, x.Args[0])
+		}
+		return false
+	}
+	return false
+}
+
 func (c *checker) isSafeAppendBaseExpr(e ast.Expr, lookupOps func(*types.Func) zeroTypeParamFact) bool {
 	if e == nil {
 		return false
@@ -34,12 +59,12 @@ func (c *checker) isSafeAppendBaseExpr(e ast.Expr, lookupOps func(*types.Func) z
 	case *ast.CompositeLit:
 		return true
 	case *ast.SliceExpr:
-		if x.Slice3 && x.High != nil && x.Max != nil && src(x.High) == src(x.Max) {
+		if x.Slice3 && x.High != nil && x.Max != nil && isSideEffectFreeExpr(c.info, x.High) && src(x.High) == src(x.Max) {
 			return true
 		}
 		// x[lo:cap(x)] has len == cap (zero spare capacity), so appending any
 		// element allocates a new backing array.
-		if !x.Slice3 && x.High != nil {
+		if !x.Slice3 && x.High != nil && isSideEffectFreeExpr(c.info, x.X) {
 			if capCall, ok := ast.Unparen(x.High).(*ast.CallExpr); ok && len(capCall.Args) == 1 {
 				if b, ok := typeutil.Callee(c.info, capCall).(*types.Builtin); ok && b.Name() == "cap" && src(x.X) == src(capCall.Args[0]) {
 					return true
@@ -552,6 +577,36 @@ func (c *checker) analyzeSliceSafety(node ast.Node, body *ast.BlockStmt, sig *ty
 
 	aliasAppendNodes := map[*types.Var]map[ast.Node]bool{}
 	aliasCopyNodes := map[*types.Var]map[ast.Node]bool{}
+	freshRetAlias := map[*types.Var]bool{}
+	isFreshRetAllowedIdent := func(id *ast.Ident, v *types.Var) bool {
+		if isNonAliasIdent(id, v, true) {
+			return true
+		}
+		ch, par := parentSkipParen(id)
+		switch p := par.(type) {
+		case *ast.ReturnStmt:
+			if len(p.Results) >= 1 && p.Results[0] == ch {
+				return true
+			}
+		case *ast.SliceExpr:
+			// Allow slices.Grow pattern: s = append(s[:cap(s)], ...)[:len(s)]
+			if p.X == ch {
+				sch, spar := parentSkipParen(p)
+				if call, ok := spar.(*ast.CallExpr); ok && len(call.Args) >= 1 && call.Args[0] == sch {
+					if b, ok := typeutil.Callee(c.info, call).(*types.Builtin); ok && b.Name() == "append" {
+						if assignLHS[call] == v {
+							return true
+						}
+						_, cpar := parentSkipParen(call)
+						if outerSl, ok := cpar.(*ast.SliceExpr); ok && outerSl.X == call && assignLHS[outerSl] == v {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
 	ast.Inspect(body, func(m ast.Node) bool {
 		if _, isLit := m.(*ast.FuncLit); isLit {
 			return false
@@ -561,7 +616,13 @@ func (c *checker) analyzeSliceSafety(node ast.Node, body *ast.BlockStmt, sig *ty
 			return true
 		}
 		v, ok := c.info.ObjectOf(id).(*types.Var)
-		if !ok || !isCandidate(v) || badAssign[v] || captured[v] || addrTaken[v] {
+		if !ok || !isCandidate(v) {
+			return true
+		}
+		if !isFreshRetAllowedIdent(id, v) {
+			freshRetAlias[v] = true
+		}
+		if badAssign[v] || captured[v] || addrTaken[v] {
 			return true
 		}
 		if !isNonAliasIdent(id, v, false) {
@@ -770,14 +831,21 @@ func (c *checker) analyzeSliceSafety(node ast.Node, body *ast.BlockStmt, sig *ty
 
 	// Compute freshRet and freshIfNil if result 0 is a slice.
 	if retIsSlice {
+		paramVarByIdx := map[int]*types.Var{}
+		for v, pi := range params {
+			paramVarByIdx[pi] = v
+		}
 		checkFreshRet := func(nilParam int) bool {
-			if nilParam >= 0 && nonNilParamReassigned[nilParam] {
-				return false
+			if nilParam >= 0 {
+				pv := paramVarByIdx[nilParam]
+				if nonNilParamReassigned[nilParam] || freshRetAlias[pv] || len(elemAddrNodes[pv]) > 0 {
+					return false
+				}
 			}
-			// Determine which local slice vars only ever hold fresh values (fixed point).
+			// Determine which local slice vars only ever hold fresh, unaliased values (fixed point).
 			freshLocs := map[*types.Var]bool{}
 			for v := range freshOnlyVars {
-				if !notFreshLocal[v] && !captured[v] && !addrTaken[v] {
+				if !notFreshLocal[v] && !captured[v] && !addrTaken[v] && !freshRetAlias[v] && len(elemAddrNodes[v]) == 0 {
 					freshLocs[v] = true
 				}
 			}

@@ -487,7 +487,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			}
 			if f.exprHasDefs(e.X, s) {
 				ct := f.checker.contract(fn)
-				if !namesRecvToken(ct) && !(f.checker.funcNoEscape(fn, ct, -1) && f.checker.funcNever(fn, ct, -1, "write")) {
+				if !(f.checker.funcNoEscape(fn, ct, -1) && f.checker.funcNever(fn, ct, -1, "write")) {
 					f.report(e.Pos(), "taking method value %s would let its rules be used through another name", src(e))
 				}
 			}
@@ -1713,12 +1713,13 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 			key := fieldKeyOf(tk, fd)
 			v, set := fields[fd.Name()]
 			fpos := e.Pos()
+			defPtrFresh := false
 			if set {
 				fpos = fieldPos[fd.Name()]
 				if f.confined[key] {
 					f.checkConfinedStore(f.checker.str(typ)+"."+fd.Name(), key, tk, id, v, fieldExpr[fd.Name()], fpos)
 				} else if (isPtr(fd.Type()) || types.IsInterface(fd.Type())) && len(f.defsOf(key)) > 0 {
-					f.checkDefPtrStore(f.checker.str(typ)+"."+fd.Name(), key, v, fieldExpr[fd.Name()], fpos)
+					defPtrFresh = f.checkDefPtrStore(f.checker.str(typ)+"."+fd.Name(), key, v, fieldExpr[fd.Name()], fpos)
 				} else if !anonLitInits[fd.Name()] {
 					f.checkTetherEscape("storing "+src(fieldExpr[fd.Name()])+" in "+fd.Name(), v, fpos)
 				}
@@ -1738,6 +1739,9 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 			}
 			if anonLitInits[fd.Name()] {
 				f.learn(eq(id+"."+fd.Name(), v))
+			} else if defPtrFresh {
+				f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name())
+				f.learn(ne(id+"."+fd.Name(), "nil"))
 			} else if f.checkFieldInvariants(key, v, fpos, f.checker.str(typ)+"."+fd.Name()) && (f.consts[key] || !addr) {
 				f.learn(eq(id+"."+fd.Name(), v))
 			}

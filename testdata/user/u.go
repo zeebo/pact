@@ -93,3 +93,5 @@ func badDepGenericBoxZero() dep.DepSecret {
 	var b dep.GenericBox[dep.DepSecret]
 	return b.Zero() // want "making a dep.DepSecret requires"
 }
+
+func GetDepStrictTransitive() any { return &dep.DepStrictExported{} }

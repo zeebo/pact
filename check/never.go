@@ -891,10 +891,20 @@ func (n *neverCheck) spread(body ast.Node) bool {
 			}
 		}
 	}
+	markMapKey := func(l ast.Expr) {
+		if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+			if _, isMap := under(n.info.TypeOf(ix.X)).(*types.Map); isMap {
+				if d := n.valDepth(ix.Index); d > 0 {
+					mark(ix.X, d+1)
+				}
+			}
+		}
+	}
 	ast.Inspect(body, func(m ast.Node) bool {
 		switch m := m.(type) {
 		case *ast.AssignStmt:
 			for i, l := range m.Lhs {
+				markMapKey(l)
 				r := m.Rhs[0]
 				if len(m.Rhs) == len(m.Lhs) {
 					r = m.Rhs[i]
@@ -908,6 +918,8 @@ func (n *neverCheck) spread(body ast.Node) bool {
 					}
 				}
 			}
+		case *ast.IncDecStmt:
+			markMapKey(m.X)
 		case *ast.ValueSpec:
 			for i, id := range m.Names {
 				if len(m.Values) == 0 {
@@ -940,6 +952,7 @@ func (n *neverCheck) spread(body ast.Node) bool {
 			}
 			for _, e := range []ast.Expr{m.Key, m.Value} {
 				if e != nil {
+					markMapKey(e)
 					if v := n.varOf(e); v != nil && n.taint[v] >= 2 && shares(v.Type()) {
 						vd := n.taint[v]
 						if _, ok := under(n.info.TypeOf(m.X)).(*types.Array); !ok {
@@ -1151,6 +1164,18 @@ func (n *neverCheck) enforce(body *ast.BlockStmt) {
 			n.bad("write", l.Pos(), "writes to "+src(l))
 		}
 	}
+	storeMapKey := func(l ast.Expr) {
+		if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+			if _, isMap := under(n.info.TypeOf(ix.X)).(*types.Map); isMap {
+				if n.v == n.varOf(ix.Index) {
+					n.bad("copy", ix.Index.Pos(), "copies it")
+				}
+				if n.holds(ix.Index) {
+					n.bad("store", ix.Index.Pos(), "stores it as a map key in "+src(ix.X))
+				}
+			}
+		}
+	}
 	callees := map[*ast.SelectorExpr]bool{}
 	var walk func(node ast.Node, lit bool)
 	walk = func(node ast.Node, lit bool) {
@@ -1164,6 +1189,7 @@ func (n *neverCheck) enforce(body *ast.BlockStmt) {
 			case *ast.AssignStmt:
 				for i, l := range m.Lhs {
 					written(l)
+					storeMapKey(l)
 					if len(m.Rhs) == len(m.Lhs) {
 						store(l, m.Rhs[i])
 					} else {
@@ -1183,10 +1209,12 @@ func (n *neverCheck) enforce(body *ast.BlockStmt) {
 				}
 			case *ast.IncDecStmt:
 				written(m.X)
+				storeMapKey(m.X)
 			case *ast.RangeStmt:
 				for _, e := range []ast.Expr{m.Key, m.Value} {
 					if e != nil {
 						written(e)
+						storeMapKey(e)
 						if n.holds(m.X) && shares(n.info.TypeOf(e)) {
 							n.checkStoreTarget(e, m.X)
 						}

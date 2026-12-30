@@ -271,9 +271,10 @@ func (f *fn) checkTetherEscape(action string, t term, pos token.Pos) {
 
 // checkDefPtrStore enforces unaliased ingress into a pointer/interface field
 // that defines abstract tokens (//pact:where or //pact:guards).
-func (f *fn) checkDefPtrStore(targetDesc, fieldKey string, rhs term, rhsExpr ast.Expr, pos token.Pos) {
+// It returns true when a fresh non-nil allocation was transferred into the field.
+func (f *fn) checkDefPtrStore(targetDesc, fieldKey string, rhs term, rhsExpr ast.Expr, pos token.Pos) bool {
 	if rhs == "nil" || (rhsExpr != nil && f.info.Types[rhsExpr].IsNil()) || (rhs != "" && f.st.entails(eq(rhs, "nil"))) {
-		return
+		return false
 	}
 	rhsLabel := "this value"
 	if rhsExpr != nil {
@@ -294,9 +295,10 @@ func (f *fn) checkDefPtrStore(targetDesc, fieldKey string, rhs term, rhsExpr ast
 			f.addTether(k, th)
 		}
 		f.addTether(rhs, th)
-		return
+		return true
 	}
 	f.report(pos, "storing %s in %s would let its rules be used through another name", rhsLabel, targetDesc)
+	return false
 }
 
 // checkConfinedStore enforces unaliased ingress into a //pact:confined field.
@@ -436,7 +438,11 @@ func (f *fn) checkConfinedCall(e *ast.CallExpr, fun *types.Func, ct *Contract, s
 		}
 		if !noEsc {
 			for _, th := range ths {
-				f.report(pos, "passing %s to %s would escape its guard %s (parameter must promise noescape)", label, name, f.tetherTokStr(th, false))
+				if th.tok.name == confinedLostTok {
+					f.report(pos, "passing %s to %s would escape its guard (parameter must promise noescape)", label, name)
+				} else {
+					f.report(pos, "passing %s to %s would escape its guard %s (parameter must promise noescape)", label, name, f.tetherTokStr(th, false))
+				}
 			}
 			return
 		}

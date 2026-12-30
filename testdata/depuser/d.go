@@ -24,3 +24,11 @@ func F(f *os.File) {
 	}
 	user.Need(nil) // want "requires user.Mine"
 }
+
+type transitiveAcker interface{ DepAck(n int) }
+
+func badTransitiveAssert() {
+	if a, ok := user.GetDepStrictTransitive().(transitiveAcker); ok { // want "asserting any to transitiveAcker could reach"
+		a.DepAck(1)
+	}
+}

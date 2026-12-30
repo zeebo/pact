@@ -77,10 +77,13 @@ type exports struct {
 }
 
 // hiddenStrictMethod describes a strict method (or promoted defsOf method) on
-// an unexported concrete type that escaped to an interface in its defining
+// a concrete type that escaped to an interface in its defining or converting
 // package.
 type hiddenStrictMethod struct {
 	FuncKey     string
+	PkgPath     string
+	TypeName    string
+	Generic     bool
 	Type        string
 	Method      string
 	Sig         string
@@ -318,6 +321,7 @@ type checker struct {
 	hiddenStrict    []hiddenStrictMethod
 	strictTypes     []types.Type
 	strictTypesDone bool
+	pkgsCache       map[string]*types.Package
 	zeroTypeParams  map[*types.Func]zeroTypeParamFact
 	hasAnyNewReq    bool
 	newReqCache     map[types.Type]bool
@@ -1104,6 +1108,9 @@ func (c *checker) export() {
 		if r := strings.Compare(a.FuncKey, b.FuncKey); r != 0 {
 			return r
 		}
+		if r := strings.Compare(a.Type, b.Type); r != 0 {
+			return r
+		}
 		if r := strings.Compare(a.Method, b.Method); r != 0 {
 			return r
 		}
@@ -1168,60 +1175,12 @@ func methodSigKey(sig *types.Signature) string {
 }
 
 func (c *checker) localHiddenStrict() []hiddenStrictMethod {
-	// Find unexported concrete types in this package with strict methods or
-	// embedded defsOf methods, then keep those converted to an interface.
-	var unexported []*types.Named
-	scope := c.pkg.Scope()
-	for _, name := range scope.Names() {
-		if ast.IsExported(name) {
-			continue
-		}
-		tn, ok := scope.Lookup(name).(*types.TypeName)
-		if !ok || tn.IsAlias() {
-			continue
-		}
-		n, ok := tn.Type().(*types.Named)
-		if !ok {
-			continue
-		}
-		if _, isIface := n.Underlying().(*types.Interface); isIface {
-			continue
-		}
-		hasStrict := false
-		for _, cand := range []types.Type{n, types.NewPointer(n)} {
-			ms := types.NewMethodSet(cand)
-			for sel := range ms.Methods() {
-				cm, ok := sel.Obj().(*types.Func)
-				if !ok || !ast.IsExported(cm.Name()) {
-					continue
-				}
-				if c.refines(c.effectiveMethodContract(cm), nil) != "" {
-					hasStrict = true
-					break
-				}
-				idx := sel.Index()
-				for k := 1; k < len(idx); k++ {
-					if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
-						hasStrict = true
-						break
-					}
-				}
-				if hasStrict {
-					break
-				}
-			}
-			if hasStrict {
-				break
-			}
-		}
-		if hasStrict {
-			unexported = append(unexported, n)
-		}
-	}
-	if len(unexported) == 0 {
+	if len(c.contracts) == 0 && len(c.defs) == 0 {
 		return nil
 	}
-	escaped := map[string]bool{}
+	// Collect concrete named types (exported, unexported, or instantiated
+	// generics) converted to an interface in this package.
+	escaped := map[string]types.Type{}
 	noteIfaceConv := func(to, from types.Type) {
 		if to == nil || from == nil || !types.IsInterface(to) {
 			return
@@ -1229,8 +1188,19 @@ func (c *checker) localHiddenStrict() []hiddenStrictMethod {
 		if _, ok := types.Unalias(to).(*types.TypeParam); ok {
 			return
 		}
-		if !types.IsInterface(from) {
-			escaped[canonType(from)] = true
+		if types.IsInterface(from) {
+			return
+		}
+		n := namedOf(from)
+		if n == nil || n.Obj().Pkg() == nil {
+			return
+		}
+		if _, isIface := n.Underlying().(*types.Interface); isIface {
+			return
+		}
+		key := canonType(from)
+		if _, ok := escaped[key]; !ok {
+			escaped[key] = from
 		}
 	}
 	finder := satisfy.Finder{Result: map[satisfy.Constraint]bool{}}
@@ -1364,47 +1334,58 @@ func (c *checker) localHiddenStrict() []hiddenStrictMethod {
 			return true
 		})
 	}
+	if len(escaped) == 0 {
+		return nil
+	}
 	var out []hiddenStrictMethod
-	for _, n := range unexported {
-		for _, cand := range []types.Type{n, types.NewPointer(n)} {
-			if !escaped[canonType(cand)] {
+	for _, typeStr := range slices.Sorted(maps.Keys(escaped)) {
+		cand := escaped[typeStr]
+		n := namedOf(cand)
+		if n == nil || n.Obj().Pkg() == nil {
+			continue
+		}
+		pkgPath := n.Obj().Pkg().Path()
+		typeName := n.Obj().Name()
+		isGeneric := n.Origin().TypeParams().Len() > 0
+		ms := types.NewMethodSet(cand)
+		for sel := range ms.Methods() {
+			cm, ok := sel.Obj().(*types.Func)
+			if !ok || !ast.IsExported(cm.Name()) {
 				continue
 			}
-			ms := types.NewMethodSet(cand)
-			for sel := range ms.Methods() {
-				cm, ok := sel.Obj().(*types.Func)
-				if !ok || !ast.IsExported(cm.Name()) {
-					continue
+			sig := methodSigKey(cm.Signature())
+			hiddenField := ""
+			idx := sel.Index()
+			for k := 1; k < len(idx); k++ {
+				if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
+					hiddenField = field[strings.LastIndex(field, ".")+1:]
+					break
 				}
-				sig := methodSigKey(cm.Signature())
-				typeStr := canonType(cand)
-				hiddenField := ""
-				idx := sel.Index()
-				for k := 1; k < len(idx); k++ {
-					if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
-						hiddenField = field[strings.LastIndex(field, ".")+1:]
-						break
-					}
-				}
-				if hiddenField != "" {
-					out = append(out, hiddenStrictMethod{
-						FuncKey:     funcKey(cm),
-						Type:        typeStr,
-						Method:      cm.Name(),
-						Sig:         sig,
-						HiddenField: hiddenField,
-					})
-					continue
-				}
-				if why := c.refines(c.effectiveMethodContract(cm), nil); why != "" {
-					out = append(out, hiddenStrictMethod{
-						FuncKey: funcKey(cm),
-						Type:    typeStr,
-						Method:  cm.Name(),
-						Sig:     sig,
-						Why:     why,
-					})
-				}
+			}
+			if hiddenField != "" {
+				out = append(out, hiddenStrictMethod{
+					FuncKey:     funcKey(cm),
+					PkgPath:     pkgPath,
+					TypeName:    typeName,
+					Generic:     isGeneric,
+					Type:        typeStr,
+					Method:      cm.Name(),
+					Sig:         sig,
+					HiddenField: hiddenField,
+				})
+				continue
+			}
+			if why := c.refines(c.effectiveMethodContract(cm), nil); why != "" {
+				out = append(out, hiddenStrictMethod{
+					FuncKey:  funcKey(cm),
+					PkgPath:  pkgPath,
+					TypeName: typeName,
+					Generic:  isGeneric,
+					Type:     typeStr,
+					Method:   cm.Name(),
+					Sig:      sig,
+					Why:      why,
+				})
 			}
 		}
 	}
@@ -4695,6 +4676,30 @@ func (c *checker) conversions() {
 					if n.Type != nil {
 						c.assertInterface(n.Pos(), c.info.TypeOf(n.X), c.info.TypeOf(n.Type))
 					}
+				case *ast.SelectorExpr:
+					if s := c.info.Selections[n]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
+						if fn, ok := s.Obj().(*types.Func); ok {
+							orig := fn.Origin()
+							if orig == nil {
+								orig = fn
+							}
+							if orig.Signature().RecvTypeParams().Len() > 0 {
+								if ops := c.typeParamOps(orig); ops.Asserts != 0 {
+									args := c.instTypeArgs(fn, n.Sel)
+									for i, a := range args {
+										if i >= 64 {
+											break
+										}
+										if ops.Asserts&(uint64(1)<<i) != 0 {
+											if _, isIface := a.Underlying().(*types.Interface); isIface {
+												c.assertInterface(n.Sel.Pos(), types.Universe.Lookup("any").Type(), a)
+											}
+										}
+									}
+								}
+							}
+						}
+					}
 				case *ast.TypeSwitchStmt:
 					var srcType types.Type
 					switch a := n.Assign.(type) {
@@ -4722,6 +4727,26 @@ func (c *checker) conversions() {
 			})
 		}
 	}
+}
+
+func (c *checker) visiblePkgs() map[string]*types.Package {
+	if c.pkgsCache != nil {
+		return c.pkgsCache
+	}
+	pkgs := map[string]*types.Package{}
+	var walkPkgs func(p *types.Package)
+	walkPkgs = func(p *types.Package) {
+		if p == nil || pkgs[p.Path()] != nil {
+			return
+		}
+		pkgs[p.Path()] = p
+		for _, q := range p.Imports() {
+			walkPkgs(q)
+		}
+	}
+	walkPkgs(c.pkg)
+	c.pkgsCache = pkgs
+	return pkgs
 }
 
 func (c *checker) getStrictTypes() []types.Type {
@@ -4792,18 +4817,7 @@ func (c *checker) getStrictTypes() []types.Type {
 	}
 	// Include concrete types from visible imported packages that have method
 	// contracts or defs, even if this package never names them directly.
-	pkgs := map[string]*types.Package{}
-	var walkPkgs func(p *types.Package)
-	walkPkgs = func(p *types.Package) {
-		if p == nil || pkgs[p.Path()] != nil {
-			return
-		}
-		pkgs[p.Path()] = p
-		for _, q := range p.Imports() {
-			walkPkgs(q)
-		}
-	}
-	walkPkgs(c.pkg)
+	pkgs := c.visiblePkgs()
 	addFromKey := func(k string) {
 		i := strings.LastIndex(k, ".")
 		if i < 0 || pkgs[k[:i]] != nil {
@@ -4892,9 +4906,22 @@ func (c *checker) assertInterface(pos token.Pos, from, to types.Type) {
 			continue
 		}
 		imSig := methodSigKey(im.Signature())
+		pkgs := c.visiblePkgs()
 		for _, hs := range c.hiddenStrict {
 			if hs.Method != im.Name() || hs.Sig != imSig {
 				continue
+			}
+			// If this non-generic type is directly resolvable in a visible
+			// package scope, getStrictTypes() already checked it accurately
+			// with types.Implements.
+			if !hs.Generic && hs.PkgPath != "" && hs.TypeName != "" {
+				if p := pkgs[hs.PkgPath]; p != nil {
+					if tn, ok := p.Scope().Lookup(hs.TypeName).(*types.TypeName); ok {
+						if n, ok := types.Unalias(tn.Type()).(*types.Named); ok && n.Origin().TypeParams().Len() == 0 {
+							continue
+						}
+					}
+				}
 			}
 			if hs.HiddenField != "" {
 				c.errorf(pos, "asserting %s to %s could reach %s.%s and hide who uses what its field %s stands for", c.str(from), c.str(to), hs.Type, im.Name(), hs.HiddenField)

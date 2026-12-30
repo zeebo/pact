@@ -3819,3 +3819,146 @@ func badNoPanicNarrowConv(x int, s []int) int {
 	}
 	return 0
 }
+
+// ---- shared fresh-slice returns and side-effecting clip ----
+
+func badFreshSplit[T any](n int, rest *[]T) []T {
+	buf := make([]T, 2*n)
+	*rest = buf[n:]
+	return buf[:n]
+}
+
+func badFreshFront[T any](keep **T) []T {
+	buf := make([]T, 2, 4)
+	*keep = &buf[1]
+	return buf[:1]
+}
+
+func badAppendSharedSplit(l *int) {
+	var rest []badConstReplica
+	x := badFreshSplit(1, &rest)
+	x = append(x, badConstReplica{log: l}) // want "appending could overwrite a whole badConstReplica"
+	_ = x
+}
+
+func badAppendSharedFront(l *int) {
+	var p *badConstReplica
+	x := badFreshFront(&p)
+	x = append(x, badConstReplica{log: l}) // want "appending could overwrite a whole badConstReplica"
+	_ = x
+}
+
+func badAppendSideEffectClip(rs []badConstReplica, l *int) {
+	i := 0
+	next := func() int { i++; return i }
+	_ = append(rs[:next():next()], badConstReplica{log: l}) // want "appending could overwrite a whole badConstReplica"
+}
+
+// ---- map key stores in never/noescape & maps.Copy ----
+
+type badMapKeySub struct{ n int }
+
+var (
+	badMapKeyReg    = map[*badMapKeySub]bool{}
+	badMapKeyCounts = map[*badMapKeySub]int{}
+	badMapKeyNested = map[string]map[*badMapKeySub]int{"a": {}}
+	badMapKeyAll    []*badMapKeySub
+	badMapKeyByVal  = map[string]*badMapKeySub{}
+)
+
+func (s *badMapKeySub) regStore()  { badMapKeyReg[s] = true }
+func (s *badMapKeySub) regInc()    { badMapKeyCounts[s]++ }
+func (s *badMapKeySub) regNested() { badMapKeyNested["a"][s] = 1 }
+func (s *badMapKeySub) regReturn() map[*badMapKeySub]bool {
+	m := map[*badMapKeySub]bool{}
+	m[s] = true
+	return m
+}
+func (s *badMapKeySub) regRange() {
+	m := map[*badMapKeySub]bool{}
+	m[s] = true
+	for k := range m {
+		badMapKeyAll = append(badMapKeyAll, k)
+	}
+}
+func (s *badMapKeySub) regMapsCopy() {
+	maps.Copy(badMapKeyByVal, map[string]*badMapKeySub{"k": s})
+}
+
+//pact:noescape s
+func (s *badMapKeySub) badExplicitMapKeyStore() {
+	badMapKeyReg[s] = true // want "s is never to be stored, but this stores it as a map key"
+}
+
+type badMapKeyStats struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		sub badMapKeySub
+	}
+}
+
+func (s *badMapKeyStats) r1() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regStore() }    // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r2() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regInc() }      // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r3() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regNested() }   // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r4() { s.mu.RLock(); defer s.mu.RUnlock(); _ = s.mu.sub.regReturn() } // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r5() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regRange() }    // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r6() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regMapsCopy() } // want "writing s.mu.sub needs Own.s.mu."
+
+var badTrackedLocks = map[*badLockHelper]bool{}
+
+func (l *badLockHelper) Track() { badTrackedLocks[l] = true }
+
+func badLockTrackMapKey(n *badLockHelperNode) {
+	n.mu.Track() // want "calling n.mu.Track would let its rules be used through another name"
+}
+
+// ---- lock method values ----
+
+type badEmbeddedLockNode struct {
+	//pact:guards Own(st)
+	sync.Mutex
+	//pact:const
+	st *badOwnedMsg
+}
+
+func badLockMethodValField(n *badLockHelperNode) {
+	_ = n.mu.Unlock // want "taking method value n.mu.Unlock would let its rules be used through another name"
+}
+
+func badLockMethodValEmbedded(n *badEmbeddedLockNode) {
+	_ = n.Unlock // want "taking method value n.Unlock would let its rules be used through another name"
+}
+
+// ---- generic method assertions and unexported generic cross-pkg assertion ----
+
+type badGenericAssertConv[T any] struct{}
+
+func (badGenericAssertConv[T]) A(x any) T  { return x.(T) }
+func (*badGenericAssertConv[T]) B(x any) T { return x.(T) }
+
+func badGenericMethodAssertCall(x any) {
+	badGenericAssertConv[badDepAcker]{}.A(x).DepAck(1) // want "asserting any to badDepAcker could reach"
+}
+
+func badGenericMethodAssertPtr(x any) {
+	c := &badGenericAssertConv[badDepAcker]{}
+	c.B(x).DepAck(1) // want "asserting any to badDepAcker could reach"
+}
+
+func badGenericMethodAssertVal(x any) {
+	var c badGenericAssertConv[badDepAcker]
+	f := c.A // want "asserting any to badDepAcker could reach"
+	f(x).DepAck(1)
+}
+
+func badGenericMethodAssertExpr(x any) {
+	f := badGenericAssertConv[badDepAcker].A // want "asserting any to badDepAcker could reach"
+	f(badGenericAssertConv[badDepAcker]{}, x).DepAck(1)
+}
+
+type badDepBoxStorer interface{ DepBoxStore(n int) }
+
+func badAssertCrossPkgHiddenGeneric() {
+	dep.GetDepHiddenBox().(badDepBoxStorer).DepBoxStore(1) // want "asserting any to badDepBoxStorer could reach"
+}

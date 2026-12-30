@@ -219,8 +219,8 @@ var _ = maps.Clone[map[int]int]
 //pact:assume never write(m1), write(m2)
 var _ = maps.Equal[map[int]int, map[int]int]
 
-//pact:assume noescape dst, src
-//pact:assume never write(src)
+//pact:assume noescape dst
+//pact:assume never return(src), go(src), write(src)
 var _ = maps.Copy[map[int]int, map[int]int]
 
 //pact:assume nopanic
