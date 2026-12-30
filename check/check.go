@@ -27,7 +27,6 @@ import (
 	"github.com/zeebo/pact/internal/lower"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/types/typeutil"
-	"golang.org/x/tools/refactor/satisfy"
 )
 
 // Analyzer checks contracts without any that apply to the whole workspace.
@@ -184,6 +183,8 @@ type zeroTypeParamFact struct {
 	Copies       uint64
 	Addrs        uint64
 	Asserts      uint64
+	Boxes        uint64
+	BoxesPtr     uint64
 	FreshRet     bool
 	FreshIfNil   uint64
 	AppendParams []appendParamOp
@@ -191,12 +192,14 @@ type zeroTypeParamFact struct {
 
 func (z zeroTypeParamFact) isZero() bool {
 	return z.Mask == 0 && z.ReadsPtr == 0 && z.WritesPtr == 0 && z.Copies == 0 &&
-		z.Addrs == 0 && z.Asserts == 0 && !z.FreshRet && z.FreshIfNil == 0 && len(z.AppendParams) == 0
+		z.Addrs == 0 && z.Asserts == 0 && z.Boxes == 0 && z.BoxesPtr == 0 &&
+		!z.FreshRet && z.FreshIfNil == 0 && len(z.AppendParams) == 0
 }
 
 func zeroOpsEqual(a, b zeroTypeParamFact) bool {
 	return a.Mask == b.Mask && a.ReadsPtr == b.ReadsPtr && a.WritesPtr == b.WritesPtr &&
 		a.Copies == b.Copies && a.Addrs == b.Addrs && a.Asserts == b.Asserts &&
+		a.Boxes == b.Boxes && a.BoxesPtr == b.BoxesPtr &&
 		a.FreshRet == b.FreshRet && a.FreshIfNil == b.FreshIfNil &&
 		slices.Equal(a.AppendParams, b.AppendParams)
 }
@@ -331,6 +334,9 @@ type checker struct {
 	newReqCache     map[types.Type]bool
 	specialCache    map[types.Type]bool
 	auditMode       bool
+	evPkg           *events.Package
+	evBuilt         bool
+	boxCache        *boxSummary
 }
 
 type errKey struct {
@@ -1110,7 +1116,7 @@ func (c *checker) export() {
 		}
 	}
 	e.HiddenStrict = append(e.HiddenStrict, c.hiddenStrict...)
-	e.HiddenStrict = append(e.HiddenStrict, c.localHiddenStrict()...)
+	e.HiddenStrict = append(e.HiddenStrict, c.localHiddenStrictFromEvents()...)
 	slices.SortFunc(e.HiddenStrict, func(a, b hiddenStrictMethod) int {
 		if r := strings.Compare(a.FuncKey, b.FuncKey); r != 0 {
 			return r
@@ -1179,224 +1185,6 @@ func methodSigKey(sig *types.Signature) string {
 	}
 	b.WriteByte(')')
 	return b.String()
-}
-
-func (c *checker) localHiddenStrict() []hiddenStrictMethod {
-	if len(c.contracts) == 0 && len(c.defs) == 0 {
-		return nil
-	}
-	// Collect concrete named types (exported, unexported, or instantiated
-	// generics) converted to an interface in this package.
-	escaped := map[string]types.Type{}
-	noteIfaceConv := func(to, from types.Type) {
-		if to == nil || from == nil || !types.IsInterface(to) {
-			return
-		}
-		if _, ok := types.Unalias(to).(*types.TypeParam); ok {
-			return
-		}
-		if types.IsInterface(from) {
-			return
-		}
-		n := namedOf(from)
-		if n == nil || n.Obj().Pkg() == nil {
-			return
-		}
-		if _, isIface := n.Underlying().(*types.Interface); isIface {
-			return
-		}
-		key := canonType(from)
-		if _, ok := escaped[key]; !ok {
-			escaped[key] = from
-		}
-	}
-	finder := satisfy.Finder{Result: map[satisfy.Constraint]bool{}}
-	finder.Find(c.info, c.pass.Files)
-	for con := range finder.Result {
-		noteIfaceConv(con.LHS, con.RHS)
-	}
-	for _, file := range c.pass.Files {
-		ast.Inspect(file, func(n ast.Node) bool {
-			if n == nil {
-				return false
-			}
-			switch n := n.(type) {
-			case *ast.FuncDecl:
-				if fn, ok := c.info.Defs[n.Name].(*types.Func); ok && n.Body != nil {
-					ast.Inspect(n.Body, func(m ast.Node) bool {
-						if _, isLit := m.(*ast.FuncLit); isLit {
-							return false
-						}
-						if ret, ok := m.(*ast.ReturnStmt); ok {
-							res := fn.Signature().Results()
-							if len(ret.Results) == res.Len() {
-								for i, r := range ret.Results {
-									noteIfaceConv(res.At(i).Type(), c.info.TypeOf(r))
-								}
-							}
-						}
-						return true
-					})
-				}
-			case *ast.FuncLit:
-				if lsig, ok := c.info.TypeOf(n).(*types.Signature); ok {
-					ast.Inspect(n.Body, func(m ast.Node) bool {
-						if m != n.Body {
-							if _, isLit := m.(*ast.FuncLit); isLit {
-								return false
-							}
-						}
-						if ret, ok := m.(*ast.ReturnStmt); ok {
-							res := lsig.Results()
-							if len(ret.Results) == res.Len() {
-								for i, r := range ret.Results {
-									noteIfaceConv(res.At(i).Type(), c.info.TypeOf(r))
-								}
-							}
-						}
-						return true
-					})
-				}
-			case *ast.AssignStmt:
-				if len(n.Lhs) == len(n.Rhs) {
-					for i := range n.Lhs {
-						noteIfaceConv(c.info.TypeOf(n.Lhs[i]), c.info.TypeOf(n.Rhs[i]))
-					}
-				}
-			case *ast.ValueSpec:
-				if n.Type != nil {
-					to := c.info.TypeOf(n.Type)
-					for _, r := range n.Values {
-						noteIfaceConv(to, c.info.TypeOf(r))
-					}
-				}
-			case *ast.CallExpr:
-				if tv := c.info.Types[n.Fun]; tv.IsType() && len(n.Args) == 1 {
-					noteIfaceConv(tv.Type, c.info.TypeOf(n.Args[0]))
-				} else if sig, ok := under(c.info.TypeOf(n.Fun)).(*types.Signature); ok && (len(n.Args) != 1 || !isTuple(c.info, n.Args[0])) {
-					nParams := sig.Params().Len()
-					for i, a := range n.Args {
-						pi := i
-						var pt types.Type
-						if sig.Variadic() && pi >= nParams-1 && nParams > 0 {
-							if sl, ok := sig.Params().At(nParams - 1).Type().(*types.Slice); ok && !n.Ellipsis.IsValid() {
-								pt = sl.Elem()
-							} else {
-								pt = sig.Params().At(nParams - 1).Type()
-							}
-						} else if pi < nParams {
-							pt = sig.Params().At(pi).Type()
-						}
-						noteIfaceConv(pt, c.info.TypeOf(a))
-					}
-				}
-			case *ast.SendStmt:
-				if ch, ok := under(c.info.TypeOf(n.Chan)).(*types.Chan); ok {
-					noteIfaceConv(ch.Elem(), c.info.TypeOf(n.Value))
-				}
-			case *ast.CompositeLit:
-				u := under(c.info.TypeOf(n))
-				if p, ok := u.(*types.Pointer); ok {
-					u = under(p.Elem())
-				}
-				switch u := u.(type) {
-				case *types.Slice:
-					for _, el := range n.Elts {
-						if kv, ok := el.(*ast.KeyValueExpr); ok {
-							el = kv.Value
-						}
-						noteIfaceConv(u.Elem(), c.info.TypeOf(el))
-					}
-				case *types.Array:
-					for _, el := range n.Elts {
-						if kv, ok := el.(*ast.KeyValueExpr); ok {
-							el = kv.Value
-						}
-						noteIfaceConv(u.Elem(), c.info.TypeOf(el))
-					}
-				case *types.Map:
-					for _, el := range n.Elts {
-						if kv, ok := el.(*ast.KeyValueExpr); ok {
-							noteIfaceConv(u.Key(), c.info.TypeOf(kv.Key))
-							noteIfaceConv(u.Elem(), c.info.TypeOf(kv.Value))
-						}
-					}
-				case *types.Struct:
-					for i, el := range n.Elts {
-						if kv, ok := el.(*ast.KeyValueExpr); ok {
-							if id, ok := kv.Key.(*ast.Ident); ok {
-								for fi := range u.NumFields() {
-									if u.Field(fi).Name() == id.Name {
-										noteIfaceConv(u.Field(fi).Type(), c.info.TypeOf(kv.Value))
-										break
-									}
-								}
-							}
-						} else if i < u.NumFields() {
-							noteIfaceConv(u.Field(i).Type(), c.info.TypeOf(el))
-						}
-					}
-				}
-			}
-			return true
-		})
-	}
-	if len(escaped) == 0 {
-		return nil
-	}
-	var out []hiddenStrictMethod
-	for _, typeStr := range slices.Sorted(maps.Keys(escaped)) {
-		cand := escaped[typeStr]
-		n := namedOf(cand)
-		if n == nil || n.Obj().Pkg() == nil {
-			continue
-		}
-		pkgPath := n.Obj().Pkg().Path()
-		typeName := n.Obj().Name()
-		isGeneric := n.Origin().TypeParams().Len() > 0
-		ms := types.NewMethodSet(cand)
-		for sel := range ms.Methods() {
-			cm, ok := sel.Obj().(*types.Func)
-			if !ok || !ast.IsExported(cm.Name()) {
-				continue
-			}
-			sig := methodSigKey(cm.Signature())
-			hiddenField := ""
-			idx := sel.Index()
-			for k := 1; k < len(idx); k++ {
-				if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
-					hiddenField = field[strings.LastIndex(field, ".")+1:]
-					break
-				}
-			}
-			if hiddenField != "" {
-				out = append(out, hiddenStrictMethod{
-					FuncKey:     funcKey(cm),
-					PkgPath:     pkgPath,
-					TypeName:    typeName,
-					Generic:     isGeneric,
-					Type:        typeStr,
-					Method:      cm.Name(),
-					Sig:         sig,
-					HiddenField: hiddenField,
-				})
-				continue
-			}
-			if why := c.refines(c.effectiveMethodContract(cm), nil); why != "" {
-				out = append(out, hiddenStrictMethod{
-					FuncKey:  funcKey(cm),
-					PkgPath:  pkgPath,
-					TypeName: typeName,
-					Generic:  isGeneric,
-					Type:     typeStr,
-					Method:   cm.Name(),
-					Sig:      sig,
-					Why:      why,
-				})
-			}
-		}
-	}
-	return out
 }
 
 func (c *checker) addInvariant(inv Invariant) {
@@ -4249,6 +4037,34 @@ func (c *checker) inferZeroTypeParams() {
 		}
 	}
 
+	// Exported generic boxing summary (Boxes / BoxesPtr) from lowered events.
+	if len(gens) > 0 {
+		if sum := c.getBoxSummary(); len(sum.genericBoxes) > 0 {
+			for _, g := range gens {
+				btypes := sum.genericBoxes[g.fn]
+				if len(btypes) == 0 {
+					continue
+				}
+				cur := c.zeroTypeParams[g.fn]
+				for _, bt := range btypes {
+					u := types.Unalias(bt)
+					if tp, ok := u.(*types.TypeParam); ok {
+						if bit, ok := g.tpBit[tp]; ok {
+							cur.Boxes |= 1 << bit
+						}
+					} else if p, ok := u.(*types.Pointer); ok {
+						if tp, ok := types.Unalias(p.Elem()).(*types.TypeParam); ok {
+							if bit, ok := g.tpBit[tp]; ok {
+								cur.BoxesPtr |= 1 << bit
+							}
+						}
+					}
+				}
+				c.zeroTypeParams[g.fn] = cur
+			}
+		}
+	}
+
 	for _, g := range gens {
 		if m := c.zeroTypeParams[g.fn]; !m.isZero() && (g.fn.Exported() || g.fn.Signature().Recv() != nil) {
 			fact := m
@@ -4641,26 +4457,19 @@ func (c *checker) conversions() {
 		len(c.invariants) > 0 || len(c.structInvariants) > 0 || len(c.consts) > 0
 
 	if needMethodRefines || hasChanOp {
-		for _, file := range c.pass.Files {
-			for _, d := range file.Decls {
-				finder := satisfy.Finder{Result: map[satisfy.Constraint]bool{}}
-				finder.Find(c.info, []*ast.File{{Name: file.Name, Decls: []ast.Decl{d}}})
-				cons := make([]satisfy.Constraint, 0, len(finder.Result))
-				for con := range finder.Result {
-					if _, ok := types.Unalias(con.LHS).(*types.TypeParam); !ok {
-						cons = append(cons, con)
-					}
-				}
-				slices.SortFunc(cons, func(a, b satisfy.Constraint) int {
-					if r := strings.Compare(canonType(a.RHS), canonType(b.RHS)); r != 0 {
-						return r
-					}
-					return strings.Compare(canonType(a.LHS), canonType(b.LHS))
-				})
-				for _, con := range cons {
-					c.convert(d.Pos(), con.RHS, con.LHS)
-				}
+		sum := c.getBoxSummary()
+		convs := slices.Clone(sum.conversions)
+		slices.SortFunc(convs, func(a, b boxConv) int {
+			if r := cmp.Compare(a.pos, b.pos); r != 0 {
+				return r
 			}
+			if r := strings.Compare(canonType(a.from), canonType(b.from)); r != 0 {
+				return r
+			}
+			return strings.Compare(canonType(a.to), canonType(b.to))
+		})
+		for _, con := range convs {
+			c.convert(con.pos, con.from, con.to)
 		}
 	}
 	if needInstances && len(c.info.Instances) > 0 {
@@ -4743,62 +4552,60 @@ func (c *checker) conversions() {
 		}
 	}
 	if needAssertIface || needMethodRefines {
-		for _, file := range c.pass.Files {
-			ast.Inspect(file, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.TypeAssertExpr:
-					if n.Type != nil {
-						c.assertInterface(n.Pos(), c.info.TypeOf(n.X), c.info.TypeOf(n.Type))
+		sum := c.getBoxSummary()
+		for _, a := range sum.asserts {
+			c.assertInterface(a.pos, a.from, a.to)
+		}
+		if epkg := c.eventsPkg(); epkg != nil {
+			checkGenMethod := func(pos token.Pos, ref *events.FuncRef) {
+				if ref == nil {
+					return
+				}
+				orig := ref.Origin
+				if orig == nil && ref.Target != nil {
+					orig = ref.Target.Origin()
+				}
+				if orig == nil && ref.Obj != nil {
+					orig = ref.Obj.Origin()
+				}
+				if orig == nil || orig.Signature().RecvTypeParams().Len() == 0 {
+					return
+				}
+				ops := c.typeParamOps(orig)
+				if ops.Asserts == 0 {
+					return
+				}
+				args := ref.TypeArgs
+				if len(args) == 0 && ref.Target != nil {
+					args = c.instTypeArgs(ref.Target, nil)
+				} else if len(args) == 0 && ref.Obj != nil {
+					args = c.instTypeArgs(ref.Obj, nil)
+				}
+				for i, a := range args {
+					if i >= 64 {
+						break
 					}
-				case *ast.SelectorExpr:
-					if s := c.info.Selections[n]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
-						if fn, ok := s.Obj().(*types.Func); ok {
-							orig := fn.Origin()
-							if orig == nil {
-								orig = fn
-							}
-							if orig.Signature().RecvTypeParams().Len() > 0 {
-								if ops := c.typeParamOps(orig); ops.Asserts != 0 {
-									args := c.instTypeArgs(fn, n.Sel)
-									for i, a := range args {
-										if i >= 64 {
-											break
-										}
-										if ops.Asserts&(uint64(1)<<i) != 0 {
-											if _, isIface := a.Underlying().(*types.Interface); isIface {
-												c.assertInterface(n.Sel.Pos(), types.Universe.Lookup("any").Type(), a)
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				case *ast.TypeSwitchStmt:
-					var srcType types.Type
-					switch a := n.Assign.(type) {
-					case *ast.ExprStmt:
-						if ta, ok := ast.Unparen(a.X).(*ast.TypeAssertExpr); ok {
-							srcType = c.info.TypeOf(ta.X)
-						}
-					case *ast.AssignStmt:
-						if len(a.Rhs) == 1 {
-							if ta, ok := ast.Unparen(a.Rhs[0]).(*ast.TypeAssertExpr); ok {
-								srcType = c.info.TypeOf(ta.X)
-							}
-						}
-					}
-					if srcType != nil {
-						for _, stmt := range n.Body.List {
-							cc := stmt.(*ast.CaseClause)
-							for _, e := range cc.List {
-								c.assertInterface(e.Pos(), srcType, c.info.TypeOf(e))
-							}
+					if ops.Asserts&(uint64(1)<<i) != 0 {
+						if _, isIface := a.Underlying().(*types.Interface); isIface {
+							c.assertInterface(pos, types.Universe.Lookup("any").Type(), a)
 						}
 					}
 				}
-				return true
-			})
+			}
+			for _, f := range epkg.Funcs {
+				for _, b := range f.Blocks {
+					for _, ev := range b.Events {
+						switch ev.Kind {
+						case events.Call:
+							if ev.CallKind == events.CallStatic {
+								checkGenMethod(ev.Pos, ev.Func)
+							}
+						case events.Closure:
+							checkGenMethod(ev.Pos, ev.Func)
+						}
+					}
+				}
+			}
 		}
 	}
 }
@@ -4828,7 +4635,7 @@ func (c *checker) getStrictTypes() []types.Type {
 		return c.strictTypes
 	}
 	c.strictTypesDone = true
-	seenNamed := map[*types.Named]bool{}
+	seenBase := map[string]bool{}
 	var addType func(t types.Type)
 	addType = func(t types.Type) {
 		if t == nil {
@@ -4838,15 +4645,25 @@ func (c *checker) getStrictTypes() []types.Type {
 		if p, ok := t.(*types.Pointer); ok {
 			t = types.Unalias(p.Elem())
 		}
-		n, ok := t.(*types.Named)
-		if !ok || seenNamed[n] {
+		if hasTypeParam(t) {
 			return
 		}
-		if _, isIface := n.Underlying().(*types.Interface); isIface {
+		switch u := t.(type) {
+		case *types.Named:
+			if _, isIface := u.Underlying().(*types.Interface); isIface {
+				return
+			}
+		case *types.Struct:
+			// Allow unnamed structs (e.g. struct{ impl; other }) that embed strict types.
+		default:
 			return
 		}
-		seenNamed[n] = true
-		for _, cand := range []types.Type{n, types.NewPointer(n)} {
+		key := canonType(t)
+		if seenBase[key] {
+			return
+		}
+		seenBase[key] = true
+		for _, cand := range []types.Type{t, types.NewPointer(t)} {
 			ms := types.NewMethodSet(cand)
 			strict := false
 			for sel := range ms.Methods() {
@@ -4888,6 +4705,9 @@ func (c *checker) getStrictTypes() []types.Type {
 				addType(inst.TypeArgs.At(i))
 			}
 		}
+	}
+	for _, esc := range c.getBoxSummary().escaped {
+		addType(esc)
 	}
 	// Include concrete types from visible imported packages that have method
 	// contracts or defs, even if this package never names them directly.

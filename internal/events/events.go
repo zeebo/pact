@@ -16,11 +16,22 @@ import (
 
 // Package holds the lowered event streams for one Go package.
 type Package struct {
-	Pkg   *types.Package
-	Fset  *token.FileSet
-	Funcs []*Func
+	Pkg        *types.Package
+	Fset       *token.FileSet
+	Funcs      []*Func
 	// ByObj maps declared *types.Func objects to their lowered Func.
-	ByObj map[*types.Func]*Func
+	ByObj      map[*types.Func]*Func
+	// BlankBoxes records compile-time interface conversions discarded into the
+	// blank identifier (e.g. `var _ I = T{}`), which go/ssa elides.
+	BlankBoxes []BlankBox
+}
+
+// BlankBox is a compile-time interface conversion assigned to `_`.
+type BlankBox struct {
+	Pos     token.Pos
+	DeclPos token.Pos
+	From    types.Type
+	To      types.Type
 }
 
 // FuncKind describes how a function originated.

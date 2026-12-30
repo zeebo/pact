@@ -89,25 +89,63 @@ func FromSSA(fset *token.FileSet, pkg *types.Package, files []*ast.File, info *t
 		ghosts:    ghosts,
 	}
 
-	// Collect composite literal spans and function extents from the AST.
+	// Collect composite literal spans, function extents, and blank-ident
+	// interface conversions (`var _ I = x`) that go/ssa elides.
 	declOrder := []*ssa.Function{}
 	seenDecl := map[*ssa.Function]bool{}
 	litSpans := map[token.Pos]posSpan{}
+	var blankBoxes []events.BlankBox
 	for _, file := range files {
 		tf := fset.File(file.Pos())
-		ast.Inspect(file, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.CompositeLit:
-				if tf != nil {
-					ctx.compLits[tf] = append(ctx.compLits[tf], posSpan{x.Pos(), x.End()})
-				}
-			case *ast.FuncLit:
-				litSpans[x.Pos()] = posSpan{x.Pos(), x.End()}
-				litSpans[x.Type.Func] = posSpan{x.Pos(), x.End()}
-			}
-			return true
-		})
 		for _, decl := range file.Decls {
+			declPos := decl.Pos()
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.CompositeLit:
+					if tf != nil {
+						ctx.compLits[tf] = append(ctx.compLits[tf], posSpan{x.Pos(), x.End()})
+					}
+				case *ast.FuncLit:
+					litSpans[x.Pos()] = posSpan{x.Pos(), x.End()}
+					litSpans[x.Type.Func] = posSpan{x.Pos(), x.End()}
+				case *ast.ValueSpec:
+					if x.Type != nil && len(x.Values) > 0 {
+						to := info.TypeOf(x.Type)
+						if to != nil && types.IsInterface(to) {
+							if _, isTP := types.Unalias(to).(*types.TypeParam); !isTP {
+								if len(x.Values) == len(x.Names) {
+									for i, id := range x.Names {
+										if id.Name == "_" {
+											if from := info.TypeOf(x.Values[i]); from != nil {
+												blankBoxes = append(blankBoxes, events.BlankBox{
+													Pos:     x.Pos(),
+													DeclPos: declPos,
+													From:    from,
+													To:      to,
+												})
+											}
+										}
+									}
+								} else if len(x.Values) == 1 {
+									if tup, ok := info.TypeOf(x.Values[0]).(*types.Tuple); ok {
+										for i, id := range x.Names {
+											if id.Name == "_" && i < tup.Len() {
+												blankBoxes = append(blankBoxes, events.BlankBox{
+													Pos:     x.Pos(),
+													DeclPos: declPos,
+													From:    tup.At(i).Type(),
+													To:      to,
+												})
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok {
 				continue
@@ -186,10 +224,11 @@ func FromSSA(fset *token.FileSet, pkg *types.Package, files []*ast.File, info *t
 	}
 
 	return &events.Package{
-		Pkg:   pkg,
-		Fset:  fset,
-		Funcs: ctx.allFuncs,
-		ByObj: ctx.byObj,
+		Pkg:        pkg,
+		Fset:       fset,
+		Funcs:      ctx.allFuncs,
+		ByObj:      ctx.byObj,
+		BlankBoxes: blankBoxes,
 	}, nil
 }
 
