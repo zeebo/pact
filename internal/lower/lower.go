@@ -305,8 +305,10 @@ func (ctx *pkgCtx) funcRef(f *ssa.Function) *events.FuncRef {
 	} else if ref.Kind == events.FuncBound && len(f.FreeVars) > 0 {
 		ref.ReceiverTy = f.FreeVars[0].Type()
 	}
-	if ef, ok := ctx.lowered[f]; ok {
-		ref.Anon = ef
+	if ref.Kind == events.FuncLiteral {
+		if ef, ok := ctx.lowered[f]; ok {
+			ref.Anon = ef
+		}
 	}
 	return ref
 }
@@ -1037,6 +1039,13 @@ func (fl *fnLower) lowerInstr(eb *events.Block, in ssa.Instruction) (events.Even
 		var flags events.Flags
 		if isWholeAggregate(x.Value.Type()) {
 			flags |= events.FlagWhole
+		}
+		if mm, ok := x.Map.(*ssa.MakeMap); ok {
+			if sp, ok := fl.ctx.enclosingCompLit(mm.Pos()); ok {
+				if !x.Pos().IsValid() || (sp.pos <= x.Pos() && x.Pos() <= sp.end) {
+					flags |= events.FlagInit
+				}
+			}
 		}
 		return events.Event{
 			Kind:  events.Store,

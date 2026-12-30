@@ -537,7 +537,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 	c.inferNeverClosedFromEvents()
 	c.inferZeroTypeParamsFromEvents()
 	needLocalBodies := len(c.special) > 0 || c.anyDirective() || c.anyContract()
-	c.inferNever(decls, needLocalBodies)
+	c.inferNeverFromEvents(decls, needLocalBodies)
 	c.inferNoPanic(decls, needLocalBodies)
 	c.conversions()
 	if !needLocalBodies {

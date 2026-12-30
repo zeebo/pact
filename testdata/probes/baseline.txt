@@ -2124,8 +2124,8 @@ v66/a.go r06 REPORTED
 v66/a.go r07 REPORTED
 v66/a.go r08 REPORTED
 v66/a.go r09 REPORTED
-v66/a.go r10 accepted
-v66/a.go r11 accepted
+v66/a.go r10 REPORTED
+v66/a.go r11 REPORTED
 v66/a.go d07 accepted
 v66/a.go d08 accepted
 v67/a.go bump accepted

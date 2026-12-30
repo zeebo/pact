@@ -22,6 +22,14 @@ type sliceSafety struct {
 	freshIfNil      uint64
 }
 
+func (c *checker) varOf(e ast.Expr) *types.Var {
+	if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+		v, _ := c.info.ObjectOf(id).(*types.Var)
+		return v
+	}
+	return nil
+}
+
 func isSideEffectFreeExpr(info *types.Info, e ast.Expr) bool {
 	if e == nil {
 		return false

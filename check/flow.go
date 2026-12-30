@@ -1493,7 +1493,7 @@ func (f *fn) leaks(pos token.Pos, when string) {
 // ---- running a function ----
 
 func (c *checker) function(node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract, name string) {
-	c.nevers(node, body, sig, ct)
+	c.neversFromEvents(node, sig, ct)
 	if ct == nil && !c.relevant(node) {
 		return
 	}
@@ -3898,7 +3898,7 @@ func (f *fn) closure(lit *ast.FuncLit, ct *Contract, given []Assert, args []term
 		return
 	}
 	if !f.probe {
-		f.checker.nevers(lit, lit.Body, f.info.TypeOf(lit).(*types.Signature), ct)
+		f.checker.neversFromEvents(lit, f.info.TypeOf(lit).(*types.Signature), ct)
 	}
 	outerFns := map[*types.Var]*Contract{}
 	localFns := map[*types.Var]*Contract{}

@@ -4,30 +4,23 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strings"
 
-	"golang.org/x/tools/go/types/typeutil"
+	"github.com/zeebo/pact/internal/events"
 )
 
-// This file checks "never" clauses: what a body may not do with a parameter.
+// Event-based checking and inference for //pact:never and //pact:noescape.
 //
-// It is separate from the token analysis because it is about every value that
-// may share memory with the parameter, on any path. A local variable that is
-// ever assigned such a value is treated as the parameter itself.
-
-type neverCheck struct {
-	*checker
-	name       string
-	v          *types.Var
-	deny       map[string]bool
-	taint      map[*types.Var]int // minimum indirections from var to v's memory (0 = untainted)
-	node       ast.Node
-	sig        *types.Signature
-	ct         *Contract // of the function being checked
-	reassigned map[*types.Var]bool
-	localLits  map[*types.Var]*ast.FuncLit
-	probe      bool
-	violated   uint8
-}
+// For a single parameter (or receiver) of a function, we compute a fixed-point
+// taint map over all lowered events in the function and its nested literals:
+//   - valDepth[{fn, id}]  : minimum pointer/container indirections from value id
+//                           to the parameter's memory (0 = untainted, 1 = direct).
+//   - slotDepth[{fn, id}] : minimum depth of any value stored inside a local
+//                           Alloc slot id (0 = untainted).
+//
+// A pointer to a local slot `a` with slotDepth d > 0 has pointer depth d+1;
+// loading from an address of depth d yields depth max(1, d-1); storing into an
+// address of depth 1 writes parameter memory.
 
 var allNeverDeny = map[string]bool{
 	"store":  true,
@@ -38,7 +31,76 @@ var allNeverDeny = map[string]bool{
 	"copy":   true,
 }
 
-func (c *checker) nevers(node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract) {
+// shares reports whether copying a t can share memory with the original.
+func shares(t types.Type) bool {
+	switch t := under(t).(type) {
+	case nil:
+		return false
+	case *types.Basic:
+		return t.Kind() == types.UnsafePointer // strings can't be changed
+	case *types.Array:
+		return shares(t.Elem())
+	case *types.Struct:
+		for f := range t.Fields() {
+			if shares(f.Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.Tuple:
+		for v := range t.Variables() {
+			if shares(v.Type()) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func minDepth(a, b int) int {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	return min(a, b)
+}
+
+type evValKey struct {
+	fn *events.Func
+	id events.ValID
+}
+
+type evNeverCheck struct {
+	*checker
+	root      *events.Func
+	funcs     []*events.Func // root + all nested Anons
+	paramName string
+	paramVal  evValKey // root.Params[slot]
+	paramSlot evValKey // local Alloc for the parameter in root (if any)
+	paramObj  *types.Var
+	ct        *Contract // contract of root (for //pact:fn lookup)
+	deny      map[string]bool
+	probe     bool
+	violated  uint8
+
+	valDepth   map[evValKey]int
+	slotDepth  map[evValKey]int
+	localAll   map[evValKey]bool         // local Alloc slots (var/complit/slicelit/varargs/new)
+	paramSlots map[evValKey]bool         // local Alloc slots for ANY parameter of root
+	paramAddr  map[evValKey]bool         // addresses inside paramSlot itself (for never addr)
+	paramLoad  map[evValKey]bool         // direct LoadMem from paramSlot (for never copy)
+	resSlots   map[evValKey]bool         // named result Alloc slots in root
+	reassSlot  map[evValKey]bool         // local Alloc slots stored >1 times or addr-taken
+	useCount   map[evValKey]int          // total operand uses per value
+	litAlias   map[evValKey]*events.Func // single-assigned non-addressed local func-lit slots
+	freeBind   map[evValKey][]evValKey   // FreeVar key <-> bound outer ValKeys (for solve sync)
+	freeOuter  map[evValKey]evValKey     // FreeVar key -> bound outer ValKey (acyclic upward link)
+}
+
+func (c *checker) neversFromEvents(node ast.Node, sig *types.Signature, ct *Contract) {
 	if ct == nil {
 		return
 	}
@@ -54,98 +116,70 @@ func (c *checker) nevers(node ast.Node, body *ast.BlockStmt, sig *types.Signatur
 	if len(byParam) == 0 {
 		return
 	}
-	reassigned := c.reassignedVars(node)
-	localLits := c.computeLocalLits(node, body)
+	ef := c.findEventsFunc(node)
+	if ef == nil || len(ef.Blocks) == 0 {
+		return
+	}
 	for i := -1; i < sig.Params().Len(); i++ {
 		if byParam[i] == nil {
 			continue
 		}
-		v := sig.Recv()
-		if i >= 0 {
+		slot := i
+		var v *types.Var
+		if sig.Recv() != nil {
+			slot = i + 1
+			if i == -1 {
+				v = sig.Recv()
+			} else {
+				v = sig.Params().At(i)
+			}
+		} else {
+			if i < 0 {
+				continue
+			}
 			v = sig.Params().At(i)
 		}
-		n := &neverCheck{
-			checker:    c,
-			name:       v.Name(),
-			v:          v,
-			deny:       byParam[i],
-			taint:      map[*types.Var]int{v: 1},
-			node:       node,
-			sig:        sig,
-			ct:         ct,
-			reassigned: reassigned,
-			localLits:  localLits,
+		if slot < 0 || slot >= len(ef.Params) || v == nil {
+			continue
 		}
-		for n.spread(body) { // find every variable that may share memory with v
-		}
-		n.enforce(body)
+		nc := c.newEvNeverCheck(ef, slot, v, ct, byParam[i], false)
+		nc.solve()
+		nc.enforce()
 	}
 }
 
-func (c *checker) computeLocalLits(node ast.Node, body *ast.BlockStmt) map[*types.Var]*ast.FuncLit {
-	lits := map[*types.Var]*ast.FuncLit{}
-	assigned := map[*types.Var]int{}
-	addrTaken := map[*types.Var]bool{}
-	isLocal := func(v *types.Var) bool {
-		return v != nil && v.Pos() >= node.Pos() && v.Pos() < node.End()
+func (c *checker) findEventsFunc(node ast.Node) *events.Func {
+	epkg := c.eventsPkg()
+	if epkg == nil {
+		return nil
 	}
-	noteLit := func(l, r ast.Expr) {
-		v := c.varOf(l)
-		if !isLocal(v) {
-			return
+	switch d := node.(type) {
+	case *ast.FuncDecl:
+		if fn, ok := c.info.Defs[d.Name].(*types.Func); ok {
+			return epkg.ByObj[fn]
 		}
-		assigned[v]++
-		if lit, ok := ast.Unparen(r).(*ast.FuncLit); ok && assigned[v] == 1 {
-			lits[v] = lit
-		} else {
-			delete(lits, v)
-		}
-	}
-	ast.Inspect(body, func(m ast.Node) bool {
-		switch m := m.(type) {
-		case *ast.UnaryExpr:
-			if m.Op == token.AND {
-				if v := c.varOf(m.X); v != nil {
-					addrTaken[v] = true
-				}
-			}
-		case *ast.AssignStmt:
-			if len(m.Lhs) == len(m.Rhs) {
-				for i := range m.Lhs {
-					noteLit(m.Lhs[i], m.Rhs[i])
-				}
-			} else {
-				for _, l := range m.Lhs {
-					if v := c.varOf(l); isLocal(v) {
-						assigned[v] += 2
-						delete(lits, v)
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			if len(m.Names) == len(m.Values) {
-				for i := range m.Names {
-					noteLit(m.Names[i], m.Values[i])
-				}
+	case *ast.FuncLit:
+		for _, f := range epkg.Funcs {
+			if f.Kind == events.FuncLiteral && f.Pos == d.Pos() {
+				return f
 			}
 		}
-		return true
-	})
-	for v := range addrTaken {
-		delete(lits, v)
 	}
-	return lits
+	return nil
 }
 
-func (c *checker) inferNever(decls map[*ast.FuncDecl]*Contract, needLocalBodies bool) {
+func (c *checker) inferNeverFromEvents(decls map[*ast.FuncDecl]*Contract, needLocalBodies bool) {
 	type cand struct {
-		fn         *types.Func
-		fd         *ast.FuncDecl
-		sig        *types.Signature
-		ct         *Contract
-		reassigned map[*types.Var]bool
-		localLits  map[*types.Var]*ast.FuncLit
+		fn  *types.Func
+		ef  *events.Func
+		sig *types.Signature
+		ct  *Contract
 	}
+	epkg := c.eventsPkg()
+	if epkg == nil {
+		return
+	}
+
 	byFn := map[*types.Func]*cand{}
 	var all []*cand
 	for _, file := range c.pass.Files {
@@ -162,9 +196,13 @@ func (c *checker) inferNever(decls map[*ast.FuncDecl]*Contract, needLocalBodies 
 			if orig == nil {
 				orig = fn
 			}
+			ef := epkg.ByObj[fn]
+			if ef == nil || len(ef.Blocks) == 0 {
+				continue
+			}
 			cd := &cand{
 				fn:  orig,
-				fd:  fd,
+				ef:  ef,
 				sig: fn.Signature(),
 				ct:  decls[fd],
 			}
@@ -176,53 +214,54 @@ func (c *checker) inferNever(decls map[*ast.FuncDecl]*Contract, needLocalBodies 
 		return
 	}
 
+	// Build intra-package call graph from lowered Call and Closure events.
 	callees := map[*types.Func][]*types.Func{}
 	callers := map[*types.Func][]*types.Func{}
-	addEdge := func(from, to *types.Func) {
-		if to == nil {
-			return
-		}
-		orig := to.Origin()
-		if orig == nil {
-			orig = to
-		}
-		if byFn[orig] == nil {
-			return
-		}
-		callees[from] = append(callees[from], orig)
-		callers[orig] = append(callers[orig], from)
-	}
 	for _, cd := range all {
 		seen := map[*types.Func]bool{}
-		ast.Inspect(cd.fd.Body, func(m ast.Node) bool {
-			switch m := m.(type) {
-			case *ast.CallExpr:
-				if f, ok := typeutil.Callee(c.info, m).(*types.Func); ok {
-					orig := f.Origin()
-					if orig == nil {
-						orig = f
-					}
-					if !seen[orig] {
-						seen[orig] = true
-						addEdge(cd.fn, orig)
-					}
-				}
-			case *ast.SelectorExpr:
-				if s := c.info.Selections[m]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
-					if f, ok := s.Obj().(*types.Func); ok {
-						orig := f.Origin()
-						if orig == nil {
-							orig = f
+		addRef := func(ref *events.FuncRef) {
+			if ref == nil {
+				return
+			}
+			to := ref.Origin
+			if to == nil {
+				to = ref.Target
+			}
+			if to == nil {
+				to = ref.Obj
+			}
+			if to == nil {
+				return
+			}
+			if o := to.Origin(); o != nil {
+				to = o
+			}
+			if byFn[to] == nil || seen[to] {
+				return
+			}
+			seen[to] = true
+			callees[cd.fn] = append(callees[cd.fn], to)
+			callers[to] = append(callers[to], cd.fn)
+		}
+		var walk func(f *events.Func)
+		walk = func(f *events.Func) {
+			for _, b := range f.Blocks {
+				for _, ev := range b.Events {
+					switch ev.Kind {
+					case events.Call:
+						if ev.CallKind == events.CallStatic {
+							addRef(ev.Func)
 						}
-						if !seen[orig] {
-							seen[orig] = true
-							addEdge(cd.fn, orig)
-						}
+					case events.Closure:
+						addRef(ev.Func)
 					}
 				}
 			}
-			return true
-		})
+			for _, a := range f.Anons {
+				walk(a)
+			}
+		}
+		walk(cd.ef)
 	}
 
 	active := map[*types.Func]bool{}
@@ -277,8 +316,6 @@ func (c *checker) inferNever(decls map[*ast.FuncDecl]*Contract, needLocalBodies 
 			ops[1+i] = neverAll
 		}
 		c.inferredNever[cd.fn] = neverFact{Ops: ops}
-		cd.reassigned = c.reassignedVars(cd.fd)
-		cd.localLits = c.computeLocalLits(cd.fd, cd.fd.Body)
 		enqueue(cd.fn)
 	}
 
@@ -290,40 +327,38 @@ func (c *checker) inferNever(decls map[*ast.FuncDecl]*Contract, needLocalBodies 
 		cur := c.inferredNever[fn]
 		changed := false
 		for i := -1; i < cd.sig.Params().Len(); i++ {
-			slot := i + 1
-			if cur.Ops[slot] == 0 {
+			factSlot := i + 1
+			if cur.Ops[factSlot] == 0 {
 				continue
 			}
-			v := cd.sig.Recv()
-			if i >= 0 {
+			var v *types.Var
+			efSlot := i
+			if cd.sig.Recv() != nil {
+				efSlot = i + 1
+				if i == -1 {
+					v = cd.sig.Recv()
+				} else {
+					v = cd.sig.Params().At(i)
+				}
+			} else {
+				if i < 0 {
+					continue
+				}
 				v = cd.sig.Params().At(i)
 			}
-			if v == nil {
+			if v == nil || efSlot < 0 || efSlot >= len(cd.ef.Params) {
 				continue
 			}
-			nc := &neverCheck{
-				checker:    c,
-				name:       v.Name(),
-				v:          v,
-				deny:       allNeverDeny,
-				taint:      map[*types.Var]int{v: 1},
-				node:       cd.fd,
-				sig:        cd.sig,
-				ct:         cd.ct,
-				reassigned: cd.reassigned,
-				localLits:  cd.localLits,
-				probe:      true,
-			}
-			for nc.spread(cd.fd.Body) {
-			}
-			nc.enforce(cd.fd.Body)
+			nc := c.newEvNeverCheck(cd.ef, efSlot, v, cd.ct, allNeverDeny, true)
+			nc.solve()
+			nc.enforce()
 			viol := nc.violated
 			if viol&(neverStore|neverGo) != 0 {
 				viol |= neverWrite
 			}
-			next := cur.Ops[slot] &^ viol
-			if next != cur.Ops[slot] {
-				cur.Ops[slot] = next
+			next := cur.Ops[factSlot] &^ viol
+			if next != cur.Ops[factSlot] {
+				cur.Ops[factSlot] = next
 				changed = true
 			}
 		}
@@ -338,971 +373,949 @@ func (c *checker) inferNever(decls map[*ast.FuncDecl]*Contract, needLocalBodies 
 	}
 
 	for _, cd := range order {
-		if !cd.fn.Exported() && cd.sig.Recv() == nil {
-			continue
-		}
-		fact := c.inferredNever[cd.fn]
-		anySet := false
-		for _, b := range fact.Ops {
-			if b != 0 {
-				anySet = true
-				break
-			}
-		}
-		if anySet {
-			out := neverFact{Ops: fact.Ops}
-			c.pass.ExportObjectFact(cd.fn, &out)
-		}
-	}
-}
-
-// shares reports whether copying a t can share memory with the original.
-func shares(t types.Type) bool {
-	switch t := under(t).(type) {
-	case nil:
-		return false
-	case *types.Basic:
-		return t.Kind() == types.UnsafePointer // strings can't be changed
-	case *types.Array:
-		return shares(t.Elem())
-	case *types.Struct:
-		for f := range t.Fields() {
-			if shares(f.Type()) {
-				return true
-			}
-		}
-		return false
-	case *types.Tuple:
-		for v := range t.Variables() {
-			if shares(v.Type()) {
-				return true
-			}
-		}
-		return false
-	}
-	return true
-}
-
-func (c *checker) varOf(e ast.Expr) *types.Var {
-	if id, ok := ast.Unparen(e).(*ast.Ident); ok {
-		v, _ := c.info.ObjectOf(id).(*types.Var)
-		return v
-	}
-	return nil
-}
-
-func (n *neverCheck) local(v *types.Var) bool {
-	return v != nil && v.Pos() >= n.node.Pos() && v.Pos() < n.node.End()
-}
-
-func minDepth(a, b int) int {
-	if a == 0 {
-		return b
-	}
-	if b == 0 {
-		return a
-	}
-	return min(a, b)
-}
-
-func (n *neverCheck) selIndirs(s *types.Selection) int {
-	t := s.Recv()
-	k := 0
-	idxs := s.Index()
-	if s.Kind() != types.FieldVal && len(idxs) > 0 {
-		idxs = idxs[:len(idxs)-1]
-	}
-	for _, idx := range idxs {
-		if p, ok := under(t).(*types.Pointer); ok {
-			k++
-			t = p.Elem()
-		}
-		st, ok := under(t).(*types.Struct)
-		if !ok || idx < 0 || idx >= st.NumFields() {
-			return k
-		}
-		t = st.Field(idx).Type()
-	}
-	return k
-}
-
-func (n *neverCheck) indexIndirs(x ast.Expr) int {
-	if _, ok := under(n.info.TypeOf(x)).(*types.Array); ok {
-		return 0
-	}
-	return 1
-}
-
-// valDepth returns the minimum indirections needed on the value of e to reach
-// the parameter's memory, or 0 if e cannot share memory with the parameter.
-func (n *neverCheck) valDepth(e ast.Expr) int {
-	e = ast.Unparen(e)
-	tv := n.info.Types[e]
-	if tv.IsType() || tv.Value != nil {
-		return 0
-	}
-	if v := n.varOf(e); v != nil {
-		if d := n.taint[v]; d > 0 && (shares(v.Type()) || v == n.v) {
-			return d
-		}
-		return 0
-	}
-	if !shares(tv.Type) {
-		return 0
-	}
-	switch e := e.(type) {
-	case *ast.SliceExpr:
-		if _, ok := under(n.info.TypeOf(e.X)).(*types.Array); ok {
-			if rem, ok := n.lvalRemDepth(e.X); ok {
-				return max(rem, 0) + 1
-			}
-			return 0
-		}
-		return n.valDepth(e.X)
-	case *ast.SelectorExpr:
-		if s := n.info.Selections[e]; s != nil {
-			if d := n.valDepth(e.X); d > 0 {
-				return max(1, d-n.selIndirs(s))
-			}
-		} else if v, ok := n.info.ObjectOf(e.Sel).(*types.Var); ok {
-			if d := n.taint[v]; d > 0 && shares(v.Type()) {
-				return d
-			}
-		}
-		return 0
-	case *ast.IndexExpr:
-		if d := n.valDepth(e.X); d > 0 {
-			return max(1, d-n.indexIndirs(e.X))
-		}
-		return 0
-	case *ast.StarExpr:
-		if d := n.valDepth(e.X); d > 0 {
-			return max(1, d-1)
-		}
-		return 0
-	case *ast.TypeAssertExpr:
-		return n.valDepth(e.X)
-	case *ast.UnaryExpr:
-		switch e.Op {
-		case token.AND:
-			if rem, ok := n.lvalRemDepth(e.X); ok {
-				return max(rem, 0) + 1
-			}
-		case token.ARROW:
-			if d := n.valDepth(e.X); d > 0 {
-				return max(1, d-1)
-			}
-		}
-		return 0
-	case *ast.CompositeLit:
-		add := 0
-		switch under(tv.Type).(type) {
-		case *types.Slice, *types.Map:
-			add = 1
-		}
-		best := 0
-		for _, el := range e.Elts {
-			if kv, ok := el.(*ast.KeyValueExpr); ok {
-				if _, isStruct := under(tv.Type).(*types.Struct); !isStruct {
-					best = minDepth(best, n.valDepth(kv.Key))
-				}
-				el = kv.Value
-			}
-			best = minDepth(best, n.valDepth(el))
-		}
-		if best > 0 {
-			return best + add
-		}
-		return 0
-	case *ast.FuncLit:
-		if n.mentions(e.Body) {
-			return 1
-		}
-		return 0
-	case *ast.CallExpr:
-		if n.info.Types[e.Fun].IsType() {
-			from := n.info.TypeOf(e.Args[0])
-			if b, ok := under(tv.Type).(*types.Slice); ok && under(from) != nil {
-				if s, ok := under(from).(*types.Basic); ok && s.Info()&types.IsString != 0 {
-					_ = b
-					return 0 // converting a string copies it
+		if cd.fn.Exported() || cd.sig.Recv() != nil {
+			fact := c.inferredNever[cd.fn]
+			any := false
+			for _, b := range fact.Ops {
+				if b != 0 {
+					any = true
+					break
 				}
 			}
-			return n.valDepth(e.Args[0])
+			if any {
+				c.pass.ExportObjectFact(cd.fn, &fact)
+			}
 		}
-		if b, ok := typeutil.Callee(n.info, e).(*types.Builtin); ok {
-			switch b.Name() {
-			case "min", "max":
-				best := 0
-				for _, a := range e.Args {
-					best = minDepth(best, n.valDepth(a))
-				}
-				return best
-			case "new":
-				if len(e.Args) == 1 && !n.info.Types[e.Args[0]].IsType() {
-					if d := n.valDepth(e.Args[0]); d > 0 {
-						return d + 1
+	}
+}
+
+func (c *checker) newEvNeverCheck(root *events.Func, efSlot int, paramObj *types.Var, ct *Contract, deny map[string]bool, probe bool) *evNeverCheck {
+	nc := &evNeverCheck{
+		checker:    c,
+		root:       root,
+		paramName:  paramObj.Name(),
+		paramVal:   evValKey{root, root.Params[efSlot]},
+		paramObj:   paramObj,
+		ct:         ct,
+		deny:       deny,
+		probe:      probe,
+		valDepth:   map[evValKey]int{},
+		slotDepth:  map[evValKey]int{},
+		localAll:   map[evValKey]bool{},
+		paramSlots: map[evValKey]bool{},
+		paramAddr:  map[evValKey]bool{},
+		paramLoad:  map[evValKey]bool{},
+		resSlots:   map[evValKey]bool{},
+		reassSlot:  map[evValKey]bool{},
+		useCount:   map[evValKey]int{},
+		litAlias:   map[evValKey]*events.Func{},
+		freeBind:   map[evValKey][]evValKey{},
+		freeOuter:  map[evValKey]evValKey{},
+	}
+
+	var collect func(f *events.Func)
+	collect = func(f *events.Func) {
+		nc.funcs = append(nc.funcs, f)
+		for _, a := range f.Anons {
+			collect(a)
+		}
+	}
+	collect(root)
+
+	// Pre-scan: identify local Alloc slots, paramSlot, named result slots,
+	// reassigned slots, single-assigned local func-lit aliases, and closure
+	// freevar bindings.
+	namedRes := map[string]bool{}
+	if root.Sig != nil {
+		for r := range root.Sig.Results().Variables() {
+			if r.Name() != "" && r.Name() != "_" {
+				namedRes[r.Name()] = true
+			}
+		}
+	}
+
+	for _, f := range nc.funcs {
+		storeCount := map[evValKey]int{}
+		addrTaken := map[evValKey]bool{}
+		litCand := map[evValKey]*events.Func{}
+		closureDef := map[evValKey]*events.Func{}
+
+		for _, b := range f.Blocks {
+			for _, ev := range b.Events {
+				if ev.Kind == events.Alloc && ev.Result != 0 {
+					switch ev.Sub {
+					case events.AllocLocalVar, events.AllocHeapVar, events.AllocCompLit,
+						events.AllocSliceLit, events.AllocVarArgs, events.AllocNew, events.AllocSynthetic:
+						k := evValKey{f, ev.Result}
+						nc.localAll[k] = true
+						if f == root && (ev.Sub == events.AllocLocalVar || ev.Sub == events.AllocHeapVar) {
+							if v := f.ValOf(ev.Result); v != nil && namedRes[v.Name] {
+								nc.resSlots[k] = true
+							}
+						}
 					}
 				}
-				return 0
-			case "Add", "Slice", "SliceData":
-				if len(e.Args) >= 1 {
-					return n.valDepth(e.Args[0])
+				if ev.Kind == events.Closure && ev.Result != 0 && ev.Func != nil && ev.Func.Anon != nil {
+					closureDef[evValKey{f, ev.Result}] = ev.Func.Anon
+					anon := ev.Func.Anon
+					for _, op := range ev.Ops {
+						if op.Role == events.RoleBind && op.Index < len(anon.FreeVars) {
+							fk := evValKey{anon, anon.FreeVars[op.Index]}
+							bk := evValKey{f, op.Val}
+							nc.freeBind[fk] = append(nc.freeBind[fk], bk)
+							nc.freeBind[bk] = append(nc.freeBind[bk], fk)
+							nc.freeOuter[fk] = bk
+						}
+					}
 				}
-				return 0
-			case "append":
-				best := n.valDepth(e.Args[0])
-				for _, a := range e.Args[1:] {
-					d := n.valDepth(a)
-					if d == 0 {
+			}
+		}
+
+		for _, b := range f.Blocks {
+			for _, ev := range b.Events {
+				if ev.Kind == events.Store && ev.Sub == events.StoreMem {
+					ak := evValKey{f, ev.OpByRole(events.RoleAddr)}
+					vk := evValKey{f, ev.OpByRole(events.RoleValue)}
+					if nc.localAll[ak] {
+						storeCount[ak]++
+						if f == root {
+							if vv := f.ValOf(vk.id); vv != nil && vv.Kind == events.ValParam {
+								nc.paramSlots[ak] = true
+							}
+							if vk == nc.paramVal && nc.paramSlot.fn == nil {
+								nc.paramSlot = ak
+							}
+						}
+						if storeCount[ak] == 1 {
+							if lit := closureDef[vk]; lit != nil {
+								litCand[ak] = lit
+							}
+						} else {
+							delete(litCand, ak)
+						}
+					}
+				}
+				// Count uses and check if a local Alloc's address is taken outside direct load/store.
+				for _, op := range ev.Ops {
+					k := evValKey{f, op.Val}
+					nc.useCount[k]++
+					if !nc.localAll[k] {
 						continue
 					}
-					if e.Ellipsis.IsValid() { // the elements are copied
-						if s, ok := under(n.info.TypeOf(a)).(*types.Slice); ok && !shares(s.Elem()) {
-							continue
-						}
-						best = minDepth(best, max(1, d-1)+1)
-					} else {
-						best = minDepth(best, d+1)
+					if (ev.Kind == events.Load || ev.Kind == events.Store) && op.Role == events.RoleAddr {
+						continue
+					}
+					addrTaken[k] = true
+				}
+				for _, pe := range ev.PhiEdges {
+					nc.useCount[evValKey{f, pe.Val}]++
+				}
+				for _, sc := range ev.SelectCases {
+					if sc.Chan != 0 {
+						nc.useCount[evValKey{f, sc.Chan}]++
+					}
+					if sc.Send != 0 {
+						nc.useCount[evValKey{f, sc.Send}]++
 					}
 				}
-				return best
 			}
-			return 0
 		}
-		// A result may share memory with an argument unless the callee says not.
-		found := false
-		if lit := n.calledLocalLit(e); lit != nil {
-			if n.mentions(lit.Body) {
-				found = true
+
+		for k, cnt := range storeCount {
+			if cnt > 1 || addrTaken[k] {
+				nc.reassSlot[k] = true
 			}
-		} else {
-			n.args(e, func(i int, a ast.Expr, fn *types.Func, ct *Contract) {
-				if n.holds(a) && !n.funcNever(fn, ct, i, "return") {
-					found = true
+		}
+		for k, lit := range litCand {
+			if !addrTaken[k] && storeCount[k] == 1 {
+				nc.litAlias[k] = lit
+			}
+		}
+	}
+
+	// Seed parameter taint.
+	nc.valDepth[nc.paramVal] = 1
+	if nc.paramSlot.fn != nil {
+		nc.slotDepth[nc.paramSlot] = 1
+		nc.paramAddr[nc.paramSlot] = true
+		// Propagate paramAddr to all freevars (including nested closures) capturing paramSlot.
+		for fk := range nc.freeOuter {
+			if nc.isFreeVarOfParamSlot(fk) {
+				nc.paramAddr[fk] = true
+			}
+		}
+	}
+
+	// Mark direct loads from paramSlot (and freevars of paramSlot) for `never copy`.
+	for _, f := range nc.funcs {
+		for _, b := range f.Blocks {
+			for _, ev := range b.Events {
+				if ev.Kind == events.Load && ev.Sub == events.LoadMem && ev.Result != 0 {
+					ak := evValKey{f, ev.OpByRole(events.RoleAddr)}
+					if ak == nc.paramSlot || nc.isFreeVarOfParamSlot(ak) {
+						nc.paramLoad[evValKey{f, ev.Result}] = true
+					}
 				}
-			})
-		}
-		if found {
-			return 1
-		}
-		return 0
-	}
-	return 0
-}
-
-// holds reports whether the value of e may share memory with the parameter.
-func (n *neverCheck) holds(e ast.Expr) bool {
-	return n.valDepth(e) > 0
-}
-
-// lvalRemDepth returns the remaining indirections from the location designated
-// by e to reach the parameter's memory (<= 0 means e is inside that memory).
-func (n *neverCheck) lvalRemDepth(e ast.Expr) (int, bool) {
-	k := 0
-	for {
-		e = ast.Unparen(e)
-		if v := n.varOf(e); v != nil {
-			if d := n.taint[v]; d > 0 {
-				return d - k, true
-			}
-			return 0, false
-		}
-		switch x := e.(type) {
-		case *ast.SelectorExpr:
-			if s := n.info.Selections[x]; s != nil {
-				k += n.selIndirs(s)
-				e = x.X
-			} else if v, ok := n.info.ObjectOf(x.Sel).(*types.Var); ok {
-				if d := n.taint[v]; d > 0 {
-					return d - k, true
+				if ev.Kind == events.Addr && ev.Result != 0 && (ev.Sub == events.AddrField || ev.Sub == events.AddrIndex) {
+					bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+					if nc.paramAddr[bk] {
+						// Indexing/selecting inside paramSlot itself (value struct/array param).
+						if bv := f.ValOf(bk.id); bv != nil {
+							if p, ok := under(bv.Type).(*types.Pointer); ok {
+								switch under(p.Elem()).(type) {
+								case *types.Struct, *types.Array:
+									nc.paramAddr[evValKey{f, ev.Result}] = true
+								}
+							}
+						}
+					}
 				}
-				return 0, false
-			} else {
-				return 0, false
 			}
-		case *ast.IndexExpr:
-			k += n.indexIndirs(x.X)
-			e = x.X
-		case *ast.StarExpr:
-			k++
-			e = x.X
-		case *ast.SliceExpr:
-			if _, ok := under(n.info.TypeOf(x.X)).(*types.Array); ok {
-				k--
-			}
-			e = x.X
-		default:
-			if d := n.valDepth(e); d > 0 {
-				return d - k, true
-			}
-			return 0, false
 		}
 	}
+	return nc
 }
 
-// writesMem reports whether writing to location e modifies memory owned by the parameter.
-func (n *neverCheck) writesMem(e ast.Expr) bool {
-	rem, ok := n.lvalRemDepth(e)
-	return ok && rem <= 0
-}
-
-// insideAddr reports whether taking the address of e addresses memory inside
-// the parameter, or the parameter variable itself.
-func (n *neverCheck) insideAddr(e ast.Expr) bool {
-	if n.writesMem(e) {
-		return true
+func (n *evNeverCheck) isFreeVarOfParamSlot(k evValKey) bool {
+	if n.paramSlot.fn == nil {
+		return false
 	}
-	for {
-		e = ast.Unparen(e)
-		if v := n.varOf(e); v != nil {
-			return v == n.v
+	cur := k
+	for range 32 {
+		outer, ok := n.freeOuter[cur]
+		if !ok {
+			return false
 		}
-		switch x := e.(type) {
-		case *ast.SelectorExpr:
-			if n.info.Selections[x] == nil {
-				return false
-			}
-			e = x.X
-		case *ast.IndexExpr:
-			e = x.X
-		case *ast.StarExpr:
-			e = x.X
-		case *ast.SliceExpr:
-			e = x.X
-		default:
+		if outer == n.paramSlot {
+			return true
+		}
+		cur = outer
+	}
+	return false
+}
+
+func (n *evNeverCheck) setValDepth(k evValKey, d int, checkShares bool) bool {
+	if d <= 0 {
+		return false
+	}
+	if checkShares {
+		if v := k.fn.ValOf(k.id); v != nil && k != n.paramVal && !shares(v.Type) {
 			return false
 		}
 	}
+	changed := false
+	cur := n.valDepth[k]
+	next := minDepth(cur, d)
+	if next != cur {
+		n.valDepth[k] = next
+		changed = true
+	}
+	// If k is a local Alloc or FreeVar slot (an address of a variable),
+	// pointer depth d >= 2 on k means the slot itself holds depth d-1.
+	if d >= 2 && (n.localAll[k] || isFreeVarSlot(k)) {
+		if n.setSlotDepth(k, d-1) {
+			changed = true
+		}
+	}
+	return changed
 }
 
-func (n *neverCheck) mentions(b ast.Node) bool {
-	found := false
-	ast.Inspect(b, func(m ast.Node) bool {
-		if id, ok := m.(*ast.Ident); ok {
-			if v, ok := n.info.Uses[id].(*types.Var); ok && n.taint[v] > 0 {
-				found = true
+func (n *evNeverCheck) setSlotDepth(k evValKey, d int) bool {
+	if d <= 0 {
+		return false
+	}
+	cur := n.slotDepth[k]
+	next := minDepth(cur, d)
+	if next != cur {
+		n.slotDepth[k] = next
+		return true
+	}
+	return false
+}
+
+// ptrDepth returns the depth of k when used as a pointer/value (accounting for
+// local Alloc slots whose pointer depth is slotDepth+1).
+func (n *evNeverCheck) ptrDepth(k evValKey) int {
+	d := n.valDepth[k]
+	if sd := n.slotDepth[k]; sd > 0 {
+		d = minDepth(d, sd+1)
+	}
+	return d
+}
+
+// isLocalLitCall returns the local *events.Func if ev calls a local literal
+// directly or through a single-assigned local alias variable.
+func (n *evNeverCheck) isLocalLitCall(f *events.Func, ev events.Event) *events.Func {
+	if ev.CallKind == events.CallStatic && ev.Func != nil && ev.Func.Anon != nil {
+		return ev.Func.Anon
+	}
+	if ev.CallKind == events.CallIndirect {
+		cid := ev.OpByRole(events.RoleCallee)
+		cv := f.ValOf(cid)
+		if cv != nil && cv.Kind == events.ValLocal && cv.DefBlock >= 0 {
+			def := f.Blocks[cv.DefBlock].Events[cv.DefEvent]
+			if def.Kind == events.Closure && def.Func != nil && def.Func.Anon != nil {
+				return def.Func.Anon
+			}
+			if def.Kind == events.Load && def.Sub == events.LoadMem {
+				if lit := n.litAlias[evValKey{f, def.OpByRole(events.RoleAddr)}]; lit != nil {
+					return lit
+				}
 			}
 		}
-		return !found
-	})
-	return found
-}
-
-func (n *neverCheck) calledLocalLit(e *ast.CallExpr) *ast.FuncLit {
-	if lit, ok := ast.Unparen(e.Fun).(*ast.FuncLit); ok {
-		return lit
-	}
-	if v := n.varOf(e.Fun); v != nil {
-		return n.localLits[v]
 	}
 	return nil
 }
 
-// args visits the receiver and arguments of a call with their indexes, callee,
-// and the contract that covers them.
-func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, fn *types.Func, ct *Contract)) {
-	fn, _ := typeutil.Callee(n.info, e).(*types.Func)
-	ct := n.contract(fn)
-	if v := n.varOf(e.Fun); v != nil { // one of our own parameters, with fn lines
-		for i := range n.sig.Params().Len() {
-			if n.sig.Params().At(i) == v && !n.reassigned[v] {
-				ct = n.ct.fn(i)
-			}
+// callTarget resolves the callee *types.Func and *Contract for a Call event,
+// including //pact:fn contracts on unmodified function-typed parameters.
+func (n *evNeverCheck) callTarget(f *events.Func, ev events.Event) (*types.Func, *Contract) {
+	switch ev.CallKind {
+	case events.CallStatic:
+		if ev.Func == nil {
+			return nil, nil
 		}
-	}
-	shift := 0
-	if sel, ok := called(n.info, e).(*ast.SelectorExpr); ok {
-		if s := n.info.Selections[sel]; s != nil {
-			switch s.Kind() {
-			case types.MethodVal:
-				visit(-1, sel.X, fn, ct)
-			case types.MethodExpr:
-				shift = -1
-			case types.FieldVal:
-				visit(noParam, sel.X, nil, nil)
-			}
+		fn := ev.Func.Target
+		if fn == nil {
+			fn = ev.Func.Origin
 		}
-	}
-	var sig *types.Signature
-	if fn != nil {
-		sig = fn.Signature()
-	} else {
-		sig, _ = under(n.info.TypeOf(e.Fun)).(*types.Signature)
-	}
-	last := -1
-	if sig != nil {
-		last = sig.Params().Len() - 1
-	}
-	if len(e.Args) == 1 && isTuple(n.info, e.Args[0]) {
-		tup := n.info.TypeOf(e.Args[0]).(*types.Tuple)
-		if sig != nil {
-			for k := range tup.Len() {
-				if shares(tup.At(k).Type()) {
-					i := k + shift
-					if sig.Variadic() && i > last {
-						i = last
+		if fn == nil {
+			fn = ev.Func.Obj
+		}
+		if fn != nil {
+			return fn, n.contract(fn)
+		}
+	case events.CallInvoke:
+		if ev.Method != nil {
+			return ev.Method, n.contract(ev.Method)
+		}
+	case events.CallIndirect:
+		if n.ct == nil {
+			return nil, nil
+		}
+		// Check if callee is an unmodified function-typed parameter with //pact:fn.
+		cid := ev.OpByRole(events.RoleCallee)
+		cv := f.ValOf(cid)
+		if cv != nil && cv.Kind == events.ValLocal && cv.DefBlock >= 0 {
+			def := f.Blocks[cv.DefBlock].Events[cv.DefEvent]
+			if def.Kind == events.Load && def.Sub == events.LoadMem {
+				ak := evValKey{f, def.OpByRole(events.RoleAddr)}
+				if !n.reassSlot[ak] {
+					if fnCt := n.fnParamContract(ak); fnCt != nil {
+						return nil, fnCt
 					}
-					visit(i, e.Args[0], fn, ct)
 				}
 			}
 		}
-		return
 	}
-	for i, a := range e.Args {
-		i += shift
-		if sig != nil && sig.Variadic() && i > last {
-			i = last
-		}
-		visit(i, a, fn, ct)
-	}
+	return nil, nil
 }
 
-// spread marks the variables that receive a shared value, with the minimum
-// indirections needed to reach the parameter's memory.
-func (n *neverCheck) spread(body ast.Node) bool {
-	changed := false
-	set := func(v *types.Var, d int) {
-		if v != nil && d > 0 && (n.taint[v] == 0 || d < n.taint[v]) {
-			n.taint[v] = d
-			changed = true
-		}
+func (n *evNeverCheck) fnParamContract(ak evValKey) *Contract {
+	if n.ct == nil || n.root.Sig == nil {
+		return nil
 	}
-	mark := func(l ast.Expr, d int) {
-		if d == 0 {
-			return
+	// Resolve freevar back to root slot if needed.
+	cur := ak
+	for range 32 {
+		if cur.fn == n.root {
+			break
 		}
-		for {
-			l = ast.Unparen(l)
-			if v := n.varOf(l); v != nil {
-				set(v, d)
-				return
-			}
-			switch x := l.(type) { // storing in part of a variable
-			case *ast.SelectorExpr:
-				s := n.info.Selections[x]
-				if s == nil {
-					if v, ok := n.info.ObjectOf(x.Sel).(*types.Var); ok {
-						set(v, d)
-					}
-					return
-				}
-				k := n.selIndirs(s)
-				if !n.probe && n.deny["store"] && k > 0 {
-					return // reported as a store, so the pointer's owner stays clean
-				}
-				d += k
-				l = x.X
-			case *ast.IndexExpr:
-				d += n.indexIndirs(x.X)
-				l = x.X
-			case *ast.SliceExpr:
-				if _, ok := under(n.info.TypeOf(x.X)).(*types.Array); ok {
-					d = max(1, d-1)
-				}
-				l = x.X
-			case *ast.StarExpr:
-				if !n.probe && n.deny["store"] {
-					return
-				}
-				d++
-				l = x.X
-			default:
-				return
-			}
+		outer, ok := n.freeOuter[cur]
+		if !ok {
+			return nil
 		}
+		cur = outer
 	}
-	var reverseMark func(r ast.Expr, d int)
-	reverseMark = func(r ast.Expr, d int) {
-		if d < 2 {
-			return
-		}
-		r = ast.Unparen(r)
-		switch x := r.(type) {
-		case *ast.UnaryExpr:
-			switch x.Op {
-			case token.AND:
-				if _, lit := ast.Unparen(x.X).(*ast.CompositeLit); lit {
-					reverseMark(x.X, d-1)
-				} else {
-					mark(x.X, d-1)
-				}
-			case token.ARROW:
-				mark(x.X, d+1)
-			}
-		case *ast.TypeAssertExpr:
-			reverseMark(x.X, d)
-		case *ast.SliceExpr:
-			if _, ok := under(n.info.TypeOf(x.X)).(*types.Array); ok {
-				mark(x.X, d-1)
-			} else {
-				mark(x.X, d)
-			}
-		case *ast.CompositeLit:
-			add := 0
-			switch under(n.info.TypeOf(x)).(type) {
-			case *types.Slice, *types.Map:
-				add = 1
-			}
-			if d-add >= 2 {
-				for _, el := range x.Elts {
-					if kv, ok := el.(*ast.KeyValueExpr); ok {
-						if _, isStruct := under(n.info.TypeOf(x)).(*types.Struct); !isStruct {
-							reverseMark(kv.Key, d-add)
-						}
-						el = kv.Value
-					}
-					reverseMark(el, d-add)
-				}
-			}
-		case *ast.CallExpr:
-			if b, ok := typeutil.Callee(n.info, x).(*types.Builtin); ok {
-				switch b.Name() {
-				case "append":
-					if len(x.Args) >= 1 {
-						mark(x.Args[0], d)
-					}
-				case "Add", "Slice", "SliceData":
-					if len(x.Args) >= 1 {
-						reverseMark(x.Args[0], d)
-					}
-				}
-				break
-			}
-			if n.info.Types[x.Fun].IsType() {
-				if len(x.Args) == 1 {
-					reverseMark(x.Args[0], d)
-				}
-				break
-			}
-			if fn, ok := typeutil.Callee(n.info, x).(*types.Func); ok && isShallowReadOnlyClone(funcKey(fn)) && d == 2 {
-				// Shallow clones allocate fresh outer slots, so storing into an outer
-				// slot of the clone cannot mutate the source container.
-				break
-			}
-			n.args(x, func(i int, a ast.Expr, fn *types.Func, ct *Contract) {
-				if shares(n.info.TypeOf(a)) && !n.funcNever(fn, ct, i, "return") {
-					reverseMark(a, d)
-				}
-			})
-		default:
-			if shares(n.info.TypeOf(r)) {
-				mark(r, d)
-			}
-		}
+	if cur.fn != n.root {
+		return nil
 	}
-	markMapKey := func(l ast.Expr) {
-		if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
-			if _, isMap := under(n.info.TypeOf(ix.X)).(*types.Map); isMap {
-				if d := n.valDepth(ix.Index); d > 0 {
-					mark(ix.X, d+1)
+	// Find which root parameter initialized slot cur.
+	for _, ev := range n.root.Blocks[0].Events {
+		if ev.Kind == events.Store && ev.Sub == events.StoreMem && ev.OpByRole(events.RoleAddr) == cur.id {
+			vv := n.root.ValOf(ev.OpByRole(events.RoleValue))
+			if vv != nil && vv.Kind == events.ValParam {
+				pi := vv.ParamIndex
+				if n.root.HasRecv {
+					pi--
+				}
+				if pi >= 0 {
+					return n.ct.fn(pi)
 				}
 			}
 		}
 	}
-	ast.Inspect(body, func(m ast.Node) bool {
-		switch m := m.(type) {
-		case *ast.AssignStmt:
-			for i, l := range m.Lhs {
-				markMapKey(l)
-				r := m.Rhs[0]
-				if len(m.Rhs) == len(m.Lhs) {
-					r = m.Rhs[i]
-				}
-				if d := n.valDepth(r); d > 0 && shares(n.info.TypeOf(l)) {
-					mark(l, d)
-				}
-				if len(m.Rhs) == len(m.Lhs) {
-					if ld := n.valDepth(l); ld >= 2 {
-						reverseMark(r, ld)
-					}
-				}
-			}
-		case *ast.IncDecStmt:
-			markMapKey(m.X)
-		case *ast.ValueSpec:
-			for i, id := range m.Names {
-				if len(m.Values) == 0 {
-					break
-				}
-				r := m.Values[0]
-				if len(m.Values) == len(m.Names) {
-					r = m.Values[i]
-				}
-				if d := n.valDepth(r); d > 0 && shares(n.info.TypeOf(id)) {
-					mark(id, d)
-				}
-				if len(m.Values) == len(m.Names) {
-					if ld := n.valDepth(id); ld >= 2 {
-						reverseMark(r, ld)
-					}
-				}
-			}
-		case *ast.RangeStmt:
-			if d := n.valDepth(m.X); d > 0 {
-				ed := d
-				if _, ok := under(n.info.TypeOf(m.X)).(*types.Array); !ok {
-					ed = max(1, d-1)
-				}
-				for _, e := range []ast.Expr{m.Key, m.Value} {
-					if e != nil && shares(n.info.TypeOf(e)) {
-						mark(e, ed)
-					}
-				}
-			}
-			for _, e := range []ast.Expr{m.Key, m.Value} {
-				if e != nil {
-					markMapKey(e)
-					if v := n.varOf(e); v != nil && n.taint[v] >= 2 && shares(v.Type()) {
-						vd := n.taint[v]
-						if _, ok := under(n.info.TypeOf(m.X)).(*types.Array); !ok {
-							vd++
-						}
-						reverseMark(m.X, vd)
-					}
-				}
-			}
-		case *ast.TypeSwitchStmt:
-			as, ok := m.Assign.(*ast.AssignStmt)
-			if ok {
-				if d := n.valDepth(as.Rhs[0].(*ast.TypeAssertExpr).X); d > 0 {
-					for _, cc := range m.Body.List {
-						if v, ok := n.info.Implicits[cc].(*types.Var); ok {
-							set(v, d)
-						}
-					}
-				}
-			}
-		case *ast.SendStmt:
-			if d := n.valDepth(m.Value); d > 0 {
-				mark(m.Chan, d+1)
-			}
-			if cd := n.valDepth(m.Chan); cd >= 3 {
-				reverseMark(m.Value, cd-1)
-			}
-		case *ast.CallExpr:
-			if b, ok := typeutil.Callee(n.info, m).(*types.Builtin); ok {
-				if b.Name() == "append" {
-					best := 0
-					for _, a := range m.Args[1:] {
-						d := n.valDepth(a)
-						if d == 0 {
-							continue
-						}
-						if m.Ellipsis.IsValid() {
-							if s, ok := under(n.info.TypeOf(a)).(*types.Slice); ok && !shares(s.Elem()) {
-								continue
-							}
-							best = minDepth(best, max(1, d-1)+1)
-						} else {
-							best = minDepth(best, d+1)
-						}
-					}
-					if best > 0 {
-						mark(m.Args[0], best)
-					}
-					break
-				}
-				if b.Name() == "copy" && len(m.Args) >= 2 {
-					if d := n.valDepth(m.Args[1]); d > 0 {
-						if s, ok := under(n.info.TypeOf(m.Args[0])).(*types.Slice); ok && shares(s.Elem()) {
-							mark(m.Args[0], max(1, d-1)+1)
-						}
-					}
-					break
-				}
-			}
-			if lit := n.calledLocalLit(m); lit != nil {
-				var params []*types.Var
-				if lit.Type.Params != nil {
-					for _, fl := range lit.Type.Params.List {
-						if len(fl.Names) == 0 {
-							params = append(params, nil)
-							continue
-						}
-						for _, id := range fl.Names {
-							v, _ := n.info.Defs[id].(*types.Var)
-							params = append(params, v)
-						}
-					}
-				}
-				sig, _ := under(n.info.TypeOf(lit)).(*types.Signature)
-				variadic := sig != nil && sig.Variadic()
-				taintParam := func(idx, d int) {
-					if variadic && idx >= len(params) {
-						idx = len(params) - 1
-					}
-					if idx >= 0 && idx < len(params) {
-						if v := params[idx]; v != nil && shares(v.Type()) {
-							set(v, d)
-						}
-					}
-				}
-				if len(m.Args) == 1 && isTuple(n.info, m.Args[0]) {
-					if d := n.valDepth(m.Args[0]); d > 0 {
-						tup := n.info.TypeOf(m.Args[0]).(*types.Tuple)
-						for k := range tup.Len() {
-							if shares(tup.At(k).Type()) {
-								taintParam(k, d)
-							}
-						}
-					}
-				} else {
-					for i, a := range m.Args {
-						if d := n.valDepth(a); d > 0 {
-							taintParam(i, d)
-						}
-						idx := i
-						if variadic && idx >= len(params) {
-							idx = len(params) - 1
-						}
-						if idx >= 0 && idx < len(params) {
-							if v := params[idx]; v != nil && n.taint[v] >= 2 {
-								reverseMark(a, n.taint[v])
-							}
-						}
-					}
-				}
-			}
-		}
-		return true
-	})
-	return changed
+	return nil
 }
 
-func (n *neverCheck) bad(op string, pos token.Pos, how string) {
-	if n.probe {
-		n.violated |= neverOpBit(op)
-		return
-	}
-	if n.deny[op] {
-		n.errorf(pos, "%s is never to be %s, but this %s", n.name, map[string]string{
-			"store": "stored", "return": "returned", "go": "used by a goroutine", "addr": "addressed", "copy": "copied", "write": "written to",
-		}[op], how)
-	}
-}
-
-func (n *neverCheck) checkStoreTarget(l, r ast.Expr) {
-	if isBlank(l) {
-		return
-	}
-	for {
-		l = ast.Unparen(l)
-		if v := n.varOf(l); v != nil {
-			if !n.local(v) {
-				n.bad("store", r.Pos(), "stores it in "+v.Name())
-			}
-			return
-		}
-		switch x := l.(type) {
-		case *ast.SelectorExpr:
-			if s := n.info.Selections[x]; s == nil || s.Indirect() {
-				n.bad("store", r.Pos(), "stores it in "+src(l))
-				return
-			}
-			l = x.X
-		case *ast.IndexExpr:
-			if _, ok := under(n.info.TypeOf(x.X)).(*types.Array); !ok {
-				n.bad("store", r.Pos(), "stores it in "+src(l))
-				return
-			}
-			l = x.X
-		default:
-			n.bad("store", r.Pos(), "stores it in "+src(l))
-			return
-		}
-	}
-}
-
-func (n *neverCheck) isParam(v *types.Var) bool {
-	if n.sig.Recv() == v {
-		return true
-	}
-	for i := range n.sig.Params().Len() {
-		if n.sig.Params().At(i) == v {
+// funcMentionsTaint reports whether f (or any nested anon) mentions any
+// tainted value or slot.
+func (n *evNeverCheck) funcMentionsTaint(f *events.Func) bool {
+	for _, fv := range f.FreeVars {
+		fk := evValKey{f, fv}
+		if n.slotDepth[fk] > 0 || n.valDepth[fk] > 0 {
 			return true
 		}
 	}
-	return false
-}
-
-func (n *neverCheck) freshSlice(e ast.Expr) bool {
-	e = ast.Unparen(e)
-	if n.info.Types[e].IsNil() {
-		return true
-	}
-	switch x := e.(type) {
-	case *ast.CompositeLit:
-		return true
-	case *ast.CallExpr:
-		if n.info.Types[x.Fun].IsType() {
-			return len(x.Args) == 1 && n.info.Types[x.Args[0]].IsNil()
-		}
-		if b, ok := typeutil.Callee(n.info, x).(*types.Builtin); ok {
-			return b.Name() == "make"
+	for _, p := range f.Params {
+		if n.valDepth[evValKey{f, p}] > 0 {
+			return true
 		}
 	}
-	return false
-}
-
-func (n *neverCheck) enforce(body *ast.BlockStmt) {
-	// An assignment to anything but a local variable stores.
-	store := func(l, r ast.Expr) {
-		if isBlank(l) {
-			return
-		}
-		if n.v == n.varOf(r) {
-			n.bad("copy", r.Pos(), "copies it")
-		}
-		if !n.holds(r) {
-			return
-		}
-		n.checkStoreTarget(l, r)
-	}
-	written := func(l ast.Expr) {
-		if v := n.varOf(l); v == nil && n.writesMem(l) {
-			n.bad("write", l.Pos(), "writes to "+src(l))
-		}
-	}
-	storeMapKey := func(l ast.Expr) {
-		if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
-			if _, isMap := under(n.info.TypeOf(ix.X)).(*types.Map); isMap {
-				if n.v == n.varOf(ix.Index) {
-					n.bad("copy", ix.Index.Pos(), "copies it")
-				}
-				if n.holds(ix.Index) {
-					n.bad("store", ix.Index.Pos(), "stores it as a map key in "+src(ix.X))
+	for _, b := range f.Blocks {
+		for _, ev := range b.Events {
+			if ev.Result != 0 {
+				k := evValKey{f, ev.Result}
+				if n.valDepth[k] > 0 || n.slotDepth[k] > 0 {
+					return true
 				}
 			}
 		}
 	}
-	callees := map[*ast.SelectorExpr]bool{}
-	var walk func(node ast.Node, lit bool)
-	walk = func(node ast.Node, lit bool) {
-		ast.Inspect(node, func(m ast.Node) bool {
-			switch m := m.(type) {
-			case *ast.FuncLit:
-				if m != node {
-					walk(m, true)
-					return false
-				}
-			case *ast.AssignStmt:
-				for i, l := range m.Lhs {
-					written(l)
-					storeMapKey(l)
-					if len(m.Rhs) == len(m.Lhs) {
-						store(l, m.Rhs[i])
-					} else {
-						store(l, m.Rhs[0])
+	return false
+}
+
+func (n *evNeverCheck) isFreshSliceVal(f *events.Func, id events.ValID) bool {
+	v := f.ValOf(id)
+	if v == nil {
+		return false
+	}
+	if v.Kind == events.ValConst && v.IsNil {
+		return true
+	}
+	if v.Kind != events.ValLocal || v.DefBlock < 0 {
+		return false
+	}
+	def := f.Blocks[v.DefBlock].Events[v.DefEvent]
+	switch def.Kind {
+	case events.Alloc:
+		return def.Sub == events.AllocMakeSlice || def.Sub == events.AllocSliceLit
+	case events.Addr:
+		if def.Sub == events.AddrSlice {
+			if bv := f.ValOf(def.OpByRole(events.RoleBase)); bv != nil && bv.Kind == events.ValLocal && bv.DefBlock >= 0 {
+				bdef := f.Blocks[bv.DefBlock].Events[bv.DefEvent]
+				return bdef.Kind == events.Alloc && (bdef.Sub == events.AllocSliceLit || bdef.Sub == events.AllocMakeSlice)
+			}
+		}
+	}
+	return false
+}
+
+func (n *evNeverCheck) isVarArgsSlice(f *events.Func, id events.ValID) (events.ValID, bool) {
+	v := f.ValOf(id)
+	if v == nil || v.Kind != events.ValLocal || v.DefBlock < 0 {
+		return 0, false
+	}
+	def := f.Blocks[v.DefBlock].Events[v.DefEvent]
+	if def.Kind == events.Addr && def.Sub == events.AddrSlice {
+		baseID := def.OpByRole(events.RoleBase)
+		if bv := f.ValOf(baseID); bv != nil && bv.Kind == events.ValLocal && bv.DefBlock >= 0 {
+			bdef := f.Blocks[bv.DefBlock].Events[bv.DefEvent]
+			if bdef.Kind == events.Alloc && bdef.Sub == events.AllocVarArgs {
+				return baseID, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (n *evNeverCheck) solve() {
+	changed := true
+	for changed {
+		changed = false
+		// Sync slotDepth / valDepth across freevar <-> bound outer slot links.
+		for k, links := range n.freeBind {
+			for _, other := range links {
+				if sd := n.slotDepth[k]; sd > 0 {
+					if n.setSlotDepth(other, sd) {
+						changed = true
 					}
 				}
-			case *ast.ValueSpec:
-				if len(m.Values) == 0 {
-					break
-				}
-				for i, id := range m.Names {
-					r := m.Values[0]
-					if len(m.Values) == len(m.Names) {
-						r = m.Values[i]
+				if vd := n.valDepth[k]; vd > 0 {
+					if n.setValDepth(other, vd, false) {
+						changed = true
 					}
-					store(id, r)
 				}
-			case *ast.IncDecStmt:
-				written(m.X)
-				storeMapKey(m.X)
-			case *ast.RangeStmt:
-				for _, e := range []ast.Expr{m.Key, m.Value} {
-					if e != nil {
-						written(e)
-						storeMapKey(e)
-						if n.holds(m.X) && shares(n.info.TypeOf(e)) {
-							n.checkStoreTarget(e, m.X)
+			}
+		}
+
+		for _, f := range n.funcs {
+			for _, b := range f.Blocks {
+				for _, ev := range b.Events {
+					resK := evValKey{f, ev.Result}
+					switch ev.Kind {
+					case events.Store:
+						if ev.Sub == events.StoreMem {
+							ak := evValKey{f, ev.OpByRole(events.RoleAddr)}
+							vk := evValKey{f, ev.OpByRole(events.RoleValue)}
+							vd := n.ptrDepth(vk)
+							if vd > 0 {
+								if n.localAll[ak] || isFreeVarSlot(ak) {
+									// Storing into a local variable / complit / slicelit / varargs slot.
+									if vv := f.ValOf(vk.id); vv != nil && (shares(vv.Type) || vk == n.paramVal) {
+										if n.setSlotDepth(ak, vd) {
+											changed = true
+										}
+									}
+								} else if ak.id != 0 {
+									// Storing into an address (e.g. *p, s[i], x.f): addr points to memory holding val at depth vd.
+									if vv := f.ValOf(vk.id); vv != nil && shares(vv.Type) {
+										if n.setValDepth(ak, vd+1, false) {
+											changed = true
+										}
+									}
+								}
+							}
+							// Backward: if local slot ak has slotDepth >= 2, propagate into rhs value vk!
+							// If non-local address ak has valDepth >= 3, storing vk into ak means vk has depth >= ad-1!
+							if n.localAll[ak] || isFreeVarSlot(ak) {
+								if sd := n.slotDepth[ak]; sd >= 2 {
+									if n.setValDepth(vk, sd, true) {
+										changed = true
+									}
+								}
+							} else if ad := n.valDepth[ak]; ad >= 3 {
+								if n.setValDepth(vk, ad-1, true) {
+									changed = true
+								}
+							}
+						} else if ev.Sub == events.StoreMap {
+							mk := evValKey{f, ev.OpByRole(events.RoleBase)}
+							kk := evValKey{f, ev.OpByRole(events.RoleKey)}
+							vk := evValKey{f, ev.OpByRole(events.RoleValue)}
+							if kd := n.ptrDepth(kk); kd > 0 {
+								if n.setValDepth(mk, kd+1, false) {
+									changed = true
+								}
+							}
+							if vd := n.ptrDepth(vk); vd > 0 {
+								if n.setValDepth(mk, vd+1, false) {
+									changed = true
+								}
+							}
 						}
-					}
-				}
-			case *ast.SendStmt:
-				if n.v == n.varOf(m.Value) {
-					n.bad("copy", m.Value.Pos(), "copies it")
-				}
-				if n.holds(m.Value) {
-					n.bad("store", m.Value.Pos(), "sends it on a channel")
-				}
-			case *ast.CompositeLit:
-				t := under(n.info.TypeOf(m))
-				if p, ok := t.(*types.Pointer); ok {
-					t = under(p.Elem())
-				}
-				_, isStruct := t.(*types.Struct)
-				for _, el := range m.Elts {
-					if kv, ok := el.(*ast.KeyValueExpr); ok {
-						if !isStruct && n.v == n.varOf(kv.Key) {
-							n.bad("copy", kv.Key.Pos(), "copies it")
+
+					case events.Load:
+						if ev.Sub == events.LoadMem {
+							ak := evValKey{f, ev.OpByRole(events.RoleAddr)}
+							if n.localAll[ak] || isFreeVarSlot(ak) {
+								if sd := n.slotDepth[ak]; sd > 0 {
+									checkSh := ak != n.paramSlot && !n.isFreeVarOfParamSlot(ak)
+									if n.setValDepth(resK, sd, checkSh) {
+										changed = true
+									}
+								}
+								// Backward: if result has depth >= 2, local slot holds depth >= 2.
+								if rd := n.valDepth[resK]; rd >= 2 {
+									if n.setSlotDepth(ak, rd) {
+										changed = true
+									}
+								}
+							} else {
+								if ad := n.ptrDepth(ak); ad > 0 {
+									if n.setValDepth(resK, max(1, ad-1), true) {
+										changed = true
+									}
+								}
+								if rd := n.valDepth[resK]; rd >= 2 {
+									if n.setValDepth(ak, rd+1, false) {
+										changed = true
+									}
+								}
+							}
+						} else if ev.Sub == events.LoadMap {
+							mk := evValKey{f, ev.OpByRole(events.RoleBase)}
+							if md := n.ptrDepth(mk); md > 0 {
+								if n.setValDepth(resK, max(1, md-1), true) {
+									changed = true
+								}
+							}
+							if rd := n.valDepth[resK]; rd >= 2 {
+								if n.setValDepth(mk, rd+1, false) {
+									changed = true
+								}
+							}
 						}
-						el = kv.Value
-					}
-					if n.v == n.varOf(el) {
-						n.bad("copy", el.Pos(), "copies it")
-					}
-				}
-			case *ast.ReturnStmt:
-				for _, r := range m.Results {
-					if n.v == n.varOf(r) {
-						n.bad("copy", r.Pos(), "copies it")
-					}
-					if n.holds(r) {
-						n.bad("return", r.Pos(), "returns it")
-					}
-				}
-				if !lit {
-					for v := range n.taint {
-						if v != n.v && n.isResult(v) {
-							n.bad("return", m.Pos(), "returns it as "+v.Name())
+
+					case events.Addr:
+						bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+						if n.localAll[bk] || isFreeVarSlot(bk) {
+							if sd := n.slotDepth[bk]; sd > 0 {
+								if n.setValDepth(resK, sd+1, false) {
+									changed = true
+								}
+							}
+							if rd := n.valDepth[resK]; rd >= 2 {
+								// Note: AddrSlice of slicelit/varargs/array alloc has rd >= 2 => slot has rd-1.
+								if ev.Sub == events.AddrField || ev.Sub == events.AddrIndex || ev.Sub == events.AddrSlice {
+									if n.setSlotDepth(bk, rd-1) {
+										changed = true
+									}
+								}
+							}
+						} else {
+							if bd := n.ptrDepth(bk); bd > 0 {
+								if n.setValDepth(resK, bd, false) {
+									changed = true
+								}
+							}
+							if rd := n.valDepth[resK]; rd >= 2 {
+								if n.setValDepth(bk, rd, true) {
+									changed = true
+								}
+							}
 						}
-					}
-				}
-			case *ast.GoStmt:
-				if n.mentions(m.Call) {
-					n.bad("go", m.Pos(), "starts a goroutine with it")
-				}
-			case *ast.UnaryExpr:
-				if m.Op == token.AND && n.insideAddr(m.X) {
-					if _, isLit := ast.Unparen(m.X).(*ast.CompositeLit); !isLit {
-						n.bad("addr", m.Pos(), "takes the address of "+src(m.X))
-					}
-				}
-			case *ast.SliceExpr:
-				if _, ok := under(n.info.TypeOf(m.X)).(*types.Array); ok && n.insideAddr(m.X) {
-					n.bad("addr", m.Pos(), "takes the address of "+src(m.X))
-				}
-			case *ast.CallExpr:
-				if sel, ok := called(n.info, m).(*ast.SelectorExpr); ok {
-					callees[sel] = true
-				}
-				n.passed(m)
-			case *ast.SelectorExpr:
-				if !callees[m] {
-					if s := n.info.Selections[m]; s != nil && s.Kind() == types.MethodVal {
-						fn := s.Obj().(*types.Func)
-						ct := n.contract(fn)
-						recvType := fn.Signature().Recv().Type()
-						if n.v == n.varOf(m.X) && !isPtr(recvType) && !n.funcNever(fn, ct, -1, "copy") {
-							n.bad("copy", m.Pos(), "copies it in method value "+src(m))
+
+					case events.Proj:
+						bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+						if bd := n.ptrDepth(bk); bd > 0 {
+							if n.setValDepth(resK, bd, true) {
+								changed = true
+							}
 						}
-						addrTaken := false
-						if isPtr(recvType) && !isPtr(s.Recv()) && n.insideAddr(m.X) {
-							n.bad("addr", m.Pos(), "takes the address of "+src(m.X))
-							addrTaken = true
+						if rd := n.valDepth[resK]; rd >= 2 {
+							if n.setValDepth(bk, rd, true) {
+								changed = true
+							}
 						}
-						held := n.holds(m.X) || (n.writesMem(m.X) && shares(types.NewPointer(n.info.TypeOf(m.X))))
-						if held {
-							for _, op := range []string{"store", "go", "write", "addr"} {
-								if op == "addr" && addrTaken {
+
+					case events.Extract:
+						bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+						if bd := n.ptrDepth(bk); bd > 0 {
+							if n.setValDepth(resK, bd, true) {
+								changed = true
+							}
+						}
+						if rd := n.valDepth[resK]; rd >= 2 {
+							if n.setValDepth(bk, rd, true) {
+								changed = true
+							}
+						}
+
+					case events.Phi:
+						for _, pe := range ev.PhiEdges {
+							ek := evValKey{f, pe.Val}
+							if ed := n.ptrDepth(ek); ed > 0 {
+								if n.setValDepth(resK, ed, true) {
+									changed = true
+								}
+							}
+							if rd := n.valDepth[resK]; rd >= 2 {
+								if n.setValDepth(ek, rd, true) {
+									changed = true
+								}
+							}
+						}
+
+					case events.Box, events.Assert:
+						bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+						if bd := n.ptrDepth(bk); bd > 0 {
+							if n.setValDepth(resK, bd, true) {
+								changed = true
+							}
+						}
+						if rd := n.valDepth[resK]; rd >= 2 {
+							if n.setValDepth(bk, rd, true) {
+								changed = true
+							}
+						}
+
+					case events.Convert:
+						bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+						// Converting string -> []byte copies it (does not share memory).
+						isStrToSlice := false
+						if bv := f.ValOf(bk.id); bv != nil && ev.Type != nil {
+							if sb, ok := under(bv.Type).(*types.Basic); ok && sb.Info()&types.IsString != 0 {
+								if _, ok := under(ev.Type).(*types.Slice); ok {
+									isStrToSlice = true
+								}
+							}
+						}
+						if !isStrToSlice {
+							if bd := n.ptrDepth(bk); bd > 0 {
+								if n.setValDepth(resK, bd, true) {
+									changed = true
+								}
+							}
+							if rd := n.valDepth[resK]; rd >= 2 {
+								if n.setValDepth(bk, rd, true) {
+									changed = true
+								}
+							}
+						}
+
+					case events.Send:
+						ck := evValKey{f, ev.OpByRole(events.RoleChan)}
+						vk := evValKey{f, ev.OpByRole(events.RoleValue)}
+						if vd := n.ptrDepth(vk); vd > 0 {
+							if n.setValDepth(ck, vd+1, false) {
+								changed = true
+							}
+						}
+						if cd := n.valDepth[ck]; cd >= 3 {
+							if n.setValDepth(vk, cd-1, true) {
+								changed = true
+							}
+						}
+
+					case events.Recv:
+						ck := evValKey{f, ev.OpByRole(events.RoleChan)}
+						if cd := n.ptrDepth(ck); cd > 0 {
+							if n.setValDepth(resK, max(1, cd-1), true) {
+								changed = true
+							}
+						}
+						if rd := n.valDepth[resK]; rd >= 2 {
+							if n.setValDepth(ck, rd+1, false) {
+								changed = true
+							}
+						}
+
+					case events.Select:
+						for _, sc := range ev.SelectCases {
+							ck := evValKey{f, sc.Chan}
+							if sc.Dir == events.SelectSend {
+								vk := evValKey{f, sc.Send}
+								if vd := n.ptrDepth(vk); vd > 0 {
+									if n.setValDepth(ck, vd+1, false) {
+										changed = true
+									}
+								}
+								if cd := n.valDepth[ck]; cd >= 3 {
+									if n.setValDepth(vk, cd-1, true) {
+										changed = true
+									}
+								}
+							} else {
+								if cd := n.ptrDepth(ck); cd > 0 {
+									if n.setValDepth(resK, max(1, cd-1), true) {
+										changed = true
+									}
+								}
+								if rd := n.valDepth[resK]; rd >= 2 {
+									if n.setValDepth(ck, rd+1, false) {
+										changed = true
+									}
+								}
+							}
+						}
+
+					case events.Range:
+						bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+						if bd := n.ptrDepth(bk); bd > 0 {
+							if n.setValDepth(resK, bd, false) {
+								changed = true
+							}
+						}
+						if rd := n.valDepth[resK]; rd >= 2 {
+							if n.setValDepth(bk, rd, true) {
+								changed = true
+							}
+						}
+
+					case events.Next:
+						ik := evValKey{f, ev.OpByRole(events.RoleBase)}
+						if id := n.ptrDepth(ik); id > 0 {
+							if n.setValDepth(resK, max(1, id-1), true) {
+								changed = true
+							}
+						}
+						if rd := n.valDepth[resK]; rd >= 2 {
+							if n.setValDepth(ik, rd+1, false) {
+								changed = true
+							}
+						}
+
+					case events.Closure:
+						tainted := false
+						for _, op := range ev.Ops {
+							if op.Role == events.RoleBind {
+								bk := evValKey{f, op.Val}
+								if n.ptrDepth(bk) > 0 {
+									tainted = true
+								}
+							}
+						}
+						if !tainted && ev.Func != nil && ev.Func.Anon != nil && n.funcMentionsTaint(ev.Func.Anon) {
+							tainted = true
+						}
+						if tainted && ev.Result != 0 {
+							if n.setValDepth(resK, 1, false) {
+								changed = true
+							}
+						}
+
+					case events.Call:
+						if ev.CallKind == events.CallBuiltin {
+							switch ev.Builtin {
+							case "append":
+								var dstK, srcK evValKey
+								for _, op := range ev.Ops {
+									if op.Role == events.RoleArg && op.Index == 0 {
+										dstK = evValKey{f, op.Val}
+									} else if op.Role == events.RoleArg && op.Index == 1 {
+										srcK = evValKey{f, op.Val}
+									}
+								}
+								if dd := n.ptrDepth(dstK); dd > 0 {
+									if n.setValDepth(resK, dd, true) {
+										changed = true
+									}
+								}
+								if sd := n.ptrDepth(srcK); sd > 0 {
+									// src is either varargs slice or `s...`: elements are at depth max(1, sd-1),
+									// so the returned slice holds them at max(1, sd-1)+1.
+									if sv := f.ValOf(srcK.id); sv != nil {
+										if sl, ok := under(sv.Type).(*types.Slice); !ok || shares(sl.Elem()) {
+											if n.setValDepth(resK, max(1, sd-1)+1, true) {
+												changed = true
+											}
+										}
+									}
+								}
+								if rd := n.valDepth[resK]; rd >= 2 {
+									if n.setValDepth(dstK, rd, true) {
+										changed = true
+									}
+								}
+							case "copy":
+								var dstK, srcK evValKey
+								for _, op := range ev.Ops {
+									if op.Role == events.RoleArg && op.Index == 0 {
+										dstK = evValKey{f, op.Val}
+									} else if op.Role == events.RoleArg && op.Index == 1 {
+										srcK = evValKey{f, op.Val}
+									}
+								}
+								if sd := n.ptrDepth(srcK); sd > 0 {
+									if sv := f.ValOf(srcK.id); sv != nil {
+										if sl, ok := under(sv.Type).(*types.Slice); ok && shares(sl.Elem()) {
+											if n.setValDepth(dstK, max(1, sd-1)+1, true) {
+												changed = true
+											}
+										}
+									}
+								}
+							case "min", "max":
+								for _, op := range ev.Ops {
+									if op.Role == events.RoleArg {
+										if ad := n.ptrDepth(evValKey{f, op.Val}); ad > 0 {
+											if n.setValDepth(resK, ad, true) {
+												changed = true
+											}
+										}
+									}
+								}
+							case "Add", "Slice", "SliceData", "unsafe.Add", "unsafe.Slice", "unsafe.SliceData":
+								if arg0 := ev.OpByRole(events.RoleArg); arg0 != 0 {
+									ak := evValKey{f, arg0}
+									if ad := n.ptrDepth(ak); ad > 0 {
+										if n.setValDepth(resK, ad, true) {
+											changed = true
+										}
+									}
+									if rd := n.valDepth[resK]; rd >= 2 {
+										if n.setValDepth(ak, rd, true) {
+											changed = true
+										}
+									}
+								}
+							}
+							continue
+						}
+
+						// unsafe.Add / unsafe.Slice / unsafe.SliceData
+						if ev.CallKind == events.CallStatic && ev.Func != nil && ev.Func.PkgPath == "unsafe" {
+							switch ev.Func.Name {
+							case "Add", "Slice", "SliceData":
+								if arg0 := ev.OpByRole(events.RoleArg); arg0 != 0 {
+									ak := evValKey{f, arg0}
+									if ad := n.ptrDepth(ak); ad > 0 {
+										if n.setValDepth(resK, ad, true) {
+											changed = true
+										}
+									}
+									if rd := n.valDepth[resK]; rd >= 2 {
+										if n.setValDepth(ak, rd, true) {
+											changed = true
+										}
+									}
+								}
+							}
+							continue
+						}
+
+						// Local function literal call: propagate args <-> params and returns -> result.
+						if lit := n.isLocalLitCall(f, ev); lit != nil {
+							for _, op := range ev.Ops {
+								if op.Role == events.RoleArg && op.Index < len(lit.Params) {
+									pk := evValKey{lit, lit.Params[op.Index]}
+									ak := evValKey{f, op.Val}
+									if ad := n.ptrDepth(ak); ad > 0 {
+										if n.setValDepth(pk, ad, true) {
+											changed = true
+										}
+									}
+									// Backward: if the literal's parameter (or its param slot) is tainted at depth >= 2,
+									// propagate back to the caller's argument.
+									if pd := n.valDepth[pk]; pd >= 2 {
+										if n.setValDepth(ak, pd, true) {
+											changed = true
+										}
+									}
+								}
+							}
+							if ev.Result != 0 {
+								if n.funcMentionsTaint(lit) {
+									if n.setValDepth(resK, 1, true) {
+										changed = true
+									}
+								}
+							}
+							continue
+						}
+
+						// General function / method / interface call.
+						calleeFn, calleeCt := n.callTarget(f, ev)
+						if ev.Result != 0 {
+							retTainted := false
+							for _, op := range ev.Ops {
+								if op.Role != events.RoleRecv && op.Role != events.RoleArg {
 									continue
 								}
-								if n.deny[op] && !n.funcNever(fn, ct, -1, op) {
-									n.bad(op, m.Pos(), "captures it in method value "+src(m)+", which doesn't promise the same")
-									if !n.probe {
-										break
+								paramIdx := op.Index
+								if op.Role == events.RoleRecv {
+									paramIdx = -1
+								}
+								if n.ptrDepth(evValKey{f, op.Val}) > 0 && !n.funcNever(calleeFn, calleeCt, paramIdx, "return") {
+									retTainted = true
+									break
+								}
+							}
+							if retTainted {
+								if n.setValDepth(resK, 1, true) {
+									changed = true
+								}
+							}
+							// Backward: if result has depth >= 2, propagate back to args that may be returned
+							// (skip shallow read-only clones at depth 2).
+							if rd := n.valDepth[resK]; rd >= 2 {
+								skipShallow := calleeFn != nil && isShallowReadOnlyClone(funcKey(calleeFn)) && rd == 2
+								if !skipShallow {
+									for _, op := range ev.Ops {
+										if op.Role != events.RoleRecv && op.Role != events.RoleArg {
+											continue
+										}
+										paramIdx := op.Index
+										if op.Role == events.RoleRecv {
+											paramIdx = -1
+										}
+										ak := evValKey{f, op.Val}
+										if !n.funcNever(calleeFn, calleeCt, paramIdx, "return") {
+											if n.setValDepth(ak, rd, true) {
+												changed = true
+											}
+										}
 									}
 								}
 							}
@@ -1310,152 +1323,633 @@ func (n *neverCheck) enforce(body *ast.BlockStmt) {
 					}
 				}
 			}
-			return true
-		})
+		}
 	}
-	walk(body, false)
 }
 
-func (n *neverCheck) isResult(v *types.Var) bool {
-	switch d := n.node.(type) {
-	case *ast.FuncDecl:
-		return d.Type.Results != nil && v.Pos() >= d.Type.Results.Pos() && v.Pos() < d.Type.Results.End()
-	case *ast.FuncLit:
-		return d.Type.Results != nil && v.Pos() >= d.Type.Results.Pos() && v.Pos() < d.Type.Results.End()
+func isFreeVarSlot(k evValKey) bool {
+	v := k.fn.ValOf(k.id)
+	return v != nil && v.Kind == events.ValFreeVar
+}
+
+func (n *evNeverCheck) bad(op string, pos token.Pos, how string) {
+	if n.probe {
+		n.violated |= neverOpBit(op)
+		return
+	}
+	if n.deny[op] {
+		n.errorf(pos, "%s is never to be %s, but this %s", n.paramName, map[string]string{
+			"store": "stored", "return": "returned", "go": "used by a goroutine",
+			"addr": "addressed", "copy": "copied", "write": "written to",
+		}[op], how)
+	}
+}
+
+// isInsideLocalAlloc reports whether addr is a local Alloc slot or a direct
+// FieldAddr/IndexAddr (through struct/array only, no pointer/slice deref) into
+// a local Alloc slot.
+func (n *evNeverCheck) isInsideLocalAlloc(f *events.Func, id events.ValID) bool {
+	cur := id
+	for range 16 {
+		k := evValKey{f, cur}
+		if n.localAll[k] || isFreeVarSlot(k) {
+			return true
+		}
+		v := f.ValOf(cur)
+		if v == nil || v.Kind != events.ValLocal || v.DefBlock < 0 {
+			return false
+		}
+		def := f.Blocks[v.DefBlock].Events[v.DefEvent]
+		switch def.Kind {
+		case events.Addr:
+			if def.Sub == events.AddrField {
+				cur = def.OpByRole(events.RoleBase)
+				continue
+			}
+			if def.Sub == events.AddrIndex {
+				baseID := def.OpByRole(events.RoleBase)
+				if bv := f.ValOf(baseID); bv != nil {
+					if p, ok := under(bv.Type).(*types.Pointer); ok {
+						if _, isArr := under(p.Elem()).(*types.Array); isArr {
+							cur = baseID
+							continue
+						}
+					}
+				}
+				return false
+			}
+			return false
+		default:
+			return false
+		}
 	}
 	return false
 }
 
-// passed checks handing the parameter on to a call, which must promise at
-// least as much.
-func (n *neverCheck) passed(e *ast.CallExpr) {
-	if n.info.Types[e.Fun].IsType() {
-		return
-	}
-	if b, ok := typeutil.Callee(n.info, e).(*types.Builtin); ok {
-		switch b.Name() {
-		case "copy", "append":
-			if n.valDepth(e.Args[0]) == 1 {
-				n.bad("write", e.Pos(), "may write to it with "+b.Name())
-			}
-			if b.Name() == "copy" && n.holds(e.Args[1]) {
-				if s, ok := under(n.info.TypeOf(e.Args[1])).(*types.Slice); ok && shares(s.Elem()) {
-					n.bad("store", e.Pos(), "copies what it points to elsewhere")
+// localAllocRoot returns the root local Alloc (or FreeVar) key if id is a
+// direct address into a local Alloc slot.
+func (n *evNeverCheck) localAllocRoot(f *events.Func, id events.ValID) (evValKey, bool) {
+	cur := id
+	for range 16 {
+		k := evValKey{f, cur}
+		if n.localAll[k] || isFreeVarSlot(k) {
+			return k, true
+		}
+		v := f.ValOf(cur)
+		if v == nil || v.Kind != events.ValLocal || v.DefBlock < 0 {
+			return evValKey{}, false
+		}
+		def := f.Blocks[v.DefBlock].Events[v.DefEvent]
+		if def.Kind == events.Addr && (def.Sub == events.AddrField || def.Sub == events.AddrIndex) {
+			baseID := def.OpByRole(events.RoleBase)
+			if def.Sub == events.AddrIndex {
+				bv := f.ValOf(baseID)
+				if bv == nil {
+					return evValKey{}, false
+				}
+				if p, ok := under(bv.Type).(*types.Pointer); !ok {
+					return evValKey{}, false
+				} else if _, isArr := under(p.Elem()).(*types.Array); !isArr {
+					return evValKey{}, false
 				}
 			}
-			if b.Name() == "append" {
-				for _, a := range e.Args[1:] {
-					if n.v == n.varOf(a) && !e.Ellipsis.IsValid() {
-						n.bad("copy", a.Pos(), "copies it")
+			cur = baseID
+			continue
+		}
+		return evValKey{}, false
+	}
+	return evValKey{}, false
+}
+
+func (n *evNeverCheck) exprLabel(f *events.Func, id events.ValID, depth int) string {
+	if depth > 12 {
+		return "it"
+	}
+	v := f.ValOf(id)
+	if v == nil {
+		return "it"
+	}
+	switch v.Kind {
+	case events.ValGlobal:
+		if v.Obj != nil && v.Obj.Pkg() != nil && v.Obj.Pkg() != n.pkg {
+			return v.Obj.Pkg().Name() + "." + v.Obj.Name()
+		}
+		if v.Obj != nil {
+			return v.Obj.Name()
+		}
+		return v.Name
+	case events.ValConst:
+		if v.Source != "" {
+			return v.Source
+		}
+		if v.Const != nil {
+			return v.Const.ExactString()
+		}
+		if v.IsNil {
+			return "nil"
+		}
+		return v.Name
+	case events.ValParam, events.ValFreeVar:
+		if v.Name != "" {
+			return v.Name
+		}
+		return "it"
+	case events.ValLocal:
+		if n.localAll[evValKey{f, id}] {
+			if v.Name != "" {
+				return v.Name
+			}
+			if v.Source != "" {
+				return v.Source
+			}
+			return "it"
+		}
+		if v.DefBlock >= 0 {
+			def := f.Blocks[v.DefBlock].Events[v.DefEvent]
+			switch def.Kind {
+			case events.Addr:
+				baseID := def.OpByRole(events.RoleBase)
+				base := n.exprLabel(f, baseID, depth+1)
+				switch def.Sub {
+				case events.AddrField:
+					if def.Field != nil {
+						if def.Field.Embedded() && depth > 0 {
+							return base
+						}
+						return base + "." + def.Field.Name()
 					}
-					if !n.holds(a) {
-						continue
+					return base
+				case events.AddrIndex:
+					idx := n.exprLabel(f, def.OpByRole(events.RoleIndex), depth+1)
+					if strings.HasPrefix(base, "*") {
+						base = "(" + base + ")"
 					}
-					if e.Ellipsis.IsValid() {
-						if s, ok := under(n.info.TypeOf(a)).(*types.Slice); ok && !shares(s.Elem()) {
+					return base + "[" + idx + "]"
+				}
+			case events.Load:
+				switch def.Sub {
+				case events.LoadMem:
+					addrID := def.OpByRole(events.RoleAddr)
+					ak := evValKey{f, addrID}
+					av := f.ValOf(addrID)
+					if n.localAll[ak] || isFreeVarSlot(ak) || (av != nil && av.Kind == events.ValGlobal) || isAddrOfMem(f, addrID) {
+						return n.exprLabel(f, addrID, depth+1)
+					}
+					return "*" + n.exprLabel(f, addrID, depth+1)
+				case events.LoadMap:
+					base := n.exprLabel(f, def.OpByRole(events.RoleBase), depth+1)
+					key := n.exprLabel(f, def.OpByRole(events.RoleKey), depth+1)
+					return base + "[" + key + "]"
+				}
+			case events.Proj:
+				base := n.exprLabel(f, def.OpByRole(events.RoleBase), depth+1)
+				if def.Sub == events.ProjField && def.Field != nil {
+					return base + "." + def.Field.Name()
+				}
+				if def.Sub == events.ProjIndex {
+					idx := n.exprLabel(f, def.OpByRole(events.RoleIndex), depth+1)
+					return base + "[" + idx + "]"
+				}
+			}
+		}
+		if v.Source != "" {
+			return v.Source
+		}
+		if v.Name != "" {
+			return v.Name
+		}
+	}
+	return "it"
+}
+
+func (n *evNeverCheck) storeTargetLabel(f *events.Func, addrID events.ValID) string {
+	ak := evValKey{f, addrID}
+	av := f.ValOf(addrID)
+	if n.localAll[ak] || isFreeVarSlot(ak) || (av != nil && av.Kind == events.ValGlobal) || isAddrOfMem(f, addrID) {
+		return n.exprLabel(f, addrID, 0)
+	}
+	return "*" + n.exprLabel(f, addrID, 0)
+}
+
+// isLocalNonParamSlice reports whether id is a slice value loaded directly from
+// a local (non-parameter) variable slot.
+func (n *evNeverCheck) isLocalNonParamSlice(f *events.Func, id events.ValID) bool {
+	v := f.ValOf(id)
+	if v == nil || v.Kind != events.ValLocal || v.DefBlock < 0 {
+		return false
+	}
+	def := f.Blocks[v.DefBlock].Events[v.DefEvent]
+	if def.Kind == events.Load && def.Sub == events.LoadMem {
+		addrID := def.OpByRole(events.RoleAddr)
+		if rootK, ok := n.localAllocRoot(f, addrID); ok && n.localAll[rootK] && !n.paramSlots[rootK] {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *evNeverCheck) enforce() {
+	for _, f := range n.funcs {
+		inLit := f != n.root
+		for _, b := range f.Blocks {
+			for _, ev := range b.Events {
+				pos := ev.Pos
+				if !pos.IsValid() {
+					pos = f.Pos
+				}
+				switch ev.Kind {
+				case events.Store:
+					if ev.Sub == events.StoreMem {
+						addrID := ev.OpByRole(events.RoleAddr)
+						valID := ev.OpByRole(events.RoleValue)
+						ak := evValKey{f, addrID}
+						vk := evValKey{f, valID}
+
+						// Skip entry-block parameter copy into paramSlot and unnamed return temps.
+						if f == n.root && ak == n.paramSlot && vk == n.paramVal {
 							continue
 						}
+
+						// 1. Write to parameter's memory: storing through an address of depth 1
+						// (that is not a local variable slot).
+						if !n.isInsideLocalAlloc(f, addrID) && n.ptrDepth(ak) == 1 {
+							n.bad("write", pos, "writes to "+n.storeTargetLabel(f, addrID))
+						}
+
+						// 2. Copy of parameter itself (loaded directly from paramSlot).
+						if n.paramLoad[vk] && !isUnnamedReturnTemp(f, addrID) {
+							// Check if storing into an AllocVarArgs (append handles it below).
+							isVarArgs := false
+							if rootK, ok := n.localAllocRoot(f, addrID); ok {
+								if rv := rootK.fn.ValOf(rootK.id); rv != nil && rv.DefBlock >= 0 {
+									rdef := rootK.fn.Blocks[rv.DefBlock].Events[rv.DefEvent]
+									if rdef.Kind == events.Alloc && rdef.Sub == events.AllocVarArgs {
+										isVarArgs = true
+									}
+								}
+							}
+							if !isVarArgs {
+								n.bad("copy", pos, "copies it")
+							}
+						}
+
+						// 3. Store into non-local memory (global, field behind pointer, slice elem).
+						if n.ptrDepth(vk) > 0 && !n.isInsideLocalAlloc(f, addrID) {
+							n.bad("store", pos, "stores it in "+n.storeTargetLabel(f, addrID))
+						}
+					} else if ev.Sub == events.StoreMap {
+						mapID := ev.OpByRole(events.RoleBase)
+						keyID := ev.OpByRole(events.RoleKey)
+						valID := ev.OpByRole(events.RoleValue)
+						mk := evValKey{f, mapID}
+						kk := evValKey{f, keyID}
+						vk := evValKey{f, valID}
+						isLitInit := ev.Flags&events.FlagInit != 0
+
+						if n.ptrDepth(mk) == 1 {
+							n.bad("write", pos, "writes to "+n.exprLabel(f, mapID, 0))
+						}
+						if n.paramLoad[kk] {
+							n.bad("copy", pos, "copies it")
+						}
+						if !isLitInit && n.ptrDepth(kk) > 0 {
+							n.bad("store", pos, "stores it as a map key in "+n.exprLabel(f, mapID, 0))
+						}
+						if n.paramLoad[vk] {
+							n.bad("copy", pos, "copies it")
+						}
+						if !isLitInit && n.ptrDepth(vk) > 0 {
+							n.bad("store", pos, "stores it in "+n.exprLabel(f, mapID, 0))
+						}
 					}
-					if !n.freshSlice(e.Args[0]) {
-						if v := n.varOf(e.Args[0]); v != nil && n.isParam(v) {
-							n.bad("store", a.Pos(), "stores it in "+v.Name())
-						} else {
-							n.checkStoreTarget(e.Args[0], a)
+
+				case events.Send:
+					vk := evValKey{f, ev.OpByRole(events.RoleValue)}
+					if n.paramLoad[vk] {
+						n.bad("copy", pos, "copies it")
+					}
+					if n.ptrDepth(vk) > 0 {
+						n.bad("store", pos, "sends it on a channel")
+					}
+
+				case events.Select:
+					for _, sc := range ev.SelectCases {
+						if sc.Dir == events.SelectSend {
+							vk := evValKey{f, sc.Send}
+							if n.paramLoad[vk] {
+								n.bad("copy", sc.Pos, "copies it")
+							}
+							if n.ptrDepth(vk) > 0 {
+								n.bad("store", sc.Pos, "sends it on a channel")
+							}
+						}
+					}
+
+				case events.Panic:
+					vk := evValKey{f, ev.OpByRole(events.RoleValue)}
+					if n.ptrDepth(vk) > 0 {
+						n.bad("store", pos, "panics with it")
+					}
+
+				case events.Return:
+					if !inLit {
+						for _, op := range ev.Ops {
+							if op.Role != events.RoleResult {
+								continue
+							}
+							rk := evValKey{f, op.Val}
+							if n.paramLoad[rk] {
+								n.bad("copy", pos, "copies it")
+							}
+							if n.ptrDepth(rk) > 0 {
+								n.bad("return", pos, "returns it")
+							}
+						}
+						// Named result variables tainted on any path.
+						for rk := range n.resSlots {
+							if rk != n.paramSlot && n.slotDepth[rk] > 0 {
+								n.bad("return", pos, "returns it as "+n.exprLabel(rk.fn, rk.id, 0))
+							}
+						}
+					}
+
+				case events.Addr:
+					// Array slicing `p[:]` takes the address of the array.
+					if ev.Sub == events.AddrSlice {
+						bk := evValKey{f, ev.OpByRole(events.RoleBase)}
+						if bv := f.ValOf(bk.id); bv != nil {
+							if p, ok := under(bv.Type).(*types.Pointer); ok {
+								if _, isArr := under(p.Elem()).(*types.Array); isArr {
+									if n.paramAddr[bk] || (!n.isInsideLocalAlloc(f, bk.id) && n.ptrDepth(bk) == 1) {
+										n.bad("addr", pos, "takes the address of "+n.exprLabel(f, bk.id, 0))
+									}
+								}
+							}
+						}
+					}
+					// Unused AddrField/AddrIndex into parameter memory (e.g. `_ = &p[0]` or `_ = &p.x`).
+					if (ev.Sub == events.AddrField || ev.Sub == events.AddrIndex) && ev.Result != 0 {
+						rk := evValKey{f, ev.Result}
+						if n.useCount[rk] == 0 {
+							if n.paramAddr[rk] || (!n.isInsideLocalAlloc(f, ev.Result) && n.ptrDepth(rk) == 1) {
+								n.bad("addr", pos, "takes the address of "+n.exprLabel(f, ev.Result, 0))
+							}
+						}
+					}
+
+				case events.Closure:
+					// Bound method value (`p.M`): check receiver like a call that captures recv.
+					if ev.Func != nil && ev.Func.Kind == events.FuncBound && len(ev.Ops) > 0 {
+						recvID := ev.Ops[0].Val
+						rk := evValKey{f, recvID}
+						target := ev.Func.Target
+						var ct *Contract
+						if target != nil {
+							ct = n.contract(target)
+						}
+						recvPtr := target != nil && target.Signature().Recv() != nil && isPtr(target.Signature().Recv().Type())
+						if n.paramLoad[rk] && !recvPtr && !n.funcNever(target, ct, -1, "copy") {
+							n.bad("copy", pos, "copies it in method value "+ev.Func.Name)
+						}
+						addrTaken := false
+						if recvPtr && (n.paramAddr[rk] || (!n.isInsideLocalAlloc(f, recvID) && n.ptrDepth(rk) == 1 && isAddrOfMem(f, recvID))) {
+							n.bad("addr", pos, "takes the address of "+n.exprLabel(f, recvID, 0))
+							addrTaken = true
+						}
+						if n.ptrDepth(rk) > 0 || n.paramAddr[rk] {
+							for _, op := range []string{"store", "go", "write", "addr"} {
+								if op == "addr" && addrTaken {
+									continue
+								}
+								if n.deny[op] && !n.funcNever(target, ct, -1, op) {
+									n.bad(op, pos, "captures it in method value "+ev.Func.Name+", which doesn't promise the same")
+									if !n.probe {
+										break
+									}
+								}
+							}
+						}
+					}
+
+				case events.Call:
+					if ev.Sub == events.CallGo {
+						// Any tainted operand (callee, recv, arg) in `go ...` violates `never go`.
+						tainted := false
+						for _, op := range ev.Ops {
+							okKey := evValKey{f, op.Val}
+							if n.ptrDepth(okKey) > 0 || n.paramAddr[okKey] {
+								tainted = true
+								break
+							}
+						}
+						if !tainted {
+							if lit := n.isLocalLitCall(f, ev); lit != nil && n.funcMentionsTaint(lit) {
+								tainted = true
+							}
+						}
+						if tainted {
+							n.bad("go", pos, "starts a goroutine with it")
+						}
+					}
+					n.enforceCall(f, ev, pos)
+				}
+
+				// Explicit `&x` / `&x.f` / `&s[i]`: detect any non-deref use of an address
+				// inside the parameter (excluding CallDirect pointer-receiver method calls,
+				// which enforceCall handles, and Closure bound methods handled above).
+				if ev.Kind != events.Load && ev.Kind != events.Store && ev.Kind != events.Addr {
+					for _, op := range ev.Ops {
+						if ev.Kind == events.Call && op.Role == events.RoleRecv {
+							continue
+						}
+						if ev.Kind == events.Closure && ev.Func != nil && ev.Func.Kind == events.FuncBound && op.Role == events.RoleBind && op.Index == 0 {
+							continue
+						}
+						if ev.Kind == events.Closure && ev.Func != nil && ev.Func.Anon != nil && op.Role == events.RoleBind {
+							// Closure capturing a local variable does not take a user `&x` address.
+							continue
+						}
+						ak := evValKey{f, op.Val}
+						if n.paramAddr[ak] {
+							n.bad("addr", pos, "takes the address of "+n.exprLabel(f, op.Val, 0))
+						} else if isAddrOfMem(f, op.Val) && !n.isInsideLocalAlloc(f, op.Val) && n.ptrDepth(ak) == 1 {
+							n.bad("addr", pos, "takes the address of "+n.exprLabel(f, op.Val, 0))
+						}
+					}
+				}
+				// Also detect storing `&x` / `&x.f` as the VALUE (not Addr) of a StoreMem/StoreMap!
+				if ev.Kind == events.Store {
+					valID := ev.OpByRole(events.RoleValue)
+					if valID != 0 {
+						vk := evValKey{f, valID}
+						if n.paramAddr[vk] {
+							n.bad("addr", pos, "takes the address of "+n.exprLabel(f, valID, 0))
+						} else if isAddrOfMem(f, valID) && !n.isInsideLocalAlloc(f, valID) && n.ptrDepth(vk) == 1 {
+							n.bad("addr", pos, "takes the address of "+n.exprLabel(f, valID, 0))
 						}
 					}
 				}
 			}
-		case "new":
-			if len(e.Args) == 1 && !n.info.Types[e.Args[0]].IsType() && n.v == n.varOf(e.Args[0]) {
-				n.bad("copy", e.Args[0].Pos(), "copies it")
+		}
+	}
+}
+
+// isAddrOfMem reports whether id was defined by an AddrField or AddrIndex event.
+func isAddrOfMem(f *events.Func, id events.ValID) bool {
+	v := f.ValOf(id)
+	if v == nil || v.Kind != events.ValLocal || v.DefBlock < 0 {
+		return false
+	}
+	def := f.Blocks[v.DefBlock].Events[v.DefEvent]
+	return def.Kind == events.Addr && (def.Sub == events.AddrField || def.Sub == events.AddrIndex)
+}
+
+func (n *evNeverCheck) enforceCall(f *events.Func, ev events.Event, pos token.Pos) {
+	if ev.CallKind == events.CallBuiltin {
+		switch ev.Builtin {
+		case "copy", "append":
+			var arg0, arg1 events.ValID
+			for _, op := range ev.Ops {
+				if op.Role == events.RoleArg && op.Index == 0 {
+					arg0 = op.Val
+				} else if op.Role == events.RoleArg && op.Index == 1 {
+					arg1 = op.Val
+				}
+			}
+			if arg0 != 0 && n.ptrDepth(evValKey{f, arg0}) == 1 {
+				n.bad("write", pos, "may write to it with "+ev.Builtin)
+			}
+			if ev.Builtin == "copy" && arg1 != 0 {
+				if n.ptrDepth(evValKey{f, arg1}) > 0 {
+					if v1 := f.ValOf(arg1); v1 != nil {
+						if sl, ok := under(v1.Type).(*types.Slice); ok && shares(sl.Elem()) {
+							n.bad("store", pos, "copies what it points to elsewhere")
+						}
+					}
+				}
+			}
+			if ev.Builtin == "append" && arg1 != 0 {
+				localDst := n.isFreshSliceVal(f, arg0) || n.isLocalNonParamSlice(f, arg0)
+				if vaAlloc, isVA := n.isVarArgsSlice(f, arg1); isVA {
+					// Check each element stored into the varargs array.
+					for _, b := range f.Blocks {
+						for _, sev := range b.Events {
+							if sev.Kind == events.Store && sev.Sub == events.StoreMem {
+								if rk, ok := n.localAllocRoot(f, sev.OpByRole(events.RoleAddr)); ok && rk.id == vaAlloc {
+									ek := evValKey{f, sev.OpByRole(events.RoleValue)}
+									if n.paramLoad[ek] {
+										n.bad("copy", pos, "copies it")
+									}
+									if n.ptrDepth(ek) > 0 && !localDst {
+										n.bad("store", pos, "stores it in "+n.exprLabel(f, arg0, 0))
+									}
+								}
+							}
+						}
+					}
+				} else if n.ptrDepth(evValKey{f, arg1}) > 0 {
+					if v1 := f.ValOf(arg1); v1 != nil {
+						if sl, ok := under(v1.Type).(*types.Slice); !ok || shares(sl.Elem()) {
+							if !localDst {
+								n.bad("store", pos, "stores it in "+n.exprLabel(f, arg0, 0))
+							}
+						}
+					}
+				}
 			}
 		case "clear":
-			if n.valDepth(e.Args[0]) == 1 {
-				n.bad("write", e.Pos(), "clears it")
+			if arg0 := ev.OpByRole(events.RoleArg); arg0 != 0 && n.ptrDepth(evValKey{f, arg0}) == 1 {
+				n.bad("write", pos, "clears it")
 			}
 		case "delete":
-			if n.valDepth(e.Args[0]) == 1 {
-				n.bad("write", e.Pos(), "deletes from it")
-			}
-		case "panic":
-			if n.holds(e.Args[0]) {
-				n.bad("store", e.Pos(), "panics with it")
+			if arg0 := ev.OpByRole(events.RoleArg); arg0 != 0 && n.ptrDepth(evValKey{f, arg0}) == 1 {
+				n.bad("write", pos, "deletes from it")
 			}
 		}
 		return
 	}
-	if n.calledLocalLit(e) != nil {
-		for _, a := range e.Args {
-			if n.v == n.varOf(a) {
-				n.bad("copy", a.Pos(), "passes a copy to a function literal")
+
+	// Local function literal call: body is already enforced; only check `copy` on args.
+	if n.isLocalLitCall(f, ev) != nil {
+		for _, op := range ev.Ops {
+			if op.Role == events.RoleArg && n.paramLoad[evValKey{f, op.Val}] {
+				n.bad("copy", pos, "passes a copy to a function literal")
 			}
 		}
 		return
 	}
-	var s *types.Selection
-	if sel, ok := called(n.info, e).(*ast.SelectorExpr); ok {
-		s = n.info.Selections[sel]
+
+	calleeFn, calleeCt := n.callTarget(f, ev)
+	calleeName := "call"
+	if ev.Func != nil {
+		calleeName = strings.TrimSuffix(ev.Func.Name, "$thunk")
+		if recvID := ev.OpByRole(events.RoleRecv); recvID != 0 {
+			calleeName = n.exprLabel(f, recvID, 0) + "." + calleeName
+		}
+	} else if ev.Method != nil {
+		calleeName = ev.Method.Name()
+		if recvID := ev.OpByRole(events.RoleRecv); recvID != 0 {
+			calleeName = n.exprLabel(f, recvID, 0) + "." + calleeName
+		}
+	} else if cid := ev.OpByRole(events.RoleCallee); cid != 0 {
+		calleeName = n.exprLabel(f, cid, 0)
 	}
-	n.args(e, func(i int, a ast.Expr, fn *types.Func, ct *Contract) {
-		if n.v == n.varOf(a) && !n.funcNever(fn, ct, i, "copy") {
-			if i >= 0 || (i == -1 && fn != nil && fn.Signature().Recv() != nil && !isPtr(fn.Signature().Recv().Type())) {
-				n.bad("copy", a.Pos(), "passes a copy to "+src(e.Fun))
+
+	// Indirect call whose function value itself came from parameter memory
+	// (e.g., `s.hook()`, `(<-s.ch)()`): the called closure may hold and mutate
+	// or escape the parameter.
+	if ev.CallKind == events.CallIndirect {
+		if cid := ev.OpByRole(events.RoleCallee); cid != 0 && n.ptrDepth(evValKey{f, cid}) > 0 {
+			for _, nOp := range []string{"store", "go", "write", "addr"} {
+				if n.deny[nOp] {
+					n.bad(nOp, pos, "passes it to "+calleeName+", which doesn't promise the same")
+					if !n.probe {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	for _, op := range ev.Ops {
+		if op.Role != events.RoleRecv && op.Role != events.RoleArg {
+			continue
+		}
+		paramIdx := op.Index
+		if op.Role == events.RoleRecv {
+			paramIdx = -1
+		}
+		ak := evValKey{f, op.Val}
+		if n.paramLoad[ak] && !n.funcNever(calleeFn, calleeCt, paramIdx, "copy") {
+			if paramIdx >= 0 || (calleeFn != nil && calleeFn.Signature().Recv() != nil && !isPtr(calleeFn.Signature().Recv().Type())) {
+				n.bad("copy", pos, "passes a copy to "+calleeName)
 			}
 		}
 		addrTaken := false
-		if i == -1 && s != nil && s.Kind() == types.MethodVal && fn != nil && fn.Signature().Recv() != nil {
-			if isPtr(fn.Signature().Recv().Type()) && !isPtr(s.Recv()) && n.insideAddr(a) {
-				n.bad("addr", a.Pos(), "takes the address of "+src(a))
-				addrTaken = true
-			}
+		if op.Role == events.RoleRecv && (n.paramAddr[ak] || (isAddrOfMem(f, op.Val) && !n.isInsideLocalAlloc(f, op.Val) && n.ptrDepth(ak) == 1)) {
+			// Implicit address taken for pointer-receiver method on a field/value inside param.
+			n.bad("addr", pos, "takes the address of "+n.exprLabel(f, op.Val, 0))
+			addrTaken = true
 		}
-		held := n.holds(a)
-		if !held && i == -1 { // a pointer method on something inside the parameter
-			held = n.writesMem(a) && shares(types.NewPointer(n.info.TypeOf(a)))
+		if n.ptrDepth(ak) == 0 && !n.paramAddr[ak] {
+			continue
 		}
-		if !held {
-			return
-		}
-		for _, op := range []string{"store", "go", "write", "addr"} {
-			if op == "addr" && addrTaken {
+		// Skip non-sharing values unless it's a pointer-receiver address into param.
+		if !n.paramAddr[ak] {
+			if av := f.ValOf(op.Val); av != nil && !shares(av.Type) {
 				continue
 			}
-			if n.deny[op] && !n.funcNever(fn, ct, i, op) {
-				n.bad(op, a.Pos(), "passes it to "+src(e.Fun)+", which doesn't promise the same")
+		}
+		for _, nOp := range []string{"store", "go", "write", "addr"} {
+			if nOp == "addr" && addrTaken {
+				continue
+			}
+			if n.deny[nOp] && !n.funcNever(calleeFn, calleeCt, paramIdx, nOp) {
+				n.bad(nOp, pos, "passes it to "+calleeName+", which doesn't promise the same")
 				if !n.probe {
-					return
+					break
 				}
 			}
 		}
-	})
-}
-
-func (c *checker) reassignedVars(node ast.Node) map[*types.Var]bool {
-	out := map[*types.Var]bool{}
-	ast.Inspect(node, func(m ast.Node) bool {
-		switch m := m.(type) {
-		case *ast.AssignStmt:
-			for _, l := range m.Lhs {
-				if v := c.varOf(l); v != nil {
-					out[v] = true
-				}
-			}
-		case *ast.RangeStmt:
-			for _, e := range []ast.Expr{m.Key, m.Value} {
-				if e != nil {
-					if v := c.varOf(e); v != nil {
-						out[v] = true
-					}
-				}
-			}
-		case *ast.UnaryExpr:
-			if m.Op == token.AND {
-				if v := c.varOf(m.X); v != nil {
-					out[v] = true
-				}
-			}
-		}
-		return true
-	})
-	return out
+	}
 }
