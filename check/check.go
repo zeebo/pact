@@ -556,6 +556,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 	if !needLocalBodies {
 		return nil, nil // nothing here to check
 	}
+	c.checkMethodExprsFromEvents()
 
 	for _, file := range pass.Files {
 		for _, d := range file.Decls {

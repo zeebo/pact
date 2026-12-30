@@ -1628,3 +1628,65 @@ func (c *checker) funcMayRecoverEvents(f *events.Func) bool {
 	}
 	return false
 }
+
+// checkMethodExprsFromEvents checks method expressions kept as function values
+// (lowered to Closure with FuncThunk or FuncWrapper). When a promoted method
+// expression traverses an embedded path with access rules (owned, guarded,
+// on read/write, confined) or a lock definition (guards/guarded/where), keeping
+// the method expression as a value would bypass those checks.
+func (c *checker) checkMethodExprsFromEvents() {
+	if len(c.ops) == 0 && len(c.defs) == 0 && len(c.confined) == 0 {
+		return
+	}
+	epkg := c.eventsPkg()
+	if epkg == nil {
+		return
+	}
+	for _, f := range epkg.Funcs {
+		for _, b := range f.Blocks {
+			for _, ev := range b.Events {
+				if ev.Kind != events.Closure || ev.Func == nil {
+					continue
+				}
+				if ev.Func.Kind != events.FuncThunk && ev.Func.Kind != events.FuncWrapper {
+					continue
+				}
+				recvTy := ev.Func.ReceiverTy
+				target := ev.Func.Target
+				if recvTy == nil || target == nil {
+					continue
+				}
+				obj, idx, _ := types.LookupFieldOrMethod(recvTy, true, c.pkg, target.Name())
+				if obj == nil || len(idx) <= 1 {
+					continue
+				}
+				t := recvTy
+				curKey := typeKey(t)
+				for _, fi := range idx[:len(idx)-1] {
+					if p, ok := t.Underlying().(*types.Pointer); ok {
+						t = p.Elem()
+						curKey = typeKey(t)
+					}
+					if c.opKey(curKey, "read") != nil || c.opKey(curKey, "write") != nil {
+						c.errorf(ev.Pos, "method expression %s.%s as a value would bypass access rules on %s",
+							types.TypeString(recvTy, nil), target.Name(), curKey)
+						break
+					}
+					st, ok := t.Underlying().(*types.Struct)
+					if !ok || fi < 0 || fi >= st.NumFields() {
+						break
+					}
+					fd := st.Field(fi)
+					fk := fieldKeyOf(curKey, fd)
+					if len(c.defsOf(fk)) > 0 || c.confined[fk] || c.opKey(fk, "read") != nil || c.opKey(fk, "write") != nil {
+						c.errorf(ev.Pos, "method expression %s.%s as a value would bypass rules on %s",
+							types.TypeString(recvTy, nil), target.Name(), fd.Name())
+						break
+					}
+					curKey = fieldTypeKey(curKey, fd)
+					t = fd.Type()
+				}
+			}
+		}
+	}
+}
