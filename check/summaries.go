@@ -18,7 +18,34 @@ func (c *checker) eventsPkg() *events.Package {
 		return c.evPkg
 	}
 	c.evBuilt = true
-	epkg, err := lower.Package(c.pass.Fset, c.pkg, c.files, c.info, nil)
+	var ghosts []lower.GhostHint
+	for _, d := range c.body {
+		ghosts = append(ghosts, lower.GhostHint{
+			Pos:    d.pos,
+			Verb:   d.verb,
+			Text:   d.text,
+			Assume: d.assume,
+		})
+	}
+	for lp, ds := range c.loopInvs {
+		scopePos := lp.Pos()
+		if fs, ok := lp.(*ast.ForStmt); ok && fs.Body != nil {
+			scopePos = fs.Body.Lbrace
+		}
+		for _, d := range ds {
+			ghosts = append(ghosts, lower.GhostHint{
+				Pos:      d.pos,
+				ScopePos: scopePos,
+				LoopPos:  lp.Pos(),
+				EndPos:   lp.End(),
+				Verb:     d.verb,
+				Text:     d.text,
+				Assume:   d.assume,
+				IsLoop:   true,
+			})
+		}
+	}
+	epkg, err := lower.Package(c.pass.Fset, c.pkg, c.files, c.info, ghosts)
 	if err != nil {
 		// Lowering error is an internal invariant failure; keep nil gracefully.
 		return nil

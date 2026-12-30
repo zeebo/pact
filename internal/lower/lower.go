@@ -22,11 +22,14 @@ import (
 // GhostHint is an uninterpreted body directive passed by the caller so lower
 // can place a Ghost event at the matching point in the lowered CFG.
 type GhostHint struct {
-	Pos    token.Pos
-	EndPos token.Pos // optional end of span (e.g. loop or block)
-	Verb   string
-	Text   string
-	IsLoop bool
+	Pos      token.Pos
+	ScopePos token.Pos // lexical scope position (defaults to Pos; e.g. forStmt.Body.Lbrace)
+	LoopPos  token.Pos // start of enclosing loop statement when IsLoop
+	EndPos   token.Pos // optional end of span (e.g. loop or block)
+	Verb     string
+	Text     string
+	Assume   bool
+	IsLoop   bool
 }
 
 // BuildSSA builds naive-form SSA with debug refs for one Go package.
@@ -56,16 +59,18 @@ type posSpan struct {
 }
 
 type pkgCtx struct {
-	fset      *token.FileSet
-	pkg       *types.Package
-	prog      *ssa.Program
-	ssapkg    *ssa.Package
-	compLits  map[*token.File][]posSpan // composite literal spans per file
-	funcSpans map[*ssa.Function]posSpan // exact AST extent for declared/literal funcs
-	lowered   map[*ssa.Function]*events.Func
-	byObj     map[*types.Func]*events.Func
-	allFuncs  []*events.Func
-	ghosts    []GhostHint
+	fset       *token.FileSet
+	pkg        *types.Package
+	prog       *ssa.Program
+	ssapkg     *ssa.Package
+	compLits   map[*token.File][]posSpan            // composite literal spans per file
+	funcSpans  map[*ssa.Function]posSpan            // exact AST extent for declared/literal funcs
+	varByPos   map[token.Pos]*types.Var             // defining ident pos -> *types.Var
+	lowered    map[*ssa.Function]*events.Func
+	byObj      map[*types.Func]*events.Func
+	freeVarObj map[*ssa.Function]map[int]*types.Var // child ssa.Function -> non-deferstack freevar index -> *types.Var
+	allFuncs   []*events.Func
+	ghosts     []GhostHint
 }
 
 // Package builds naive-form SSA for pkg and lowers all its functions and
@@ -78,15 +83,24 @@ func Package(fset *token.FileSet, pkg *types.Package, files []*ast.File, info *t
 // FromSSA lowers an already-built naive-form *ssa.Package into an events.Package.
 func FromSSA(fset *token.FileSet, pkg *types.Package, files []*ast.File, info *types.Info, prog *ssa.Program, ssapkg *ssa.Package, ghosts []GhostHint) (*events.Package, error) {
 	ctx := &pkgCtx{
-		fset:      fset,
-		pkg:       pkg,
-		prog:      prog,
-		ssapkg:    ssapkg,
-		compLits:  map[*token.File][]posSpan{},
-		funcSpans: map[*ssa.Function]posSpan{},
-		lowered:   map[*ssa.Function]*events.Func{},
-		byObj:     map[*types.Func]*events.Func{},
-		ghosts:    ghosts,
+		fset:       fset,
+		pkg:        pkg,
+		prog:       prog,
+		ssapkg:     ssapkg,
+		compLits:   map[*token.File][]posSpan{},
+		funcSpans:  map[*ssa.Function]posSpan{},
+		varByPos:   map[token.Pos]*types.Var{},
+		lowered:    map[*ssa.Function]*events.Func{},
+		byObj:      map[*types.Func]*events.Func{},
+		freeVarObj: map[*ssa.Function]map[int]*types.Var{},
+		ghosts:     ghosts,
+	}
+	if info != nil {
+		for id, obj := range info.Defs {
+			if v, ok := obj.(*types.Var); ok && id != nil && id.Pos().IsValid() {
+				ctx.varByPos[id.Pos()] = v
+			}
+		}
 	}
 
 	// Collect composite literal spans, function extents, and blank-ident
@@ -403,8 +417,10 @@ type fnLower struct {
 	ef       *events.Func
 	valMap   map[ssa.Value]events.ValID
 	srcText  map[ssa.Value]string
+	valObj   map[ssa.Value]*types.Var
+	varSlot  map[*types.Var]events.ValID
 	litSpans map[*ssa.Alloc]posSpan
-	localVar map[string]events.ValID // local var name -> ValID (for Ghost.Locals)
+	localVar map[string]events.ValID // fallback local var name -> ValID
 }
 
 func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
@@ -414,6 +430,8 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 		ef:       ef,
 		valMap:   map[ssa.Value]events.ValID{},
 		srcText:  map[ssa.Value]string{},
+		valObj:   map[ssa.Value]*types.Var{},
+		varSlot:  map[*types.Var]events.ValID{},
 		litSpans: map[*ssa.Alloc]posSpan{},
 		localVar: map[string]events.ValID{},
 	}
@@ -432,6 +450,10 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 		})
 		ef.Params = append(ef.Params, id)
 		fl.valMap[p] = id
+		if v, ok := p.Object().(*types.Var); ok && v != nil {
+			fl.valObj[p] = v
+			fl.varSlot[v] = id
+		}
 		if p.Name() != "" && p.Name() != "_" {
 			fl.localVar[p.Name()] = id
 		}
@@ -439,19 +461,29 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 
 	// Register free variables (skipping defer$stack bookkeeping).
 	fvIdx := 0
+	fvObjs := ctx.freeVarObj[fn]
 	for _, fv := range fn.FreeVars {
 		if isDeferStackVal(fv) {
 			continue
+		}
+		var obj types.Object
+		if v := fvObjs[fvIdx]; v != nil {
+			obj = v
 		}
 		id := ef.AddVal(events.Val{
 			Kind:       events.ValFreeVar,
 			Name:       fv.Name(),
 			Source:     fv.Name(),
 			Type:       fv.Type(),
+			Obj:        obj,
 			ParamIndex: fvIdx,
 			DefBlock:   -1,
 			DefEvent:   -1,
 		})
+		if v, ok := obj.(*types.Var); ok && v != nil {
+			fl.valObj[fv] = v
+			fl.varSlot[v] = id
+		}
 		fvIdx++
 		ef.FreeVars = append(ef.FreeVars, id)
 		fl.valMap[fv] = id
@@ -464,9 +496,18 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 		return nil
 	}
 
-	// First pass: collect DebugRef source snippets and pre-allocate ValIDs for
-	// all SSA instruction values (so cross-block / Phi uses always resolve).
-	for _, b := range fn.Blocks {
+	// First pass: collect DebugRef source snippets & variable objects, and
+	// pre-allocate ValIDs for all SSA instruction values (so cross-block / Phi
+	// uses always resolve).
+	namedRes := map[string]*types.Var{}
+	if fn.Signature != nil {
+		for r := range fn.Signature.Results().Variables() {
+			if r.Name() != "" && r.Name() != "_" {
+				namedRes[r.Name()] = r
+			}
+		}
+	}
+	for bi, b := range fn.Blocks {
 		for _, in := range b.Instrs {
 			if dr, ok := in.(*ssa.DebugRef); ok {
 				if dr.X != nil && dr.Expr != nil {
@@ -474,15 +515,42 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 						fl.srcText[dr.X] = ctx.exprText(dr.Expr)
 					}
 				}
+				if dr.IsAddr && dr.X != nil {
+					if v, ok := dr.Object().(*types.Var); ok && v != nil {
+						if _, exists := fl.valObj[dr.X]; !exists {
+							fl.valObj[dr.X] = v
+						}
+					}
+				}
 				continue
 			}
 			if fl.isBookkeeping(in) {
 				continue
 			}
+			if bi == 0 {
+				if st, ok := in.(*ssa.Store); ok {
+					if p, ok := st.Val.(*ssa.Parameter); ok {
+						if v, ok := p.Object().(*types.Var); ok && v != nil {
+							fl.valObj[st.Addr] = v
+						}
+					}
+				}
+			}
 			if a, ok := in.(*ssa.Alloc); ok {
 				if a.Comment == "complit" || a.Comment == "slicelit" {
 					if sp, ok := ctx.enclosingCompLit(a.Pos()); ok {
 						fl.litSpans[a] = sp
+					}
+				} else if a.Comment != "" && a.Comment != "varargs" && a.Comment != "new" &&
+					a.Comment != "makeslice" && !strings.HasPrefix(a.Comment, "jump$") {
+					if v := ctx.varByPos[a.Pos()]; v != nil {
+						fl.valObj[a] = v
+					} else if bi == 0 {
+						if r := namedRes[a.Comment]; r != nil {
+							if _, exists := fl.valObj[a]; !exists {
+								fl.valObj[a] = r
+							}
+						}
 					}
 				}
 			}
@@ -508,10 +576,21 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 			}
 		}
 	}
-	// Attach DebugRef source snippets onto pre-allocated vals.
+	// Attach DebugRef source snippets and variable objects onto pre-allocated vals.
 	for v, text := range fl.srcText {
 		if id, ok := fl.valMap[v]; ok && text != "" {
 			ef.Vals[id].Source = text
+		}
+	}
+	for v, obj := range fl.valObj {
+		if id, ok := fl.valMap[v]; ok && obj != nil {
+			ef.Vals[id].Obj = obj
+			// Prefer Alloc/FreeVar address slots over ValParam for varSlot.
+			if _, isParam := v.(*ssa.Parameter); !isParam {
+				fl.varSlot[obj] = id
+			} else if fl.varSlot[obj] == 0 {
+				fl.varSlot[obj] = id
+			}
 		}
 	}
 
@@ -1153,7 +1232,16 @@ func (fl *fnLower) lowerInstr(eb *events.Block, in ssa.Instruction) (events.Even
 			if isDeferStackVal(b) {
 				continue
 			}
-			ops = append(ops, events.Operand{Role: events.RoleBind, Index: bi, Val: fl.useVal(eb, b, pos)})
+			vid := fl.useVal(eb, b, pos)
+			if v, ok := fl.ef.Vals[vid].Obj.(*types.Var); ok && v != nil {
+				m := fl.ctx.freeVarObj[sfn]
+				if m == nil {
+					m = map[int]*types.Var{}
+					fl.ctx.freeVarObj[sfn] = m
+				}
+				m[bi] = v
+			}
+			ops = append(ops, events.Operand{Role: events.RoleBind, Index: bi, Val: vid})
 			bi++
 		}
 		return events.Event{
@@ -1388,6 +1476,640 @@ func (fl *fnLower) lowerCall(eb *events.Block, sub events.SubKind, cc *ssa.CallC
 	return ev
 }
 
+func (fl *fnLower) funcBody() *ast.BlockStmt {
+	switch n := fl.ssaFn.Syntax().(type) {
+	case *ast.FuncDecl:
+		return n.Body
+	case *ast.FuncLit:
+		return n.Body
+	}
+	return nil
+}
+
+// localsAt returns the map of local variable names in lexical scope at pos to
+// their lowered slot ValIDs, respecting block scoping and shadowing.
+func (fl *fnLower) localsAt(pos token.Pos) map[string]events.ValID {
+	locals := map[string]events.ValID{}
+	if fl.ctx.pkg != nil && pos.IsValid() {
+		if sc := fl.ctx.pkg.Scope().Innermost(pos); sc != nil {
+			for cur := sc; cur != nil && cur != fl.ctx.pkg.Scope(); cur = cur.Parent() {
+				for _, name := range cur.Names() {
+					if _, exists := locals[name]; exists {
+						continue
+					}
+					v, ok := cur.Lookup(name).(*types.Var)
+					if !ok || v == nil {
+						continue
+					}
+					if id := fl.varSlot[v]; id != 0 {
+						locals[name] = id
+					}
+				}
+			}
+			if len(locals) > 0 {
+				return locals
+			}
+		}
+	}
+	for name, id := range fl.localVar {
+		locals[name] = id
+	}
+	return locals
+}
+
+// blockReaches reports whether dst is reachable from src in fl.ef's CFG,
+// optionally avoiding stopBlock (-1 means none).
+func (fl *fnLower) blockReaches(src, dst, stopBlock int) bool {
+	if src == dst {
+		return true
+	}
+	seen := make([]bool, len(fl.ef.Blocks))
+	queue := []int{src}
+	seen[src] = true
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, succ := range fl.ef.Blocks[cur].Succs {
+			if succ == stopBlock {
+				continue
+			}
+			if succ == dst {
+				return true
+			}
+			if !seen[succ] {
+				seen[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+	}
+	return false
+}
+
+func unwrapLabeled(s ast.Stmt) ast.Stmt {
+	for {
+		ls, ok := s.(*ast.LabeledStmt)
+		if !ok {
+			return s
+		}
+		s = ls.Stmt
+	}
+}
+
+func isLoopStmt(s ast.Stmt) bool {
+	switch unwrapLabeled(s).(type) {
+	case *ast.ForStmt, *ast.RangeStmt:
+		return true
+	}
+	return false
+}
+
+func isCompoundStmt(s ast.Stmt) bool {
+	switch unwrapLabeled(s).(type) {
+	case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.ForStmt, *ast.RangeStmt, *ast.BlockStmt:
+		return true
+	}
+	return false
+}
+
+func (fl *fnLower) findLoopAST(body *ast.BlockStmt, g GhostHint) ast.Stmt {
+	if body == nil {
+		return nil
+	}
+	var exact, enclosing, following ast.Stmt
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		var lp ast.Stmt
+		switch s := n.(type) {
+		case *ast.ForStmt:
+			lp = s
+		case *ast.RangeStmt:
+			lp = s
+		}
+		if lp != nil {
+			if g.LoopPos.IsValid() && lp.Pos() == g.LoopPos {
+				exact = lp
+				return false
+			}
+			if g.Pos >= lp.Pos() && g.Pos <= lp.End() {
+				enclosing = lp
+			} else if g.Pos < lp.Pos() && (following == nil || lp.Pos() < following.Pos()) {
+				following = lp
+			}
+		}
+		return true
+	})
+	if exact != nil {
+		return exact
+	}
+	if enclosing != nil {
+		return enclosing
+	}
+	return following
+}
+
+func nestedLoopSpans(lp ast.Stmt) []posSpan {
+	var body *ast.BlockStmt
+	switch s := lp.(type) {
+	case *ast.ForStmt:
+		body = s.Body
+	case *ast.RangeStmt:
+		body = s.Body
+	}
+	if body == nil {
+		return nil
+	}
+	var spans []posSpan
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.ForStmt:
+			spans = append(spans, posSpan{s.Pos(), s.End()})
+			return false
+		case *ast.RangeStmt:
+			spans = append(spans, posSpan{s.Pos(), s.End()})
+			return false
+		}
+		return true
+	})
+	return spans
+}
+
+func posInAny(p token.Pos, spans []posSpan) bool {
+	if !p.IsValid() {
+		return false
+	}
+	for _, sp := range spans {
+		if p >= sp.pos && p <= sp.end {
+			return true
+		}
+	}
+	return false
+}
+
+func blockHasEventIn(b *events.Block, from, to token.Pos, exclude []posSpan) (token.Pos, bool) {
+	var best token.Pos
+	for _, e := range b.Events {
+		if e.Kind == events.Phi || e.Kind == events.Ghost || !e.Pos.IsValid() {
+			continue
+		}
+		if e.Pos >= from && e.Pos <= to && !posInAny(e.Pos, exclude) {
+			if !best.IsValid() || e.Pos < best {
+				best = e.Pos
+			}
+		}
+	}
+	return best, best.IsValid()
+}
+
+func (fl *fnLower) findLoopHeader(lp ast.Stmt) (headIdx int, backPreds []int) {
+	nested := nestedLoopSpans(lp)
+	headIdx = -1
+
+	var lpBody *ast.BlockStmt
+	var postSpan posSpan
+	switch s := lp.(type) {
+	case *ast.ForStmt:
+		lpBody = s.Body
+		if s.Post != nil {
+			postSpan = posSpan{s.Post.Pos(), s.Post.End()}
+		}
+		if s.Cond != nil {
+			var bestPos token.Pos
+			for _, b := range fl.ef.Blocks {
+				if b.Comment != "for.loop" {
+					continue
+				}
+				if p, ok := blockHasEventIn(b, s.Cond.Pos(), s.Cond.End(), nested); ok {
+					if headIdx < 0 || p < bestPos {
+						headIdx = b.Index
+						bestPos = p
+					}
+				}
+			}
+			// Constant condition (e.g. `for ; true;`) may have no positioned events in for.loop.
+			if headIdx < 0 && lpBody != nil {
+				for _, b := range fl.ef.Blocks {
+					if b.Comment != "for.loop" {
+						continue
+					}
+					for _, succ := range b.Succs {
+						sb := fl.ef.Blocks[succ]
+						if sb.Comment == "for.body" {
+							if _, ok := blockHasEventIn(sb, lpBody.Lbrace, lpBody.Rbrace, nested); ok {
+								headIdx = b.Index
+								break
+							}
+						}
+					}
+					if headIdx >= 0 {
+						break
+					}
+				}
+			}
+		} else if lpBody != nil {
+			var bestPos token.Pos
+			for _, b := range fl.ef.Blocks {
+				if b.Comment != "for.body" {
+					continue
+				}
+				if p, ok := blockHasEventIn(b, lpBody.Lbrace, lpBody.Rbrace, nested); ok {
+					if headIdx < 0 || p < bestPos {
+						headIdx = b.Index
+						bestPos = p
+					}
+				}
+			}
+			// Empty infinite loop `for {}`: match for.body with self-loop or pred in [s.Pos(), s.Body.Rbrace].
+			if headIdx < 0 {
+				for _, b := range fl.ef.Blocks {
+					if b.Comment != "for.body" {
+						continue
+					}
+					for _, succ := range b.Succs {
+						if succ == b.Index {
+							headIdx = b.Index
+							break
+						}
+					}
+					if headIdx >= 0 {
+						break
+					}
+				}
+			}
+		}
+	case *ast.RangeStmt:
+		lpBody = s.Body
+		var bestPos token.Pos
+		for _, b := range fl.ef.Blocks {
+			if !strings.HasSuffix(b.Comment, ".loop") {
+				continue
+			}
+			if p, ok := blockHasEventIn(b, s.Pos(), s.Body.Lbrace, nested); ok {
+				if headIdx < 0 || p < bestPos {
+					headIdx = b.Index
+					bestPos = p
+				}
+			}
+		}
+		if headIdx < 0 && lpBody != nil {
+			for _, b := range fl.ef.Blocks {
+				if !strings.HasSuffix(b.Comment, ".loop") {
+					continue
+				}
+				for _, succ := range b.Succs {
+					sb := fl.ef.Blocks[succ]
+					if strings.HasSuffix(sb.Comment, ".body") {
+						if p, ok := blockHasEventIn(sb, lpBody.Lbrace, lpBody.Rbrace, nested); ok {
+							if headIdx < 0 || p < bestPos {
+								headIdx = b.Index
+								bestPos = p
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if headIdx < 0 {
+		return -1, nil
+	}
+
+	// Determine which predecessors of headIdx are loop back-edges.
+	doneIdx := -1
+	hb := fl.ef.Blocks[headIdx]
+	for _, succ := range hb.Succs {
+		if strings.HasSuffix(fl.ef.Blocks[succ].Comment, ".done") {
+			doneIdx = succ
+			break
+		}
+	}
+	for _, pred := range hb.Preds {
+		pb := fl.ef.Blocks[pred]
+		isBack := false
+		if lpBody != nil {
+			if _, ok := blockHasEventIn(pb, lpBody.Lbrace, lpBody.Rbrace, nil); ok {
+				isBack = true
+			}
+		}
+		if !isBack && postSpan.pos.IsValid() {
+			if _, ok := blockHasEventIn(pb, postSpan.pos, postSpan.end, nil); ok {
+				isBack = true
+			}
+		}
+		if !isBack && (pb.Comment == "for.post" || strings.HasSuffix(pb.Comment, ".body") || pred >= headIdx) {
+			if fl.blockReaches(headIdx, pred, doneIdx) {
+				isBack = true
+			}
+		}
+		if isBack {
+			backPreds = append(backPreds, pred)
+		}
+	}
+	return headIdx, backPreds
+}
+
+type stmtListContext struct {
+	parent   ast.Node // *ast.IfStmt, *ast.CaseClause, *ast.CommClause, *ast.BlockStmt, etc.
+	isElse   bool
+	stmts    []ast.Stmt
+	listFrom token.Pos
+	listTo   token.Pos
+}
+
+func findEnclosingStmtList(body *ast.BlockStmt, pos token.Pos) (stmtListContext, bool) {
+	if body == nil || pos < body.Lbrace || pos > body.Rbrace {
+		return stmtListContext{}, false
+	}
+	best := stmtListContext{parent: body, stmts: body.List, listFrom: body.Lbrace, listTo: body.Rbrace}
+	var walk func(n ast.Node, parent ast.Node, isElse bool)
+	walk = func(n ast.Node, parent ast.Node, isElse bool) {
+		if n == nil || pos < n.Pos() || pos > n.End() {
+			return
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return
+		}
+		switch s := n.(type) {
+		case *ast.BlockStmt:
+			if pos >= s.Lbrace && pos <= s.Rbrace {
+				p := parent
+				if p == nil {
+					p = s
+				}
+				best = stmtListContext{parent: p, isElse: isElse, stmts: s.List, listFrom: s.Lbrace, listTo: s.Rbrace}
+				for _, st := range s.List {
+					walk(st, nil, false)
+				}
+			}
+		case *ast.IfStmt:
+			walk(s.Init, nil, false)
+			walk(s.Body, s, false)
+			if s.Else != nil {
+				walk(s.Else, s, true)
+			}
+		case *ast.ForStmt:
+			walk(s.Init, nil, false)
+			walk(s.Post, nil, false)
+			walk(s.Body, s, false)
+		case *ast.RangeStmt:
+			walk(s.Body, s, false)
+		case *ast.LabeledStmt:
+			walk(s.Stmt, parent, isElse)
+		case *ast.SwitchStmt:
+			walk(s.Init, nil, false)
+			if s.Body != nil {
+				for i, st := range s.Body.List {
+					cc := st.(*ast.CaseClause)
+					end := s.Body.Rbrace
+					if i+1 < len(s.Body.List) {
+						end = s.Body.List[i+1].Pos()
+					}
+					if pos >= cc.Colon && pos <= end {
+						best = stmtListContext{parent: cc, stmts: cc.Body, listFrom: cc.Colon, listTo: end}
+						for _, bs := range cc.Body {
+							walk(bs, nil, false)
+						}
+					}
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			walk(s.Init, nil, false)
+			if s.Body != nil {
+				for i, st := range s.Body.List {
+					cc := st.(*ast.CaseClause)
+					end := s.Body.Rbrace
+					if i+1 < len(s.Body.List) {
+						end = s.Body.List[i+1].Pos()
+					}
+					if pos >= cc.Colon && pos <= end {
+						best = stmtListContext{parent: cc, stmts: cc.Body, listFrom: cc.Colon, listTo: end}
+						for _, bs := range cc.Body {
+							walk(bs, nil, false)
+						}
+					}
+				}
+			}
+		case *ast.SelectStmt:
+			if s.Body != nil {
+				for i, st := range s.Body.List {
+					cc := st.(*ast.CommClause)
+					end := s.Body.Rbrace
+					if i+1 < len(s.Body.List) {
+						end = s.Body.List[i+1].Pos()
+					}
+					if pos >= cc.Colon && pos <= end {
+						best = stmtListContext{parent: cc, stmts: cc.Body, listFrom: cc.Colon, listTo: end}
+						for _, bs := range cc.Body {
+							walk(bs, nil, false)
+						}
+					}
+				}
+			}
+		}
+	}
+	walk(body, body, false)
+	return best, true
+}
+
+func (fl *fnLower) earliestEventIn(from, to token.Pos) (blockIdx, evIdx int, found bool) {
+	blockIdx, evIdx = -1, -1
+	var bestPos token.Pos
+	for _, b := range fl.ef.Blocks {
+		for ei, e := range b.Events {
+			if e.Kind == events.Phi || e.Kind == events.Ghost || !e.Pos.IsValid() {
+				continue
+			}
+			if e.Pos >= from && e.Pos <= to {
+				if !found || e.Pos < bestPos || (e.Pos == bestPos && b.Index < blockIdx) {
+					blockIdx = b.Index
+					evIdx = ei
+					bestPos = e.Pos
+					found = true
+				}
+				break
+			}
+		}
+	}
+	return blockIdx, evIdx, found
+}
+
+func (fl *fnLower) latestEventIn(from, to token.Pos) (blockIdx, evIdx int, found bool) {
+	blockIdx, evIdx = -1, -1
+	var bestPos token.Pos
+	for _, b := range fl.ef.Blocks {
+		for ei, e := range b.Events {
+			if e.Kind == events.Phi || e.Kind == events.Ghost || !e.Pos.IsValid() {
+				continue
+			}
+			if e.Pos >= from && e.Pos <= to {
+				if !found || e.Pos > bestPos || (e.Pos == bestPos && (b.Index > blockIdx || (b.Index == blockIdx && ei > evIdx))) {
+					blockIdx = b.Index
+					evIdx = ei
+					bestPos = e.Pos
+					found = true
+				}
+			}
+		}
+	}
+	return blockIdx, evIdx, found
+}
+
+// findCompoundDoneBlock finds the merge (.done) block immediately following a
+// compound statement s (if/switch/typeswitch/select/for/range).
+func (fl *fnLower) findCompoundDoneBlock(s ast.Stmt) int {
+	wantSuffix := ""
+	switch unwrapLabeled(s).(type) {
+	case *ast.IfStmt:
+		wantSuffix = "if.done"
+	case *ast.SwitchStmt:
+		wantSuffix = "switch.done"
+	case *ast.TypeSwitchStmt:
+		wantSuffix = "typeswitch.done"
+	case *ast.SelectStmt:
+		wantSuffix = "select.done"
+	case *ast.ForStmt:
+		wantSuffix = "for.done"
+	case *ast.RangeStmt:
+		wantSuffix = ".done"
+	default:
+		return -1
+	}
+	inStmt := make([]bool, len(fl.ef.Blocks))
+	maxBlock := -1
+	for _, b := range fl.ef.Blocks {
+		if _, ok := blockHasEventIn(b, s.Pos(), s.End(), nil); ok {
+			inStmt[b.Index] = true
+			if b.Index > maxBlock {
+				maxBlock = b.Index
+			}
+		}
+	}
+	// Look for a matching .done block that is a direct successor of any block
+	// inside s (preferring the lowest-index .done block after s's blocks, or
+	// the outermost .done block targeting outside s).
+	best := -1
+	for _, b := range fl.ef.Blocks {
+		if !strings.HasSuffix(b.Comment, wantSuffix) {
+			continue
+		}
+		// Must not itself be an inner .done block whose events belong strictly inside s.
+		if _, inside := blockHasEventIn(b, s.Pos(), s.End(), nil); inside {
+			continue
+		}
+		for _, pred := range b.Preds {
+			if inStmt[pred] {
+				if best < 0 || b.Index < best {
+					best = b.Index
+				}
+				break
+			}
+		}
+	}
+	return best
+}
+
+// splitForElidedIf splits block bi right after event ei (whose Result is the
+// bool condition of an empty `if cond {}` elided by go/ssa) to synthesize a
+// branch block containing ev.
+func (fl *fnLower) splitForElidedIf(bi, ei int, isElse bool, ev events.Event) bool {
+	b := fl.ef.Blocks[bi]
+	if ei < 0 || ei >= len(b.Events) {
+		return false
+	}
+	condVal := b.Events[ei].Result
+	if condVal == 0 {
+		return false
+	}
+	cv := fl.ef.ValOf(condVal)
+	if cv == nil || cv.Type == nil {
+		return false
+	}
+	basic, ok := cv.Type.Underlying().(*types.Basic)
+	if !ok || basic.Info()&types.IsBoolean == 0 {
+		return false
+	}
+
+	thenIdx := len(fl.ef.Blocks)
+	contIdx := thenIdx + 1
+	branchComment := "if.then"
+	if isElse {
+		branchComment = "if.else"
+	}
+	branchBlk := &events.Block{
+		Index:   thenIdx,
+		Comment: branchComment,
+		Preds:   []int{bi},
+		Succs:   []int{contIdx},
+		Events: []events.Event{
+			ev,
+			{Kind: events.Jump, TargetBlock: contIdx},
+		},
+	}
+	tail := append([]events.Event(nil), b.Events[ei+1:]...)
+	oldSuccs := append([]int(nil), b.Succs...)
+	contBlk := &events.Block{
+		Index:   contIdx,
+		Comment: "if.done",
+		Preds:   []int{bi, thenIdx},
+		Succs:   oldSuccs,
+		Events:  tail,
+	}
+	fl.ef.Blocks = append(fl.ef.Blocks, branchBlk, contBlk)
+
+	// Re-point Val.DefBlock/DefEvent for moved tail events.
+	for ti, tev := range contBlk.Events {
+		if tev.Result != 0 {
+			fl.ef.Vals[tev.Result].DefBlock = contIdx
+			fl.ef.Vals[tev.Result].DefEvent = ti
+		}
+	}
+	// Update old successors' Preds and PhiEdges from bi to contIdx.
+	for _, succIdx := range oldSuccs {
+		sb := fl.ef.Blocks[succIdx]
+		for pi, p := range sb.Preds {
+			if p == bi {
+				sb.Preds[pi] = contIdx
+			}
+		}
+		for sei := range sb.Events {
+			if sb.Events[sei].Kind == events.Phi {
+				for pei := range sb.Events[sei].PhiEdges {
+					if sb.Events[sei].PhiEdges[pei].Pred == bi {
+						sb.Events[sei].PhiEdges[pei].Pred = contIdx
+					}
+				}
+			}
+		}
+	}
+
+	// Truncate b and append the synthesized If terminator.
+	trueBlk, falseBlk := thenIdx, contIdx
+	if isElse {
+		trueBlk, falseBlk = contIdx, thenIdx
+	}
+	ifEv := events.Event{
+		Kind:       events.If,
+		Ops:        []events.Operand{{Role: events.RoleCond, Val: condVal}},
+		TrueBlock:  trueBlk,
+		FalseBlock: falseBlk,
+		Pos:        b.Events[ei].Pos,
+	}
+	b.Events = append(b.Events[:ei+1:ei+1], ifEv)
+	b.Succs = []int{trueBlk, falseBlk}
+	return true
+}
+
 // placeGhosts inserts Ghost events for body directives belonging to fl.ef.
 func (fl *fnLower) placeGhosts() {
 	if len(fl.ctx.ghosts) == 0 || !fl.ef.Pos.IsValid() || !fl.ef.End.IsValid() || len(fl.ef.Blocks) == 0 {
@@ -1428,10 +2150,20 @@ func (fl *fnLower) placeGhosts() {
 		return 0
 	})
 
+	body := fl.funcBody()
+
+	insertAtBlockStart := func(b *events.Block, ev events.Event) {
+		at := 0
+		for at < len(b.Events) && (b.Events[at].Kind == events.Phi || b.Events[at].Kind == events.Ghost) {
+			at++
+		}
+		fl.insertEventAt(b, at, ev)
+	}
+
 	for _, g := range mine {
-		locals := map[string]events.ValID{}
-		for name, id := range fl.localVar {
-			locals[name] = id
+		scopePos := g.ScopePos
+		if !scopePos.IsValid() {
+			scopePos = g.Pos
 		}
 		ev := events.Event{
 			Kind: events.Ghost,
@@ -1439,16 +2171,25 @@ func (fl *fnLower) placeGhosts() {
 			Ghost: &events.GhostData{
 				Verb:   g.Verb,
 				Text:   g.Text,
+				Assume: g.Assume,
+				IsLoop: g.IsLoop,
 				Pos:    g.Pos,
-				Locals: locals,
+				Locals: fl.localsAt(scopePos),
 			},
 		}
 
-		// Find the best block and insertion index by position.
-		bestBlock, bestIdx := -1, -1
-		var bestPos token.Pos
+		// Case 1: Loop invariant -> place at the start of the loop's header block.
 		if g.IsLoop {
-			// Prefer a loop header block whose events fall in [g.Pos, g.EndPos].
+			if lp := fl.findLoopAST(body, g); lp != nil {
+				if headIdx, backPreds := fl.findLoopHeader(lp); headIdx >= 0 {
+					ev.Ghost.LoopBackPreds = backPreds
+					insertAtBlockStart(fl.ef.Blocks[headIdx], ev)
+					continue
+				}
+			}
+			// Fallback without AST: match by comment and position span.
+			bestBlock := -1
+			var bestPos token.Pos
 			for _, b := range fl.ef.Blocks {
 				if !strings.Contains(b.Comment, "loop") {
 					continue
@@ -1464,17 +2205,101 @@ func (fl *fnLower) placeGhosts() {
 				}
 			}
 			if bestBlock >= 0 {
-				b := fl.ef.Blocks[bestBlock]
-				at := 0
-				for at < len(b.Events) && b.Events[at].Kind == events.Phi {
-					at++
-				}
-				fl.insertEventAt(b, at, ev)
+				insertAtBlockStart(fl.ef.Blocks[bestBlock], ev)
 				continue
 			}
 		}
 
-		// Straight-line placement: earliest event at or after g.Pos.
+		// Case 2: Straight-line body directive -> place using enclosing AST statement list.
+		if ctx, ok := findEnclosingStmtList(body, g.Pos); ok {
+			var prevStmt, nextStmt ast.Stmt
+			for _, st := range ctx.stmts {
+				if st.End() <= g.Pos {
+					prevStmt = st
+				} else if st.Pos() >= g.Pos && nextStmt == nil {
+					nextStmt = st
+				}
+			}
+
+			if nextStmt != nil {
+				if bi, ei, ok := fl.earliestEventIn(nextStmt.Pos(), nextStmt.End()); ok {
+					b := fl.ef.Blocks[bi]
+					// If nextStmt is a loop and its earliest event is already inside the
+					// loop header block, place the directive before entering the loop.
+					if isLoopStmt(nextStmt) && (strings.HasSuffix(b.Comment, ".loop") || b.Comment == "for.body") {
+						if headIdx, backPreds := fl.findLoopHeader(unwrapLabeled(nextStmt)); headIdx == bi {
+							for _, pred := range b.Preds {
+								if !slices.Contains(backPreds, pred) {
+									fl.insertBeforeTerminator(fl.ef.Blocks[pred], ev)
+									bi = -1
+									break
+								}
+							}
+							if bi < 0 {
+								continue
+							}
+						}
+					}
+					for ei < len(b.Events) && b.Events[ei].Kind == events.Phi {
+						ei++
+					}
+					fl.insertEventAt(b, ei, ev)
+					continue
+				}
+			}
+
+			if prevStmt != nil {
+				if isCompoundStmt(prevStmt) {
+					if doneIdx := fl.findCompoundDoneBlock(prevStmt); doneIdx >= 0 {
+						insertAtBlockStart(fl.ef.Blocks[doneIdx], ev)
+						continue
+					}
+				}
+				if bi, ei, ok := fl.latestEventIn(prevStmt.Pos(), prevStmt.End()); ok {
+					b := fl.ef.Blocks[bi]
+					// Place right after prevStmt's last event (or before terminator if ei is terminator).
+					if ei >= len(b.Events)-1 && b.Events[len(b.Events)-1].Kind.IsTerminator() {
+						fl.insertBeforeTerminator(b, ev)
+					} else {
+						at := ei + 1
+						for at < len(b.Events) && b.Events[at].Kind == events.Ghost {
+							at++
+						}
+						fl.insertEventAt(b, at, ev)
+					}
+					continue
+				}
+			}
+
+			// Empty statement list (e.g. `if cond { //pact:assert ... }` or empty func body).
+			if len(ctx.stmts) == 0 {
+				if ifs, ok := ctx.parent.(*ast.IfStmt); ok {
+					if bi, ei, ok := fl.latestEventIn(ifs.Pos(), ifs.Body.Lbrace); ok {
+						b := fl.ef.Blocks[bi]
+						if n := len(b.Events); n > 0 && b.Events[n-1].Kind == events.If {
+							if !ctx.isElse {
+								insertAtBlockStart(fl.ef.Blocks[b.Events[n-1].TrueBlock], ev)
+								continue
+							}
+							fb := fl.ef.Blocks[b.Events[n-1].FalseBlock]
+							if fb.Comment == "if.else" {
+								insertAtBlockStart(fb, ev)
+								continue
+							}
+						} else if fl.splitForElidedIf(bi, ei, ctx.isElse, ev) {
+							continue
+						}
+					}
+				} else if ctx.parent == body {
+					fl.insertBeforeTerminator(fl.ef.Blocks[0], ev)
+					continue
+				}
+			}
+		}
+
+		// Fallback: earliest event at or after g.Pos.
+		bestBlock, bestIdx := -1, -1
+		var bestPos token.Pos
 		for _, b := range fl.ef.Blocks {
 			for ei, e := range b.Events {
 				if e.Kind == events.Phi || e.Kind == events.Ghost {
@@ -1499,7 +2324,7 @@ func (fl *fnLower) placeGhosts() {
 			continue
 		}
 
-		// Fallback: after the latest preceding event (before its block's terminator).
+		// Last fallback: after the latest preceding event (before its block's terminator).
 		var prevPos token.Pos
 		for _, b := range fl.ef.Blocks {
 			for _, e := range b.Events {

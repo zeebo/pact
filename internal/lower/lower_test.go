@@ -517,6 +517,147 @@ func f(n int) int {
 	}
 }
 
+func TestGhostPlacementComplex(t *testing.T) {
+	src := `package p
+
+func complex(n int, s []int) int {
+	x := n
+	if n > 0 {
+		x++
+		//pact:assert end_of_then
+	}
+	if n < 0 {
+		//pact:assert empty_then
+	}
+	//pact:assume before_cond_loop
+	for x > 0 {
+		x--
+	}
+	//pact:invariant outer_inv
+	for i := 0; i < len(s); i++ {
+		//pact:invariant inner_inv
+		for j := 0; j < i; j++ {
+			x += s[j]
+		}
+	}
+	//pact:invariant range_inv
+	for _, v := range s {
+		x += v
+	}
+	//pact:invariant inf_inv
+	for {
+		if x <= 0 {
+			break
+		}
+		x--
+	}
+	{
+		x := 99
+		//pact:assert inner_x
+		_ = x
+	}
+	//pact:assert outer_x
+	return x
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Collect loops by line to populate LoopPos/ScopePos/EndPos like check does.
+	loopByLine := map[int]ast.Stmt{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.ForStmt:
+			loopByLine[fset.Position(s.Pos()).Line] = s
+		case *ast.RangeStmt:
+			loopByLine[fset.Position(s.Pos()).Line] = s
+		}
+		return true
+	})
+	var ghosts []lower.GhostHint
+	for _, g := range file.Comments {
+		for _, c := range g.List {
+			if rest, ok := strings.CutPrefix(c.Text, "//pact:"); ok {
+				verb, text, _ := strings.Cut(rest, " ")
+				h := lower.GhostHint{
+					Pos:    c.Pos(),
+					Verb:   verb,
+					Text:   text,
+					IsLoop: verb == "invariant",
+				}
+				if h.IsLoop {
+					ln := fset.Position(c.Pos()).Line
+					if lp := loopByLine[ln+1]; lp != nil {
+						h.LoopPos = lp.Pos()
+						h.EndPos = lp.End()
+						h.ScopePos = lp.Pos()
+						if fs, ok := lp.(*ast.ForStmt); ok && fs.Body != nil {
+							h.ScopePos = fs.Body.Lbrace
+						}
+					}
+				}
+				ghosts = append(ghosts, h)
+			}
+		}
+	}
+
+	epkg := lowerSource(t, src, ghosts)
+	f := findFunc(t, epkg, "complex")
+
+	type placed struct {
+		block *events.Block
+		gd    *events.GhostData
+	}
+	byText := map[string]placed{}
+	for _, b := range f.Blocks {
+		for _, ev := range b.Events {
+			if ev.Kind == events.Ghost && ev.Ghost != nil {
+				byText[ev.Ghost.Text] = placed{b, ev.Ghost}
+			}
+		}
+	}
+
+	wantTexts := []string{
+		"end_of_then", "empty_then", "before_cond_loop",
+		"outer_inv", "inner_inv", "range_inv", "inf_inv",
+		"inner_x", "outer_x",
+	}
+	for _, wt := range wantTexts {
+		if _, ok := byText[wt]; !ok {
+			t.Fatalf("missing ghost %q\n%s", wt, events.FormatFunc(f, epkg.Fset))
+		}
+	}
+
+	if got := byText["end_of_then"].block.Comment; got != "if.then" {
+		t.Errorf("end_of_then placed in %q, want if.then\n%s", got, events.FormatFunc(f, epkg.Fset))
+	}
+	if got := byText["empty_then"].block.Comment; got != "if.then" {
+		t.Errorf("empty_then placed in %q, want if.then\n%s", got, events.FormatFunc(f, epkg.Fset))
+	}
+	if got := byText["before_cond_loop"].block.Comment; strings.Contains(got, "for.loop") {
+		t.Errorf("before_cond_loop placed inside loop header %q, want pre-loop block\n%s", got, events.FormatFunc(f, epkg.Fset))
+	}
+	if p := byText["outer_inv"]; p.block.Comment != "for.loop" || len(p.gd.LoopBackPreds) == 0 || p.gd.Locals["i"] == 0 {
+		t.Errorf("outer_inv: block=%q backPreds=%v locals[i]=%v", p.block.Comment, p.gd.LoopBackPreds, p.gd.Locals["i"])
+	}
+	if p := byText["inner_inv"]; p.block.Comment != "for.loop" || p.block.Index == byText["outer_inv"].block.Index || p.gd.Locals["j"] == 0 {
+		t.Errorf("inner_inv: block=%d(%q) outer=%d locals[j]=%v", p.block.Index, p.block.Comment, byText["outer_inv"].block.Index, p.gd.Locals["j"])
+	}
+	if p := byText["range_inv"]; !strings.HasSuffix(p.block.Comment, ".loop") || len(p.gd.LoopBackPreds) == 0 {
+		t.Errorf("range_inv: block=%q backPreds=%v", p.block.Comment, p.gd.LoopBackPreds)
+	}
+	if p := byText["inf_inv"]; p.block.Comment != "for.body" || len(p.gd.LoopBackPreds) == 0 {
+		t.Errorf("inf_inv: block=%q backPreds=%v", p.block.Comment, p.gd.LoopBackPreds)
+	}
+	innerX := byText["inner_x"].gd.Locals["x"]
+	outerX := byText["outer_x"].gd.Locals["x"]
+	if innerX == 0 || outerX == 0 || innerX == outerX {
+		t.Errorf("shadowed x not distinguished: inner_x=%v outer_x=%v", innerX, outerX)
+	}
+}
+
 func testCorpus(t *testing.T, dir string, patterns ...string) {
 	t.Helper()
 	exe, err := os.Executable()

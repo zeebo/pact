@@ -560,10 +560,13 @@ type SelectCase struct {
 // GhostData holds a body directive placed in the event stream without
 // interpreting its meaning.
 type GhostData struct {
-	Verb   string
-	Text   string
-	Pos    token.Pos
-	Locals map[string]ValID // local variable names in scope -> their ValID
+	Verb          string
+	Text          string
+	Assume        bool
+	IsLoop        bool
+	Pos           token.Pos
+	LoopBackPreds []int            // predecessor block indices that are loop back-edges (when IsLoop)
+	Locals        map[string]ValID // local variable names in lexical scope -> their slot ValID
 }
 
 // Event is one lowered operation in a basic block.
