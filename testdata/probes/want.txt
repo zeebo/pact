@@ -1,0 +1,121 @@
+# Verdicts that have to change, relative to baseline-a7d7642.txt.
+# Same format as want.txt. Run with:
+#   WANT=S/want-a7d7642.txt BASE=S/baseline-a7d7642.txt S/check-fixes.sh VETTOOL
+# Runnable versions of 1-4 are in repro4/ (check.sh VETTOOL).
+
+# 1. recv-addr: a pointer-receiver method on a field held by value (or on an
+# element of an array or of a confined slice) takes its address. Under write
+# access nothing checks where that pointer goes. Explicit &x.f is always
+# reported; confined pointer fields get all of these right (v81 b05 b06, v85).
+# the method keeps or returns its receiver
+recv-addr       REPORTED  v67/a.go b05
+recv-addr       REPORTED  v67/a.go b06
+recv-addr       REPORTED  v67/a.go b07
+recv-addr       REPORTED  v67/a.go b08
+recv-addr       REPORTED  v67/a.go b09
+recv-addr       REPORTED  v68/a.go b01
+recv-addr       REPORTED  v68/a.go b02
+recv-addr       REPORTED  v68/a.go b03
+recv-addr       REPORTED  v68/a.go b04
+recv-addr       REPORTED  v68/a.go b05
+recv-addr       REPORTED  v68/a.go b06
+recv-addr       REPORTED  v68/a.go b07
+recv-addr       REPORTED  v68/a.go b13
+recv-addr       REPORTED  v68/a.go b16
+recv-addr       REPORTED  v68/a.go b20
+recv-addr       REPORTED  v68/a.go b23
+recv-addr       REPORTED  v81/a.go b01
+recv-addr       REPORTED  v81/a.go b03
+recv-addr       REPORTED  v81/a.go b07
+recv-addr       REPORTED  v81/a.go b08
+recv-addr       REPORTED  v86/a.go b01
+recv-addr       REPORTED  v86/a.go b02
+recv-addr       REPORTED  v86/a.go b03
+recv-addr       REPORTED  v86/a.go b06
+recv-addr       REPORTED  v86/a.go b08
+# a method value holds the pointer
+recv-addr       REPORTED  v67/a.go b10
+recv-addr       REPORTED  v67/a.go b11
+recv-addr       REPORTED  v68/a.go b08
+recv-addr       REPORTED  v68/a.go b09
+recv-addr       REPORTED  v68/a.go b10
+recv-addr       REPORTED  v68/a.go b17
+recv-addr       REPORTED  v68/a.go b21
+recv-addr       REPORTED  v81/a.go b02
+recv-addr       REPORTED  v81/a.go b04
+recv-addr       REPORTED  v86/a.go b07
+# go, and defer registered before the unlock: the call runs without the lock
+recv-addr       REPORTED  v68/a.go b11
+recv-addr       REPORTED  v68/a.go b12
+recv-addr       REPORTED  v82/a.go b09
+recv-addr       REPORTED  v82/a.go b10
+recv-addr       REPORTED  v83/a.go d03
+recv-addr       REPORTED  v83/a.go d04
+recv-addr       REPORTED  v83/a.go d05
+
+# 2. methodexpr: a method expression of a promoted method, kept as a value.
+# The call form (*T).M(x) is checked like x.M(); the value form checks nothing
+# on the embedded path.
+# an embedded lock with rules
+methodexpr      REPORTED  v59/a.go b01
+methodexpr      REPORTED  v59/a.go b04
+methodexpr      REPORTED  v59/a.go b06
+methodexpr      REPORTED  v77/a.go b08
+# a method promoted through an owned struct, called with no access
+methodexpr      REPORTED  v69/a.go b01
+methodexpr      REPORTED  v69/a.go b02
+methodexpr      REPORTED  v69/a.go b03
+methodexpr      REPORTED  v69/a.go b04
+
+# 3. assert-types: the checks on x.(I) go through types that appear by name or
+# as the type of an expression. They miss an unnamed struct that embeds a
+# strict type, and an instance of a generic strict type made only in generic code.
+assert-types    REPORTED  v71/a.go u01
+assert-types    REPORTED  v71/a.go u02
+assert-types    REPORTED  v71/a.go u03
+assert-types    REPORTED  v71/a.go u04
+assert-types    REPORTED  v71/a.go u05
+assert-types    REPORTED  v71/a.go u06
+assert-types    REPORTED  v87/a.go t02
+assert-types    REPORTED  v70/a.go t01 | v70q/q.go Get1
+assert-types    REPORTED  v70/a.go t02 | v70q/q.go Get2
+
+# 4. conv-list: an unexported strict type reaches an interface in its own
+# package in a way the list of conversions doesn't have, so the importer's
+# assertion finds nothing.
+# through a type parameter
+conv-list       REPORTED  v62/a.go t01 | v62q/q.go Get1
+conv-list       REPORTED  v62/a.go t12 | v62q/q.go Get12
+conv-list       REPORTED  v70/a.go t04 | v70q/q.go Get4
+conv-list       REPORTED  v70/a.go t05 | v70q/q.go Get5
+conv-list       REPORTED  v70/a.go t06 | v70q/q.go Get6
+conv-list       REPORTED  v70/a.go t07 | v70q/q.go Get7
+conv-list       REPORTED  v70/a.go t08 | v70q/q.go Get8
+# two-value return, assignment, call argument and var; range; comma-ok
+conv-list       REPORTED  v79/a.go t01 | v79q/q.go Get1
+conv-list       REPORTED  v79/a.go t02 | v79q/q.go Get2
+conv-list       REPORTED  v79/a.go t03 | v79q/q.go Set3
+conv-list       REPORTED  v79/a.go t04 | v79q/q.go Get4
+conv-list       REPORTED  v79/a.go t06 | v79q/q.go Get6
+conv-list       REPORTED  v79/a.go t07 | v79q/q.go Get7
+# a type declared in a function with the name of an exported package-level type
+conv-list       REPORTED  v80/a.go t01 | v80q/q.go Get1
+
+# optional: correct code that a7d7642 started to reject
+# maps.Copy out of a confined map (the prelude dropped "never store(src)")
+?fp-maps-copy   accepted  v84/a.go ok1
+?fp-maps-copy   accepted  v84/a.go ok8
+?fp-maps-copy   accepted  v84/a.go ok9
+# the receiver as a key of a map that stays local now counts as a store
+?fp-local-key   accepted  v72/a.go ok1
+
+# optional: carried over from want-0ce8742.txt
+?fp-generic-read accepted v31/a.go g01
+?fp-generic-read accepted v31/a.go g04
+?alias-arg      REPORTED  v56/a.go t01
+?alias-arg      REPORTED  v56/a.go t02
+?alias-arg      REPORTED  v56/a.go t07
+
+# Expect one change that is not listed: v68/a.go ok3 passes a method value to
+# a function that only calls it. Rejecting it is fine if the rule is "no
+# method values with an implicit address".

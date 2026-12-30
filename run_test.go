@@ -19,7 +19,7 @@ func TestVet(t *testing.T) {
 	all, _ := filepath.Glob("testdata/*")
 	for _, d := range all {
 		switch filepath.Base(d) {
-		case "wsuser", "wscheck", "contracts":
+		case "wsuser", "wscheck", "contracts", "probes":
 		default:
 			dirs = append(dirs, "./"+d)
 		}
