@@ -2,11 +2,13 @@ package check
 
 import (
 	"fmt"
-	"go/ast"
+	"go/token"
 	"go/types"
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/zeebo/pact/internal/events"
 )
 
 // A tok is a token applied to particular values.
@@ -66,15 +68,32 @@ func (h hold) show(describe func(term) string) string {
 	return showAtom(h.guard[0], describe)
 }
 
+type deferSite struct {
+	evFn  *events.Func
+	evBlk int
+	evIdx int
+}
+
 // A deferred call, with its arguments already evaluated.
 type deferred struct {
-	call     *ast.CallExpr
+	evFn     *events.Func
+	evBlk    int
+	evIdx    int
+	evPos    token.Pos
 	args     string // terms, joined by \x00
 	when     Atom   // if set, registered exactly on the paths where this is true
 	may      bool   // registered on some unknown set of paths
 	multi    bool
 	noRec    bool // function value evaluated at defer is known not to call recover()
 	nonNilFn bool // indirect function value evaluated at defer is known != nil
+}
+
+func (d deferred) site() deferSite {
+	return deferSite{d.evFn, d.evBlk, d.evIdx}
+}
+
+func (d deferred) pos() token.Pos {
+	return d.evPos
 }
 
 const confinedLostTok = "‹confined›" // unmatchable sentinel when a tether's guard loses its identity
@@ -336,10 +355,17 @@ func (s *state) find(t tok) (tok, bool) {
 	return t, false
 }
 
+func varKey(v *types.Var) string {
+	if strings.HasPrefix(v.Name(), "‹") {
+		return strings.TrimPrefix(v.Name(), "‹")
+	}
+	return fmt.Sprint(v.Pos())
+}
+
 func (s *state) key() string {
 	var b strings.Builder
 	for _, v := range slices.SortedFunc(maps.Keys(s.env), byPos) {
-		fmt.Fprint(&b, v.Pos(), s.env[v], ";")
+		fmt.Fprint(&b, varKey(v), "=", s.env[v], ";")
 	}
 	for _, t := range sortedKeys(s.toks, func(t tok) string { return t.name + t.args }) {
 		fmt.Fprint(&b, t, s.toks[t], ";")
@@ -349,7 +375,7 @@ func (s *state) key() string {
 	}
 	for _, d := range s.defers {
 		for _, x := range d {
-			fmt.Fprint(&b, x.call.Pos(), x.args, x.when, x.may, x.multi, x.noRec, x.nonNilFn, ",")
+			fmt.Fprint(&b, x.pos(), x.args, x.when, x.may, x.multi, x.noRec, x.nonNilFn, ",")
 		}
 		fmt.Fprint(&b, "|")
 	}
@@ -581,7 +607,7 @@ func (j *joiner) join(in []*state) *state {
 		}
 		id, ok := groups[tuple]
 		if !ok {
-			id = fmt.Sprintf("%s%d%s", prefix, v.Pos(), idClose)
+			id = fmt.Sprintf("%s%s%s", prefix, varKey(v), idClose)
 			groups[tuple] = id
 			for _, s := range pre {
 				s.atoms[eq(id, s.env[v])] = true
@@ -954,9 +980,25 @@ func (j *joiner) join(in []*state) *state {
 						continue
 					}
 				}
-				path, onPath := Atom{}, !j.loop && len(pre) == 2 && occ[0].ok != occ[1].ok && (occ[0].h.certain() || !occ[0].ok) && (occ[1].h.certain() || !occ[1].ok)
-				if onPath {
+				path, onPath := Atom{}, false
+				if !j.loop && len(pre) == 2 && occ[0].ok != occ[1].ok && (occ[0].h.certain() || !occ[0].ok) && (occ[1].h.certain() || !occ[1].ok) {
+					onPath = true
 					path = eq(prefix+"path"+idClose, fmt.Sprint(occ[0].ok))
+				} else if !j.loop && len(pre) > 2 {
+					onlyIdx := -1
+					for k := range pre {
+						if occ[k].ok {
+							if !occ[k].h.certain() || onlyIdx >= 0 {
+								onlyIdx = -2
+								break
+							}
+							onlyIdx = k
+						}
+					}
+					if onlyIdx >= 0 {
+						onPath = true
+						path = eq(prefix+"path"+idClose, fmt.Sprint(onlyIdx))
+					}
 				}
 				if g, ok := findGuard(pre, func(k int) (hold, bool) { return occ[k].h, occ[k].ok }, fact, bad, alias); ok {
 					for i := range g.guard {
@@ -1031,23 +1073,24 @@ func (j *joiner) join(in []*state) *state {
 			n++
 		}
 		type dkey struct {
-			call *ast.CallExpr
+			site deferSite
 			args string
 		}
-		counts := make([]map[*ast.CallExpr]int, len(pre))
+		counts := make([]map[deferSite]int, len(pre))
 		for i, s := range pre {
-			counts[i] = map[*ast.CallExpr]int{}
+			counts[i] = map[deferSite]int{}
 			for _, d := range s.defers[lvl][n:] {
-				counts[i][d.call]++
+				counts[i][d.site()]++
 			}
 		}
 		have := map[dkey]int{}
-		haveCall := map[*ast.CallExpr]int{}
+		haveCall := map[deferSite]int{}
 		for i, s := range pre {
 			for _, d := range s.defers[lvl][n:] {
-				multi := d.multi || counts[i][d.call] > 1
+				dsite := d.site()
+				multi := d.multi || counts[i][dsite] > 1
 				if multi {
-					if idx, ok := haveCall[d.call]; ok {
+					if idx, ok := haveCall[dsite]; ok {
 						ds[idx].multi = true
 						ds[idx].when, ds[idx].may = Atom{}, true
 						ds[idx].noRec = ds[idx].noRec && d.noRec
@@ -1057,12 +1100,12 @@ func (j *joiner) join(in []*state) *state {
 						continue
 					}
 					d.multi, d.when, d.may = true, Atom{}, true
-					haveCall[d.call] = len(ds)
-					have[dkey{d.call, d.args}] = len(ds)
+					haveCall[dsite] = len(ds)
+					have[dkey{dsite, d.args}] = len(ds)
 					ds = append(ds, d)
 					continue
 				}
-				k := dkey{d.call, d.args}
+				k := dkey{dsite, d.args}
 				if idx, ok := have[k]; ok {
 					if d.multi {
 						ds[idx].multi = true
@@ -1070,22 +1113,39 @@ func (j *joiner) join(in []*state) *state {
 					ds[idx].noRec = ds[idx].noRec && d.noRec
 					continue
 				}
-				if idx, ok := haveCall[d.call]; ok && ds[idx].multi {
+				if idx, ok := haveCall[dsite]; ok && ds[idx].multi {
 					ds[idx].noRec = ds[idx].noRec && d.noRec
 					if ds[idx].args != d.args {
 						ds[idx].args = unknownArgs(ds[idx].args)
 					}
 					continue
 				}
-				both := len(pre) == 2 && slices.ContainsFunc(pre[1-i].defers[lvl][n:], func(o deferred) bool { return o.call == d.call && o.args == d.args })
-				if !j.loop && len(pre) == 2 && !both && !d.may && d.when == (Atom{}) {
-					d.when = eq(prefix+"path"+idClose, fmt.Sprint(i == 0))
+				if !j.loop && !d.may && d.when == (Atom{}) && len(pre) == 2 {
+					both := slices.ContainsFunc(pre[1-i].defers[lvl][n:], func(o deferred) bool { return o.site() == dsite && o.args == d.args })
+					if !both {
+						d.when = eq(prefix+"path"+idClose, fmt.Sprint(i == 0))
+					} else {
+						d.when, d.may = Atom{}, true
+					}
+				} else if !j.loop && !d.may && d.when == (Atom{}) && len(pre) > 2 {
+					other := false
+					for pi := range pre {
+						if pi != i && slices.ContainsFunc(pre[pi].defers[lvl][n:], func(o deferred) bool { return o.site() == dsite && o.args == d.args }) {
+							other = true
+							break
+						}
+					}
+					if !other {
+						d.when = eq(prefix+"path"+idClose, fmt.Sprint(i))
+					} else {
+						d.when, d.may = Atom{}, true
+					}
 				} else {
 					d.when, d.may = Atom{}, true // its old condition no longer says it all
 				}
 				have[k] = len(ds)
-				if _, ok := haveCall[d.call]; !ok {
-					haveCall[d.call] = len(ds)
+				if _, ok := haveCall[dsite]; !ok {
+					haveCall[dsite] = len(ds)
 				}
 				ds = append(ds, d)
 			}
@@ -1130,7 +1190,7 @@ func (j *joiner) join(in []*state) *state {
 							continue
 						}
 						for _, d := range s.defers[lvl] {
-							if d.call != ds[i].call {
+							if d.site() != ds[i].site() {
 								continue
 							}
 							sArgs := strings.Split(d.args, "\x00")

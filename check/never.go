@@ -104,6 +104,14 @@ func (c *checker) neversFromEvents(node ast.Node, sig *types.Signature, ct *Cont
 	if ct == nil {
 		return
 	}
+	ef := c.findEventsFunc(node)
+	c.neversFromEventsFunc(ef, sig, ct)
+}
+
+func (c *checker) neversFromEventsFunc(ef *events.Func, sig *types.Signature, ct *Contract) {
+	if ct == nil || ef == nil || len(ef.Blocks) == 0 || sig == nil {
+		return
+	}
 	byParam := map[int]map[string]bool{}
 	for _, cl := range ct.Clauses {
 		if cl.Verb == "never" && !cl.Assumed {
@@ -114,10 +122,6 @@ func (c *checker) neversFromEvents(node ast.Node, sig *types.Signature, ct *Cont
 		}
 	}
 	if len(byParam) == 0 {
-		return
-	}
-	ef := c.findEventsFunc(node)
-	if ef == nil || len(ef.Blocks) == 0 {
 		return
 	}
 	for i := -1; i < sig.Params().Len(); i++ {

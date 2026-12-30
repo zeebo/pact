@@ -319,6 +319,7 @@ const (
 	AddrIndex
 	AddrSlice
 	AddrSliceToArrayPtr
+	AddrLocal
 
 	// Load subkinds.
 	LoadMem
@@ -382,6 +383,8 @@ func (s SubKind) String() string {
 		return "slice"
 	case AddrSliceToArrayPtr:
 		return "slice2array"
+	case AddrLocal:
+		return "local"
 	case LoadMem:
 		return "mem"
 	case LoadMap:
@@ -456,6 +459,7 @@ const (
 	FlagCommaOk                   // two-value (v, ok) lookup, recv, or type assert
 	FlagHeap                      // heap allocation (for complit/new/varargs/slicelit)
 	FlagString                    // range/next over a string (not map)
+	FlagDiscard                   // expression result discarded (e.g. `_ = &v`)
 )
 
 // Role identifies the semantic role of an operand in an Event.

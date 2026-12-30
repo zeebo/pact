@@ -571,6 +571,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 			}
 		}
 	}
+	c.packageInit()
 	for _, file := range pass.Files {
 		for _, g := range file.Comments {
 			for _, d := range parseDirectives(g) {
@@ -4138,21 +4139,38 @@ func (c *checker) packageVars(d *ast.GenDecl) {
 			}
 			continue
 		}
-		if !c.relevant(spec) {
-			continue
+	}
+}
+
+func (c *checker) inExtern(pos token.Pos) bool {
+	if !pos.IsValid() || len(c.externs) == 0 {
+		return false
+	}
+	for e := range c.externs {
+		if pos >= e.Pos() && pos < e.End() {
+			return true
 		}
-		f := newFn(c, spec, nil, types.NewSignatureType(nil, nil, nil, nil, nil, false), nil, "package initializer")
-		f.reporting = true
-		f.st = newState()
-		for i, e := range spec.Values {
-			vals := f.multi(e)
-			if len(spec.Values) == len(spec.Names) && i < len(spec.Names) && spec.Names[i].Name != "_" {
-				if v, ok := c.info.Defs[spec.Names[i]].(*types.Var); ok && len(vals) > 0 {
-					f.coerce(vals[0], e, v.Type())
-				}
+	}
+	return false
+}
+
+func (c *checker) packageInit() {
+	evPkg := c.eventsPkg()
+	if evPkg == nil {
+		return
+	}
+	for _, ef := range evPkg.Funcs {
+		if ef.Kind == events.FuncInit && ef.Name == "init" {
+			sig := ef.Sig
+			if sig == nil {
+				sig = types.NewSignatureType(nil, nil, nil, nil, nil, false)
 			}
+			f := newFn(c, nil, nil, sig, nil, "package initializer")
+			f.st = newState()
+			f.evGraphs = map[*events.Func]*evGraph{}
+			f.evStart(ef, nil, nil)
+			break
 		}
-		f.leaks(spec.Pos(), "in a package initializer")
 	}
 }
 

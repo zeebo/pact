@@ -69,6 +69,9 @@ func formatFlags(fl Flags) string {
 	if fl&FlagString != 0 {
 		parts = append(parts, "string")
 	}
+	if fl&FlagDiscard != 0 {
+		parts = append(parts, "discard")
+	}
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
@@ -399,6 +402,8 @@ func Parse(src string) (*Func, error) {
 					ev.Flags |= FlagHeap
 				case "string":
 					ev.Flags |= FlagString
+				case "discard":
+					ev.Flags |= FlagDiscard
 				}
 			}
 			head = head[:bi]
@@ -602,6 +607,8 @@ func parseSubKind(k Kind, s string) SubKind {
 			return AddrSlice
 		case "slice2array":
 			return AddrSliceToArrayPtr
+		case "local":
+			return AddrLocal
 		}
 	case Load:
 		switch s {

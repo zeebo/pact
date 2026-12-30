@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/types/typeutil"
+
+	"github.com/zeebo/pact/internal/events"
 )
 
 // invariant compiles one //pact:invariant directive on field v of struct stKey.
@@ -581,7 +583,7 @@ func (c *checker) analyzePure(decls map[*ast.FuncDecl]*Contract) {
 				continue
 			}
 			if ct.proves("pure") {
-				if !c.checkPureBody(fd, fn) {
+				if !c.checkPureBodyFromEvents(fd, fn) {
 					continue
 				}
 			}
@@ -652,300 +654,430 @@ func isStringType(t types.Type) bool {
 	return ok && b.Info()&types.IsString != 0
 }
 
-// checkPureBody verifies that a //pact:pure method is a deterministic function
-// of its receiver value: no pointer derefs, no mutable globals/slices/maps/chans,
-// no allocations of reference types, no side effects, and only calls to pure
-// methods or pure builtins.
-func (c *checker) checkPureBody(fd *ast.FuncDecl, fn *types.Func) bool {
+// checkPureBodyFromEvents verifies from lowered events that a //pact:pure method
+// is a deterministic function of its receiver value: no pointer derefs, no mutable
+// globals/slices/maps/chans, no allocations of reference types, no side effects,
+// and only calls to pure methods or pure builtins.
+func (c *checker) checkPureBodyFromEvents(fd *ast.FuncDecl, fn *types.Func) bool {
+	ef := c.evFuncForNode(fd)
+	if ef == nil {
+		return false
+	}
 	ok := true
 	bad := func(pos token.Pos, format string, args ...any) {
 		ok = false
+		if !pos.IsValid() {
+			pos = ef.Pos
+		}
 		c.errorf(pos, "pure method %s "+format, append([]any{fn.Name()}, args...)...)
 	}
-	var walkExpr func(e ast.Expr)
-	var walkStmt func(s ast.Stmt)
 
-	selHasPtr := func(s *types.Selection, limit int) bool {
-		cur := s.Recv()
-		for _, k := range s.Index()[:limit] {
-			if isPtr(cur) {
-				return true
-			}
-			st, isSt := cur.Underlying().(*types.Struct)
-			if !isSt {
-				return true
-			}
-			cur = st.Field(k).Type()
-		}
-		return isPtr(cur)
+	if len(ef.Anons) > 0 {
+		bad(ef.Anons[0].Pos, "can't contain a function literal")
 	}
 
-	walkExpr = func(e ast.Expr) {
-		if e == nil {
-			return
+	// Build def/use tables over ef.
+	type useSite struct {
+		blk int
+		idx int
+	}
+	defs := make(map[events.ValID]events.Event, len(ef.Vals))
+	uses := make(map[events.ValID][]useSite, len(ef.Vals))
+	for bi, b := range ef.Blocks {
+		for ei, ev := range b.Events {
+			if ev.Result != 0 {
+				defs[ev.Result] = ev
+			}
+			for _, op := range ev.Ops {
+				if op.Val != 0 {
+					uses[op.Val] = append(uses[op.Val], useSite{bi, ei})
+				}
+			}
+			for _, pe := range ev.PhiEdges {
+				if pe.Val != 0 {
+					uses[pe.Val] = append(uses[pe.Val], useSite{bi, ei})
+				}
+			}
+			for _, sc := range ev.SelectCases {
+				if sc.Chan != 0 {
+					uses[sc.Chan] = append(uses[sc.Chan], useSite{bi, ei})
+				}
+				if sc.Send != 0 {
+					uses[sc.Send] = append(uses[sc.Send], useSite{bi, ei})
+				}
+			}
 		}
-		if tv := c.info.Types[e]; tv.IsType() {
-			return
+	}
+
+	// Determine which address ValIDs are safe local/composite-literal value addresses
+	// (no pointer dereference along the chain).
+	localAddr := map[events.ValID]bool{}
+	for _, b := range ef.Blocks {
+		for _, ev := range b.Events {
+			switch ev.Kind {
+			case events.Alloc:
+				if ev.Sub == events.AllocLocalVar || ev.Sub == events.AllocHeapVar || ev.Sub == events.AllocSynthetic {
+					localAddr[ev.Result] = true
+				} else if ev.Sub == events.AllocCompLit {
+					if v := ef.ValOf(ev.Result); v != nil && v.Type != nil {
+						et := v.Type
+						if p, isP := under(et).(*types.Pointer); isP {
+							et = p.Elem()
+						}
+						switch under(et).(type) {
+						case *types.Struct, *types.Array:
+							localAddr[ev.Result] = true
+						}
+					}
+				}
+			case events.Addr:
+				if ev.Sub == events.AddrField || ev.Sub == events.AddrIndex {
+					base := ev.OpByRole(events.RoleBase)
+					if localAddr[base] {
+						if ev.Sub == events.AddrField {
+							localAddr[ev.Result] = true
+						} else if bv := ef.ValOf(base); bv != nil && bv.Type != nil {
+							bt := bv.Type
+							if p, isP := under(bt).(*types.Pointer); isP {
+								bt = p.Elem()
+							}
+							if _, isArr := under(bt).(*types.Array); isArr {
+								localAddr[ev.Result] = true
+							}
+						}
+					}
+				}
+			}
 		}
-		switch e := e.(type) {
-		case *ast.ParenExpr:
-			walkExpr(e.X)
-		case *ast.BasicLit:
-		case *ast.Ident:
-			if obj := c.info.Uses[e]; obj != nil {
-				switch obj := obj.(type) {
-				case *types.Var:
-					if !obj.IsField() && (obj.Pos() < fd.Pos() || obj.Pos() >= fd.End()) {
-						bad(e.Pos(), "can't read variable %s", e.Name)
-					}
-				case *types.Func:
-					bad(e.Pos(), "can't reference function %s", e.Name)
-				}
-			}
-		case *ast.UnaryExpr:
-			switch e.Op {
-			case token.AND:
-				bad(e.Pos(), "can't take address %s", src(e))
-			case token.ARROW:
-				bad(e.Pos(), "can't receive from channel %s", src(e))
-			default:
-				walkExpr(e.X)
-			}
-		case *ast.BinaryExpr:
-			walkExpr(e.X)
-			walkExpr(e.Y)
-		case *ast.StarExpr:
-			bad(e.Pos(), "can't dereference pointer %s", src(e))
-		case *ast.SelectorExpr:
-			s := c.info.Selections[e]
-			if s == nil {
-				if id, isID := e.X.(*ast.Ident); isID {
-					if pn, isPkg := c.info.Uses[id].(*types.PkgName); isPkg && pn.Imported().Path() == "unsafe" {
-						bad(e.Pos(), "can't use package unsafe")
-						return
+	}
+
+	// Helper to identify a LoadMem that feeds only a CallStatic to a pure method
+	// (so we report "can't call X through a pointer" instead of "can't dereference pointer").
+	pureCallRecvLoad := map[events.ValID]bool{}
+	for _, b := range ef.Blocks {
+		for _, ev := range b.Events {
+			if ev.Kind == events.Call && ev.Sub == events.CallDirect && ev.CallKind == events.CallStatic {
+				cf := evCallFunc(ev)
+				if cf != nil && c.isPure(cf) {
+					if rid := ev.OpByRole(events.RoleRecv); rid != 0 {
+						if def, has := defs[rid]; has && def.Kind == events.Load && def.Sub == events.LoadMem {
+							if !localAddr[def.OpByRole(events.RoleAddr)] {
+								pureCallRecvLoad[rid] = true
+							}
+						}
 					}
 				}
-				switch c.info.Uses[e.Sel].(type) {
-				case *types.Const, *types.TypeName, nil:
-				case *types.Var:
-					bad(e.Pos(), "can't read package variable %s", src(e))
-				default:
-					bad(e.Pos(), "can't reference %s", src(e))
-				}
-				return
 			}
-			if s.Kind() != types.FieldVal {
-				bad(e.Pos(), "can't create method value %s", src(e))
-				return
+		}
+	}
+
+	valLabel := func(id events.ValID) string {
+		if l := evStaticValLabel(ef, id); l != "" {
+			return l
+		}
+		return "value"
+	}
+
+	// Check if a CallBuiltin("len") on a slice is lowered from `for range slice`.
+	isSliceRangeLen := func(resID events.ValID) bool {
+		for _, u := range uses[resID] {
+			if ef.Blocks[u.blk].Comment == "rangeindex.loop" {
+				return true
 			}
-			// Walk field selection: reject if any step dereferences a pointer.
-			cur := s.Recv()
-			for _, k := range s.Index() {
-				if isPtr(cur) {
-					bad(e.Pos(), "can't dereference pointer in %s", src(e))
-					return
-				}
-				st, isSt := cur.Underlying().(*types.Struct)
-				if !isSt {
-					bad(e.Pos(), "can't select %s", src(e))
-					return
-				}
-				cur = st.Field(k).Type()
+		}
+		return false
+	}
+
+	reportedAddr := map[events.ValID]bool{}
+
+	for _, b := range ef.Blocks {
+		for _, ev := range b.Events {
+			pos := ev.Pos
+			if !pos.IsValid() {
+				pos = ef.Pos
 			}
-			walkExpr(e.X)
-		case *ast.IndexExpr:
-			u := under(c.info.TypeOf(e.X))
-			if _, isArr := u.(*types.Array); !isArr && !isStringType(u) {
-				bad(e.Pos(), "can't index %s", src(e.X))
-			}
-			walkExpr(e.X)
-			walkExpr(e.Index)
-		case *ast.IndexListExpr:
-			// Generic instantiation only appears inside CallExpr.Fun; reject standalone.
-			bad(e.Pos(), "can't reference %s", src(e))
-		case *ast.SliceExpr:
-			if !isStringType(c.info.TypeOf(e.X)) {
-				bad(e.Pos(), "can't slice %s", src(e.X))
-			}
-			walkExpr(e.X)
-			walkExpr(e.Low)
-			walkExpr(e.High)
-			walkExpr(e.Max)
-		case *ast.TypeAssertExpr:
-			walkExpr(e.X)
-		case *ast.CompositeLit:
-			switch under(c.info.TypeOf(e)).(type) {
-			case *types.Struct:
-				for _, el := range e.Elts {
-					if kv, isKV := el.(*ast.KeyValueExpr); isKV {
-						walkExpr(kv.Value)
+
+			// Reject any reference to a package-level global variable.
+			for _, op := range ev.Ops {
+				if v := ef.ValOf(op.Val); v != nil && v.Kind == events.ValGlobal {
+					lbl := v.Name
+					if lbl == "" {
+						lbl = valLabel(op.Val)
+					}
+					if ev.Kind == events.Load || ev.Kind == events.Store || ev.Kind == events.Addr {
+						bad(pos, "can't read variable %s", lbl)
 					} else {
-						walkExpr(el)
+						bad(pos, "can't reference %s", lbl)
 					}
 				}
-			case *types.Array:
-				for _, el := range e.Elts {
-					if kv, isKV := el.(*ast.KeyValueExpr); isKV {
-						walkExpr(kv.Key)
-						walkExpr(kv.Value)
-					} else {
-						walkExpr(el)
-					}
-				}
-			default:
-				bad(e.Pos(), "can't allocate %s", src(e))
 			}
-		case *ast.FuncLit:
-			bad(e.Pos(), "can't contain a function literal")
-		case *ast.CallExpr:
-			if tv := c.info.Types[e.Fun]; tv.IsType() {
-				to := tv.Type
-				from := c.info.TypeOf(e.Args[0])
+
+			switch ev.Kind {
+			case events.Alloc:
+				switch ev.Sub {
+				case events.AllocLocalVar, events.AllocHeapVar, events.AllocSynthetic:
+				case events.AllocCompLit:
+					if !localAddr[ev.Result] {
+						bad(pos, "can't allocate %s", valLabel(ev.Result))
+						reportedAddr[ev.Result] = true
+					}
+				case events.AllocMakeSlice, events.AllocMakeMap, events.AllocMakeChan:
+					bad(pos, "can't call builtin make")
+					reportedAddr[ev.Result] = true
+				case events.AllocNew:
+					bad(pos, "can't call builtin new")
+					reportedAddr[ev.Result] = true
+				case events.AllocSliceLit:
+					bad(pos, "can't allocate %s", valLabel(ev.Result))
+					reportedAddr[ev.Result] = true
+				}
+
+			case events.Addr:
+				switch ev.Sub {
+				case events.AddrLocal:
+					bad(pos, "can't take address %s", valLabel(ev.OpByRole(events.RoleBase)))
+				case events.AddrField:
+					base := ev.OpByRole(events.RoleBase)
+					if bv := ef.ValOf(base); bv != nil && bv.Kind == events.ValGlobal {
+						// already reported global read
+						continue
+					}
+					if !localAddr[base] {
+						// Check if only used by a pureCallRecvLoad LoadMem.
+						onlyPureRecv := len(uses[ev.Result]) > 0
+						for _, u := range uses[ev.Result] {
+							uev := ef.Blocks[u.blk].Events[u.idx]
+							if uev.Kind != events.Load || !pureCallRecvLoad[uev.Result] {
+								onlyPureRecv = false
+								break
+							}
+						}
+						if !onlyPureRecv {
+							bad(pos, "can't dereference pointer in %s", valLabel(ev.Result))
+							reportedAddr[ev.Result] = true
+						}
+						continue
+					}
+					// Check if the field address escapes (explicit &s.f).
+					for _, u := range uses[ev.Result] {
+						uev := ef.Blocks[u.blk].Events[u.idx]
+						if uev.Kind != events.Load && uev.Kind != events.Store && uev.Kind != events.Addr {
+							bad(pos, "can't take address %s", valLabel(ev.Result))
+							break
+						}
+					}
+				case events.AddrIndex:
+					base := ev.OpByRole(events.RoleBase)
+					if bv := ef.ValOf(base); bv != nil && bv.Kind == events.ValGlobal {
+						continue
+					}
+					if !localAddr[ev.Result] {
+						bad(pos, "can't index %s", valLabel(base))
+						reportedAddr[ev.Result] = true
+						continue
+					}
+					for _, u := range uses[ev.Result] {
+						uev := ef.Blocks[u.blk].Events[u.idx]
+						if uev.Kind != events.Load && uev.Kind != events.Store && uev.Kind != events.Addr {
+							bad(pos, "can't take address %s", valLabel(ev.Result))
+							break
+						}
+					}
+				case events.AddrSlice:
+					base := ev.OpByRole(events.RoleBase)
+					if reportedAddr[base] {
+						continue
+					}
+					var bt types.Type
+					if bv := ef.ValOf(base); bv != nil {
+						bt = bv.Type
+					}
+					if !isStringType(bt) {
+						bad(pos, "can't slice %s", valLabel(base))
+					}
+				case events.AddrSliceToArrayPtr:
+					bad(pos, "can't convert slice to array pointer")
+				}
+
+			case events.Load:
+				switch ev.Sub {
+				case events.LoadMap:
+					bad(pos, "can't index %s", valLabel(ev.OpByRole(events.RoleBase)))
+				case events.LoadMem:
+					addr := ev.OpByRole(events.RoleAddr)
+					if reportedAddr[addr] {
+						continue
+					}
+					if av := ef.ValOf(addr); av != nil && av.Kind == events.ValGlobal {
+						continue
+					}
+					if !localAddr[addr] && !pureCallRecvLoad[ev.Result] {
+						bad(pos, "can't dereference pointer %s", valLabel(addr))
+					}
+				}
+
+			case events.Store:
+				switch ev.Sub {
+				case events.StoreMap:
+					bad(pos, "can't index %s", valLabel(ev.OpByRole(events.RoleBase)))
+				case events.StoreMem:
+					addr := ev.OpByRole(events.RoleAddr)
+					if reportedAddr[addr] {
+						continue
+					}
+					if av := ef.ValOf(addr); av != nil && av.Kind == events.ValGlobal {
+						continue
+					}
+					if !localAddr[addr] {
+						bad(pos, "can't dereference pointer %s", valLabel(addr))
+					}
+				}
+
+			case events.Proj:
+				if ev.Sub == events.ProjIndex {
+					base := ev.OpByRole(events.RoleBase)
+					var bt types.Type
+					if bv := ef.ValOf(base); bv != nil {
+						bt = bv.Type
+					}
+					u := under(bt)
+					if _, isArr := u.(*types.Array); !isArr && !isStringType(u) {
+						bad(pos, "can't index %s", valLabel(base))
+					}
+				}
+
+			case events.Convert:
+				base := ev.OpByRole(events.RoleBase)
+				var from types.Type
+				if bv := ef.ValOf(base); bv != nil {
+					from = bv.Type
+				}
+				to := ev.Type
+				if to == nil {
+					if rv := ef.ValOf(ev.Result); rv != nil {
+						to = rv.Type
+					}
+				}
 				if isUnsafeType(to) || isUnsafeType(from) {
-					bad(e.Pos(), "can't convert with unsafe.Pointer")
-				} else if isStringType(to) && isByteOrRuneSlice(from) || isByteOrRuneSlice(to) && isStringType(from) {
-					bad(e.Pos(), "can't convert between %s and %s", from, to)
+					bad(pos, "can't convert with unsafe.Pointer")
+				} else if (isStringType(to) && isByteOrRuneSlice(from)) || (isByteOrRuneSlice(to) && isStringType(from)) {
+					bad(pos, "can't convert between %s and %s", from, to)
 				}
-				walkExpr(e.Args[0])
-				return
-			}
-			callee := typeutil.Callee(c.info, e)
-			if b, isB := callee.(*types.Builtin); isB {
-				switch b.Name() {
-				case "len":
-					if len(e.Args) == 1 && !fixedLen(c.info.TypeOf(e.Args[0])) {
-						bad(e.Pos(), "can't call len on mutable %s", src(e.Args[0]))
+
+			case events.Closure:
+				if ev.Func != nil {
+					switch ev.Func.Kind {
+					case events.FuncLiteral:
+						bad(pos, "can't contain a function literal")
+					case events.FuncBound:
+						bad(pos, "can't create method value %s", ev.Func.Name)
+					default:
+						bad(pos, "can't reference function %s", ev.Func.Name)
 					}
-				case "cap":
-					if len(e.Args) == 1 {
-						switch under(c.info.TypeOf(e.Args[0])).(type) {
-						case *types.Slice, *types.Array:
+				} else {
+					bad(pos, "can't reference function")
+				}
+
+			case events.Call:
+				switch ev.Sub {
+				case events.CallGo:
+					bad(pos, "can't start a goroutine")
+				case events.CallDefer:
+					bad(pos, "can't use defer")
+				case events.CallDirect:
+					switch ev.CallKind {
+					case events.CallBuiltin:
+						switch ev.Builtin {
+						case "len":
+							arg := ev.OpByRole(events.RoleArg)
+							var at types.Type
+							if av := ef.ValOf(arg); av != nil {
+								at = av.Type
+							}
+							if !fixedLen(at) {
+								bad(pos, "can't call len on mutable %s", valLabel(arg))
+							} else if _, isSl := under(at).(*types.Slice); isSl && isSliceRangeLen(ev.Result) {
+								rpos := pos
+								if !ev.Pos.IsValid() {
+									if def, has := defs[arg]; has && def.Pos.IsValid() {
+										rpos = def.Pos
+									}
+								}
+								bad(rpos, "can't range over %s", valLabel(arg))
+							}
+						case "cap":
+							arg := ev.OpByRole(events.RoleArg)
+							var at types.Type
+							if av := ef.ValOf(arg); av != nil {
+								at = av.Type
+							}
+							switch under(at).(type) {
+							case *types.Slice, *types.Array:
+							default:
+								bad(pos, "can't call cap on %s", valLabel(arg))
+							}
+						case "min", "max", "complex", "real", "imag", "panic":
 						default:
-							bad(e.Pos(), "can't call cap on %s", src(e.Args[0]))
-						}
-					}
-				case "min", "max", "complex", "real", "imag", "panic":
-				default:
-					bad(e.Pos(), "can't call builtin %s", b.Name())
-				}
-				for _, a := range e.Args {
-					walkExpr(a)
-				}
-				return
-			}
-			cf := calleeFunc(c.info, e)
-			if cf != nil && c.isPure(cf) {
-				if sel, isSel := called(c.info, e).(*ast.SelectorExpr); isSel {
-					if s := c.info.Selections[sel]; s != nil {
-						if s.Kind() == types.MethodVal {
-							if selHasPtr(s, len(s.Index())-1) {
-								bad(e.Pos(), "can't call %s through a pointer", src(e))
+							bname := ev.Builtin
+							if strings.HasPrefix(bname, "unsafe.") {
+								bad(pos, "can't use package unsafe")
+							} else {
+								bad(pos, "can't call builtin %s", bname)
 							}
-							walkExpr(sel.X)
-							return
 						}
-						if s.Kind() == types.MethodExpr && len(e.Args) == 1 {
-							if selHasPtr(s, len(s.Index())-1) {
-								bad(e.Pos(), "can't call %s through a pointer", src(e))
+					case events.CallStatic:
+						cf := evCallFunc(ev)
+						if cf != nil && c.isPure(cf) {
+							if rid := ev.OpByRole(events.RoleRecv); rid != 0 {
+								if pureCallRecvLoad[rid] || (ev.Func != nil && (ev.Func.Kind == events.FuncWrapper || ev.Func.Kind == events.FuncThunk) && isPtr(ef.ValOf(rid).Type)) {
+									callLbl := cf.Name() + "()"
+									if rl := valLabel(rid); rl != "" && rl != "value" {
+										callLbl = rl + "." + cf.Name() + "()"
+									}
+									bad(pos, "can't call %s through a pointer", callLbl)
+								}
 							}
-							walkExpr(e.Args[0])
-							return
+						} else {
+							cname := ""
+							if cf != nil {
+								cname = cf.Name()
+							} else if ev.Func != nil {
+								cname = ev.Func.Name
+							}
+							bad(pos, "can't call non-pure %s", cname)
 						}
+					default:
+						cname := ""
+						if ev.Method != nil {
+							cname = ev.Method.Name()
+						}
+						bad(pos, "can't call non-pure %s", cname)
 					}
 				}
+
+			case events.Send:
+				bad(pos, "can't send on a channel")
+			case events.Recv:
+				bad(pos, "can't receive from channel %s", valLabel(ev.OpByRole(events.RoleChan)))
+			case events.Select:
+				bad(pos, "can't use select")
+			case events.Range:
+				base := ev.OpByRole(events.RoleBase)
+				var bt types.Type
+				if bv := ef.ValOf(base); bv != nil {
+					bt = bv.Type
+				}
+				u := under(bt)
+				isInt := false
+				if b, ok := u.(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+					isInt = true
+				}
+				if _, isArr := u.(*types.Array); !isArr && !isStringType(u) && !isInt {
+					bad(pos, "can't range over %s", valLabel(base))
+				}
 			}
-			bad(e.Pos(), "can't call non-pure %s", src(e.Fun))
 		}
 	}
-
-	walkStmt = func(s ast.Stmt) {
-		if s == nil {
-			return
-		}
-		switch s := s.(type) {
-		case *ast.BlockStmt:
-			for _, st := range s.List {
-				walkStmt(st)
-			}
-		case *ast.EmptyStmt, *ast.BranchStmt:
-		case *ast.LabeledStmt:
-			walkStmt(s.Stmt)
-		case *ast.ExprStmt:
-			walkExpr(s.X)
-		case *ast.ReturnStmt:
-			for _, r := range s.Results {
-				walkExpr(r)
-			}
-		case *ast.AssignStmt:
-			for _, l := range s.Lhs {
-				walkExpr(l)
-			}
-			for _, r := range s.Rhs {
-				walkExpr(r)
-			}
-		case *ast.IncDecStmt:
-			walkExpr(s.X)
-		case *ast.DeclStmt:
-			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
-				for _, sp := range gd.Specs {
-					for _, v := range sp.(*ast.ValueSpec).Values {
-						walkExpr(v)
-					}
-				}
-			}
-		case *ast.IfStmt:
-			walkStmt(s.Init)
-			walkExpr(s.Cond)
-			walkStmt(s.Body)
-			walkStmt(s.Else)
-		case *ast.ForStmt:
-			walkStmt(s.Init)
-			walkExpr(s.Cond)
-			walkStmt(s.Post)
-			walkStmt(s.Body)
-		case *ast.RangeStmt:
-			u := under(c.info.TypeOf(s.X))
-			isInt := false
-			if b, ok := u.(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
-				isInt = true
-			}
-			if _, isArr := u.(*types.Array); !isArr && !isStringType(u) && !isInt {
-				bad(s.Pos(), "can't range over %s", src(s.X))
-			}
-			walkExpr(s.X)
-			walkStmt(s.Body)
-		case *ast.SwitchStmt:
-			walkStmt(s.Init)
-			walkExpr(s.Tag)
-			for _, cc := range s.Body.List {
-				cl := cc.(*ast.CaseClause)
-				for _, e := range cl.List {
-					walkExpr(e)
-				}
-				for _, st := range cl.Body {
-					walkStmt(st)
-				}
-			}
-		case *ast.TypeSwitchStmt:
-			walkStmt(s.Init)
-			walkStmt(s.Assign)
-			for _, cc := range s.Body.List {
-				for _, st := range cc.(*ast.CaseClause).Body {
-					walkStmt(st)
-				}
-			}
-		case *ast.GoStmt:
-			bad(s.Pos(), "can't start a goroutine")
-		case *ast.DeferStmt:
-			bad(s.Pos(), "can't use defer")
-		case *ast.SendStmt:
-			bad(s.Pos(), "can't send on a channel")
-		case *ast.SelectStmt:
-			bad(s.Pos(), "can't use select")
-		}
-	}
-
-	walkStmt(fd.Body)
 	return ok
 }
 
@@ -1898,69 +2030,3 @@ func (f *fn) checkConvertedInvariants(t types.Type, val term, pos token.Pos) {
 	}
 }
 
-type invOwner struct {
-	kind  string // "invariant" or "element invariant"
-	name  string // field/var/struct name or slice type name
-	whole string // "assign <whole> as a whole"
-}
-
-// invariantOnPath reports whether e refers to (or is a by-value subfield /
-// array element of) a variable, struct field, struct const invariant, or slice
-// element with an invariant.
-func (f *fn) invariantOnPath(e ast.Expr) (invOwner, bool) {
-	if e == nil || (len(f.invariants) == 0 && len(f.structInvariants) == 0 && len(f.elemInvariants) == 0 && len(f.varInvariants) == 0) {
-		return invOwner{}, false
-	}
-	switch x := ast.Unparen(e).(type) {
-	case *ast.Ident:
-		if v, ok := f.info.ObjectOf(x).(*types.Var); ok && len(f.varInvariants[v]) > 0 {
-			return invOwner{"invariant", v.Name(), v.Name()}, true
-		}
-	case *ast.IndexExpr:
-		xt := f.info.TypeOf(x.X)
-		if xt == nil {
-			return invOwner{}, false
-		}
-		if _, ok := under(xt).(*types.Slice); ok && !isPtr(xt) && len(f.elemInvariants[typeKey(xt)]) > 0 {
-			s := f.checker.str(xt)
-			return invOwner{"element invariant", s, "the element"}, true
-		}
-		if _, ok := under(xt).(*types.Array); ok {
-			return f.invariantOnPath(x.X)
-		}
-	case *ast.SelectorExpr:
-		s := f.info.Selections[x]
-		if s == nil || s.Kind() != types.FieldVal {
-			return invOwner{}, false
-		}
-		baseExpr, recv, idx := f.flattenSelector(x, s)
-		cur := recv
-		curKey := typeKey(recv)
-		for i, k := range idx {
-			if p, ok := cur.Underlying().(*types.Pointer); ok {
-				cur = p.Elem()
-				curKey = typeKey(cur)
-			}
-			st, ok := cur.Underlying().(*types.Struct)
-			if !ok {
-				break
-			}
-			fd := st.Field(k)
-			last := i == len(idx)-1
-			_, isInline := fd.Type().Underlying().(*types.Struct)
-			if len(f.invariants[fieldKeyOf(curKey, fd)]) > 0 && (last || isInline) {
-				return invOwner{"invariant", fd.Name(), fd.Name()}, true
-			}
-			if len(f.structInvariants[curKey]) > 0 && f.consts[fieldKeyOf(curKey, fd)] && (last || isInline) {
-				sn := f.checker.str(cur)
-				return invOwner{"invariant", sn, sn}, true
-			}
-			curKey = fieldTypeKey(curKey, fd)
-			cur = fd.Type()
-		}
-		if !isPtr(recv) {
-			return f.invariantOnPath(baseExpr)
-		}
-	}
-	return invOwner{}, false
-}
