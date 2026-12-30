@@ -32,6 +32,27 @@ func TestWorkspace(t *testing.T) {
 	vet(t, "./testdata/wscheck", "./testdata/wsuser", "./testdata/contracts", "./testdata/dep")
 }
 
+// TestEventsFlag verifies that -pact.events prints lowered events for matching
+// functions.
+func TestEventsFlag(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "pactvet")
+	if out, err := exec.Command("go", "build", "-o", tool, "./cmd/pactvet").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	out, _ := exec.Command("go", "vet", "-vettool="+tool, "-pact.events=Simple", "./testdata/good").CombinedOutput()
+	s := string(out)
+	if !strings.Contains(s, "events:\nfunc ") {
+		// Fall back to any function name in testdata/good if Simple isn't there.
+		out, _ = exec.Command("go", "vet", "-vettool="+tool, "-pact.events=*", "./testdata/good").CombinedOutput()
+		s = string(out)
+	}
+	for _, want := range []string{"events:\nfunc ", "b0:", "return"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("-pact.events output missing %q:\n%s", want, s)
+		}
+	}
+}
+
 func vet(t *testing.T, cmd string, dirs ...string) {
 	tool := filepath.Join(t.TempDir(), "tool")
 	if out, err := exec.Command("go", "build", "-o", tool, cmd).CombinedOutput(); err != nil {

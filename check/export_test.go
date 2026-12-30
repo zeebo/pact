@@ -458,7 +458,7 @@ type blessings chan int
 		ImportObjectFact:  func(types.Object, analysis.Fact) bool { return false },
 		ExportObjectFact:  func(types.Object, analysis.Fact) {},
 	}
-	if _, err := run(pass, "", nil, true); err != nil {
+	if _, err := run(pass, "", nil, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(diags) != 1 || !strings.Contains(diags[0], "audit: on recv provides Blessed(v) if ok") {

@@ -23,6 +23,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/zeebo/pact/internal/events"
+	"github.com/zeebo/pact/internal/lower"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/types/typeutil"
 	"golang.org/x/tools/refactor/satisfy"
@@ -38,15 +40,17 @@ var Analyzer = New("", nil)
 // assumes about a function.
 func New(path string, files fs.FS) *analysis.Analyzer {
 	var audit bool
+	var eventsFilter string
 	a := &analysis.Analyzer{
 		Name:      "pact",
 		Doc:       "check //pact: contracts",
 		FactTypes: []analysis.Fact{new(exports), new(noPanicFact), new(neverFact), new(zeroTypeParamFact)},
 	}
 	a.Run = func(pass *analysis.Pass) (any, error) {
-		return run(pass, path, files, audit)
+		return run(pass, path, files, audit, eventsFilter)
 	}
 	a.Flags.BoolVar(&audit, "audit", false, "list everything that is trusted, instead of errors")
+	a.Flags.StringVar(&eventsFilter, "events", "", "print lowered events for matching functions (use * for all)")
 	return a
 }
 
@@ -368,9 +372,12 @@ func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
 	return ds
 }
 
-func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (any, error) {
+func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eventsFilter string) (any, error) {
 	if len(pass.Files) == 0 {
 		return nil, nil
+	}
+	if eventsFilter != "" {
+		return nil, dumpEvents(pass, eventsFilter)
 	}
 	c := &checker{
 		pass: pass, pkg: pass.Pkg, info: pass.TypesInfo, files: pass.Files, workspace: workspace, auditMode: auditMode,
@@ -4537,6 +4544,73 @@ func (c *checker) audit() {
 			}
 		}
 	}
+}
+
+func dumpEvents(pass *analysis.Pass, filter string) error {
+	var ghosts []lower.GhostHint
+	for _, file := range pass.Files {
+		var bodies [][2]token.Pos
+		for _, d := range file.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+				bodies = append(bodies, [2]token.Pos{fd.Body.Pos(), fd.Body.End()})
+			}
+		}
+		inBody := func(p token.Pos) bool {
+			for _, b := range bodies {
+				if b[0] <= p && p <= b[1] {
+					return true
+				}
+			}
+			return false
+		}
+		for _, g := range file.Comments {
+			for _, d := range parseDirectives(g) {
+				if !inBody(d.pos) {
+					continue
+				}
+				verb := d.verb
+				text := d.text
+				if d.assume && verb != "assume" {
+					text = strings.TrimSpace(verb + " " + text)
+					verb = "assume"
+				}
+				ghosts = append(ghosts, lower.GhostHint{
+					Pos:    d.pos,
+					Verb:   verb,
+					Text:   text,
+					IsLoop: verb == "invariant",
+				})
+			}
+		}
+	}
+	epkg, err := lower.Package(pass.Fset, pass.Pkg, pass.Files, pass.TypesInfo, ghosts)
+	if err != nil {
+		return err
+	}
+	names := strings.Split(filter, ",")
+	match := func(name string) bool {
+		if filter == "*" {
+			return true
+		}
+		for _, n := range names {
+			n = strings.TrimSpace(n)
+			if n != "" && (n == name || strings.HasSuffix(name, "."+n)) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, f := range epkg.Funcs {
+		if len(f.Blocks) == 0 || !match(f.Name) {
+			continue
+		}
+		pos := f.Pos
+		if !pos.IsValid() {
+			pos = pass.Files[0].Name.Pos()
+		}
+		pass.Reportf(pos, "events:\n%s", events.FormatFunc(f, pass.Fset))
+	}
+	return nil
 }
 
 // conversions checks that contracts survive conversion to an interface, and
