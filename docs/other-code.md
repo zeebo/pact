@@ -88,7 +88,7 @@ import (
 //go:embed *.go
 var Files embed.FS
 
-//pact:must Unclosed(f *os.File)
+//pact:token linear Unclosed(f *os.File)
 
 //pact:assume provides Unclosed(result0) if result1 == nil
 var _ = os.Open

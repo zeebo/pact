@@ -130,8 +130,8 @@ func TestExportPruningAndTransitivity(t *testing.T) {
 	res := runPackages(t, []string{"a", "b", "c", "internal"}, map[string]string{
 		"a": `package a
 
-//pact:must Open(it *Iter)
-//pact:must Ready(x int)
+//pact:token linear Open(it *Iter)
+//pact:token linear Ready(x int)
 
 type Iter struct{}
 

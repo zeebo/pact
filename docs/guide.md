@@ -78,20 +78,20 @@ func batch(l *Log, first, last int) {
 }
 ```
 
-## Facts, permits and musts
+## Facts and tokens
 
-There are three kinds of token.
+There are three kinds of predicates:
 
 | Kind | Copy it | After use | Use it for |
 |---|---|---|---|
 | `fact` | freely | still true | X must happen before Y |
-| `permit` | never | gone | X may happen only once |
-| `must` | never | gone, and you can't forget it | X must be cleaned up |
+| `token affine` | never | gone | X may happen only once |
+| `token linear` | never | gone, and you can't forget it | X must be cleaned up |
 
-A **permit** is used up by whoever requires it:
+An **`affine` token** is used up by whoever requires it:
 
 ```go
-//pact:permit CanVote(term int)
+//pact:token affine CanVote(term int)
 
 //pact:requires CanVote(term)
 func vote(term int) {}
@@ -103,10 +103,10 @@ func twice(term int) {
 }
 ```
 
-A **must** is a permit that has to be used up, on every path:
+A **`linear` token** has to be used up, on every path:
 
 ```go
-//pact:must Open(f *File)
+//pact:token linear Open(f *File)
 
 type File struct{}
 
@@ -211,7 +211,7 @@ slice or string, and fields marked `const` (see below).
 A panic is a way out of a function, so pact checks it like a `return`:
 
 ```go
-//pact:must Held(name string)
+//pact:token linear Held(name string)
 
 //pact:assume provides Held(name)
 //pact:assume nopanic
@@ -242,28 +242,27 @@ The usual fix is `defer`. Pact also infers `nopanic` automatically for any
 function whose Go body it can prove won't panic, across packages; write
 `//pact:nopanic` to make that an explicit, checked requirement on the function.
 
-When a call panics, its `provides` lines don't happen. Use `always` for
-something that is true either way. Here, a failed commit still closes the
-transaction, so the deferred rollback is fine:
+When a call panics, its `provides` lines don't happen. Here, `Commit` is
+inferred `nopanic` and provides `Closed(tx)`, so the deferred rollback is fine:
 
 ```go
 type Tx struct{}
 
-//pact:must Live(tx *Tx)
+//pact:token linear Live(tx *Tx)
 //pact:fact Closed(tx *Tx)
 
 //pact:assume provides Live(tx)
 func begin() (tx *Tx) { return &Tx{} }
 
 //pact:requires Live(tx)
-//pact:always Closed(tx)
+//pact:provides Closed(tx)
 func (tx *Tx) Commit() {
 	//pact:use Live(tx)
 	//pact:assume Closed(tx)
 }
 
 //pact:requires Live(tx) or Closed(tx)
-//pact:always Closed(tx)
+//pact:provides Closed(tx)
 func (tx *Tx) Rollback() {
 	//pact:use Live(tx) or Closed(tx)
 	//pact:assume Closed(tx)
@@ -298,7 +297,7 @@ but can't close it or lose it:
 ```go
 type File struct{}
 
-//pact:must Open(f *File)
+//pact:token linear Open(f *File)
 
 //pact:requires Open(f)
 //pact:assume nopanic
@@ -366,13 +365,17 @@ func shout(m *msg) {
 }
 ```
 
-Once nobody will change it again, `freeze` lets everyone read it:
+Once nobody will change it again, a `becomes` rule lets everyone read it:
 
 ```go
+//pact:fact Frozen(m *msg)
+//pact:rule (m *msg) Frozen(m) gives read Own(m)
+//pact:rule Own(m) becomes Frozen(m)
+
 func share() {
 	m := &msg{id: 2}
 	m.body = "final"
-	//pact:freeze m
+	//pact:turn Own(m) into Frozen(m)
 	go func() { fmt.Println(m.body) }()
 	fmt.Println(size(m))
 	m.body = "oops" // error: writing m.body needs Own(m)
@@ -497,10 +500,11 @@ func start() {
 }
 ```
 
-A channel can carry permits too. It needs a named type:
+A channel can carry tokens too. It needs a named type:
 
 ```go
-//pact:carries Own(v)
+//pact:on send requires Own(v)
+//pact:on recv provides Own(v) if ok
 type jobs chan *job
 
 func produce(ch jobs) {
@@ -527,7 +531,7 @@ name with `=`, and swap between the two with `fold` and `unfold`:
 ```go
 type Conn struct{}
 
-//pact:must Up(c *Conn)
+//pact:token linear Up(c *Conn)
 
 //pact:assume provides Up(c)
 func dial() (c *Conn) { return &Conn{} }
@@ -542,7 +546,7 @@ type Session struct {
 	conn *Conn
 }
 
-//pact:must Active(s *Session) = Up(s.conn)
+//pact:token linear Active(s *Session) = Up(s.conn)
 
 //pact:provides Active(s) && s != nil
 func NewSession() (s *Session) {
@@ -592,7 +596,7 @@ Passing the buffer on is fine if the next function makes the same promise.
 | `... which isn't established here` | nothing on this path provides it, or it was used up | call what provides it, or add `requires` to your own function |
 | `... which holds only if err == nil` | you haven't checked the error yet | check it first |
 | `... is held on only some of the paths here` | one branch used it up and another didn't | treat both branches the same way |
-| `... is still held at this return` | a `must` was forgotten | use it up, `defer` its cleanup, or `provides` it to your caller |
+| `... is still held at this return` | a `linear` token was forgotten | use it up, `defer` its cleanup, or `provides` it to your caller |
 | `... is still held if f panics` | cleanup would be skipped | `defer` it, or mark `f` as `nopanic` |
 | `... needs Own(x)` | you touched owned data | take the lock, or add `reads x` or `writes x` |
 | `... was only borrowed and isn't held any more` | the function used up something it was lent | say `requires` if that is intended |

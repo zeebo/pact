@@ -18,7 +18,7 @@ type (
 
 // This node may still vote in term t. Granting a vote uses it up.
 //
-//pact:permit CanVote(r *Replica, t Term)
+//pact:token affine CanVote(r *Replica, t Term)
 
 // The vote for candidate c in term t is on disk.
 //

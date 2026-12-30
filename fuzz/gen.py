@@ -437,7 +437,7 @@ def own(d,st,lv):
             if st['m'] is None or wild:
                 out+=['select {',f'case t, ok := <-c:','\tif ok {','\t\trcv(t)','\t\tw(t)','\t\tt.n = 3',f'\t\t{y} = t','\t}','default:','}']; st[y]='?'
         elif r<.69:
-            if h=='own' or wild: st[x]='frz'; out+=[f'frz({x})',f'//pact:freeze {x}']
+            if h=='own' or wild: st[x]='frz'; out+=[f'frz({x})',f'//pact:turn Own({x}) into Frozen({x})']
         elif r<.73:
             if (h=='own' and not st['m']) or wild:
                 st[x]='?'; st['b']=1; out+=[f'g = &Bank{{s: {x}}}',f'bld(g)']
@@ -478,7 +478,7 @@ def own(d,st,lv):
             if k==0:
                 out+=['{','\to := &EmbS{}','\tmadeEmb(o)','\to.Mutate()','}']
             elif k==1:
-                out+=['{','\to := &EmbS{}','\tmadeEmb(o)','\tfrzEmb(o)','\t//pact:freeze o','\to.Mutate()','}']
+                out+=['{','\to := &EmbS{}','\tmadeEmb(o)','\tfrzEmb(o)','\t//pact:turn Own(o) into FrozenEmb(o)','\to.Mutate()','}']
             else:
                 out+=['{','\to := &EmbS{}','\tmadeEmb(o)','\tdropEmb(o)','\to.Mutate()','}']
         else:
@@ -505,7 +505,7 @@ for i in range(N):
             b=['{','\tg.mu.RLock()','\trlk(g)',f'\th{i}sneak(g.s)','\trulk(g)','\tg.mu.RUnlock()','}']+b
             helper=['//pact:borrows read Own(s)',f'func h{i}sneak(s *S) {{','\tr(s)','\t_ = s.n','}','']
         else:
-            b=['{','\tf := &S{}','\tmade(f)','\tfrz(f)','\t//pact:freeze f',f'\th{i}sneak(f)','}']+b
+            b=['{','\tf := &S{}','\tmade(f)','\tfrz(f)','\t//pact:turn Own(f) into Frozen(f)',f'\th{i}sneak(f)','}']+b
             helper=['//pact:requires Frozen(s)',f'func h{i}sneak(s *S) {{','\tsneakSpawn()','\tgo func() {','\t\t<-sneakGo','\t\tr(s)','\t\t_ = s.n','\t\tsneakAck <- struct{}{}','\t}()','}','']
     L+=[f'func H{i}(c Ch) {{','\to1, o2, o3 := &S{}, &S{}, &S{}','\tmade(o1)','\tmade(o2)','\tmade(o3)','\tg := &Bank{s: &S{}}','\tmade(g.s)','\tbld(g)','\tk1 := b()','\t_, _, _, _, _ = o1, o2, o3, g, k1']+ind(b)+['}','']+helper
 

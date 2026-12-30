@@ -3,7 +3,7 @@ package db
 
 import "errors"
 
-//pact:must Open(tx *Tx)
+//pact:token linear Open(tx *Tx)
 //pact:fact Closed(tx *Tx)
 
 type conn struct{ open bool }
@@ -13,7 +13,6 @@ func (c *conn) commit() error {
 	return nil
 }
 
-//pact:strict
 type Tx struct {
 	c    *conn
 	rows int
@@ -45,7 +44,8 @@ func (tx *Tx) Exec(q string) error {
 }
 
 //pact:requires Open(tx)
-//pact:always Closed(tx)
+//pact:provides Closed(tx)
+//pact:assume nopanic
 func (tx *Tx) Commit() error {
 	//pact:use Open(tx)
 	//pact:assume Closed(tx)
@@ -53,7 +53,8 @@ func (tx *Tx) Commit() error {
 }
 
 //pact:requires Open(tx) or Closed(tx)
-//pact:always Closed(tx)
+//pact:provides Closed(tx)
+//pact:assume nopanic
 func (tx *Tx) Rollback() error {
 	//pact:use Open(tx) or Closed(tx)
 	//pact:assume Closed(tx)
@@ -63,5 +64,4 @@ func (tx *Tx) Rollback() error {
 	return nil
 }
 
-//pact:free
 func (tx *Tx) String() string { return "tx" }

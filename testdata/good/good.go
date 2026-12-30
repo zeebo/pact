@@ -91,7 +91,7 @@ func alias() {
 	}
 }
 
-//pact:must Region()
+//pact:token linear Region()
 
 //pact:nopanic
 func swap(a, b *int, s []int) int {
@@ -176,7 +176,7 @@ type session struct {
 	tx *db.Tx
 }
 
-//pact:must Live(s *session) = db.Open(s.tx)
+//pact:token linear Live(s *session) = db.Open(s.tx)
 
 //pact:provides Live(s) && s != nil if err == nil
 func newSession() (s *session, err error) {
@@ -210,7 +210,8 @@ type msg struct {
 	body string
 }
 
-//pact:carries Own(v)
+//pact:on send requires Own(v)
+//pact:on recv provides Own(v) if ok
 type msgs chan *msg
 
 func produce(ch msgs) {
@@ -235,10 +236,14 @@ func consume(ch msgs) {
 	}
 }
 
+//pact:fact Frozen(x *msg)
+//pact:rule (x *msg) Frozen(x) gives read Own(x)
+//pact:rule Own(x) becomes Frozen(x)
+
 func share() {
 	m := &msg{id: 2}
 	m.body = "x"
-	//pact:freeze m
+	//pact:turn Own(m) into Frozen(m)
 	go func() { fmt.Println(m.body) }()
 	fmt.Println(m.body, m.id)
 }

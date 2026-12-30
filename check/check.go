@@ -308,6 +308,7 @@ type checker struct {
 	consts           map[string]bool
 	confined         map[string]bool
 	owned            map[string]bool
+	assumedConsts    map[string]bool
 	recovers         map[string]bool
 	special          map[string]bool // types with operations or marked fields
 
@@ -363,7 +364,7 @@ type directive struct {
 	text   string
 }
 
-var contractVerbs = []string{"requires", "provides", "always", "borrows", "clears", "reads", "writes", "nopanic", "noreturn", "goexit", "noescape", "never", "confined", "fn", "free", "pure"}
+var contractVerbs = []string{"requires", "provides", "borrows", "clears", "reads", "writes", "nopanic", "exits", "noescape", "never", "confined", "fn", "pure"}
 
 func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
 	for _, g := range groups {
@@ -402,7 +403,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 		contracts: map[string]*Contract{}, tokens: map[string]*TokenDecl{}, defs: map[string]*Def{}, ops: map[string]*TypeOp{},
 		invariants: map[string][]Invariant{}, structInvariants: map[string][]Invariant{}, zeroUnsafeInv: map[string]bool{}, elemInvariants: map[string][]Invariant{}, zeroUnsafeElem: map[string]bool{}, mapInvariants: map[string][]Invariant{}, varInvariants: map[*types.Var][]Invariant{}, loopInvs: map[ast.Stmt][]directive{}, litDirs: map[*ast.FuncLit][]directive{}, litVar: map[*ast.FuncLit]*types.Var{}, pure: map[string]bool{}, pureDefs: map[string][]pureDef{}, pureZero: map[string]term{},
 		rules:  new([]Rule),
-		consts: map[string]bool{}, confined: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
+		consts: map[string]bool{}, assumedConsts: map[string]bool{}, confined: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
 		side: map[string]*types.Package{}, sidePaths: map[string]bool{},
 		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideConfined: map[string]bool{}, sideOwned: map[string]bool{},
 		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{},
@@ -1257,7 +1258,7 @@ func (c *checker) hasSpecObligation(ct *Contract) bool {
 			continue
 		}
 		switch cl.Verb {
-		case "nopanic", "goexit", "never", "provides", "always":
+		case "nopanic", "exits", "never", "provides":
 			return true
 		case "requires":
 			if slices.ContainsFunc(cl.A, c.hasMust) {
@@ -1289,7 +1290,7 @@ func (c *checker) matters(ct *Contract) bool {
 		switch cl.Verb {
 		case "requires", "borrows", "clears", "confined":
 			return true
-		case "provides", "always":
+		case "provides":
 			if slices.ContainsFunc(cl.A, c.hasMust) {
 				return true
 			}
@@ -1799,7 +1800,7 @@ func (c *checker) inferNoPanic(decls map[*ast.FuncDecl]*Contract, needLocalBodie
 					return false, false
 				}
 				if ct := c.contract(orig); ct != nil {
-					if ct.has("noreturn") {
+					if ct.exitsProcess() {
 						return false, true
 					}
 					if ct.has("nopanic") {
@@ -2088,11 +2089,6 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	var typeInvs []typeMark
 	var ops []typeMark
 	var guardeds []guardedMark
-	type strictMark struct {
-		n   *types.Named
-		pos token.Pos
-	}
-	strict := map[string]strictMark{}
 	var toks, rules []directive
 	for _, file := range c.files {
 		var spans [][2]token.Pos
@@ -2118,7 +2114,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 					continue
 				}
 				switch d.verb {
-				case Fact, Permit, Must, Abstract:
+				case Fact, "token":
 					c.used[d.pos] = true
 					toks = append(toks, d)
 				case "rule":
@@ -2171,13 +2167,8 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 							c.sideOwned[k] = true
 						}
 						guardeds = append(guardeds, guardedMark{st, k, d})
-					case "carries":
-						on("send requires " + d.text)
-						on("recv provides " + d.text + " if ok")
 					case "on":
 						on(d.text)
-					case "strict":
-						strict[typeKey(n)] = strictMark{n, d.pos}
 					case "invariant":
 						typeInvs = append(typeInvs, typeMark{n, d})
 					case "assume":
@@ -2202,9 +2193,20 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						vars := c.fieldVars(stTyp, f)
 						for _, d := range parseDirectives(f.Doc, f.Comment) {
 							if d.verb == "assume" {
-								if v, _ := cutWord(d.text); v == "invariant" {
+								v, rest := cutWord(d.text)
+								if v == "invariant" {
 									c.used[d.pos] = true
 									c.errorf(d.pos, "invariant can't be assumed")
+								} else if v == "const" && strings.TrimSpace(rest) == "" {
+									c.used[d.pos] = true
+									for _, fv := range vars {
+										fk := fieldKeyOf(stKey, fv)
+										c.consts[fk] = true
+										c.assumedConsts[fk] = true
+										if c.reading != "" {
+											c.sideConsts[fk] = true
+										}
+									}
 								}
 								continue
 							}
@@ -2336,11 +2338,25 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	// Token declarations, then their definitions, which may use other tokens.
 	defs := map[*TokenDecl]func(){}
 	for _, d := range toks {
-		head, def, hasDef := strings.Cut(d.text, " = ")
+		kind := d.verb
+		text := d.text
+		if d.verb == "token" {
+			k, rest := cutWord(text)
+			if k != Permit && k != Must && k != Abstract {
+				c.errorf(d.pos, "want //pact:token affine|linear|abstract Name(x Type, ...)")
+				continue
+			}
+			kind, text = k, rest
+		}
+		head, def, hasDef := strings.Cut(text, " = ")
 		name, params, ok := strings.Cut(head, "(")
 		e, err := parser.ParseExpr("func(" + params)
 		if !ok || err != nil || !token.IsIdentifier(name) {
-			c.errorf(d.pos, "want //pact:%s Name(x Type, ...)", d.verb)
+			if d.verb == "token" {
+				c.errorf(d.pos, "want //pact:token %s Name(x Type, ...)", kind)
+			} else {
+				c.errorf(d.pos, "want //pact:%s Name(x Type, ...)", d.verb)
+			}
 			continue
 		}
 		if path != preludePath && c.tokens[preludePath+"."+name] != nil {
@@ -2356,7 +2372,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 		if sig == nil {
 			continue
 		}
-		td := &TokenDecl{Key: path + "." + name, Kind: d.verb}
+		td := &TokenDecl{Key: path + "." + name, Kind: kind}
 		for v := range sig.Params().Variables() {
 			td.Params = append(td.Params, canonType(v.Type()))
 			td.Loose = append(td.Loose, types.IsInterface(v.Type()) || v.Type() == types.Typ[types.Invalid])
@@ -2365,7 +2381,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 		if c.tokens[td.Key] != nil {
 			c.errorf(d.pos, "%s is declared twice", name)
 		}
-		if d.verb == Abstract && (hasDef || len(td.Params) == 0) {
+		if kind == Abstract && (hasDef || len(td.Params) == 0) {
 			c.errorf(d.pos, "an abstract token needs a parameter, and gets its definition from a field")
 		}
 		c.tokens[td.Key] = td
@@ -2392,7 +2408,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						bad = true
 					}
 					if a.Token != "" && (td.Kind == Fact && c.kind(a.Token) != Fact || td.Kind == Permit && c.kind(a.Token) == Must) {
-						c.errorf(d.pos, "a %s can't stand for the %s %s", td.Kind, c.kind(a.Token), c.show(a))
+						c.errorf(d.pos, "a %s can't stand for the %s %s", kindLabel(td.Kind), kindLabel(c.kind(a.Token)), c.show(a))
 						bad = true
 					}
 				}
@@ -2474,7 +2490,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 				c.errorf(d.pos, "%s: %v", fn.Name(), err)
 				continue
 			}
-			trusts := d.verb != "requires" && d.verb != "fn" && d.verb != "free"
+			trusts := d.verb != "requires" && d.verb != "fn"
 			if where == "extern" && trusts && !d.assume {
 				c.errorf(d.pos, "the body of %s can't be checked from here: use //pact:assume %s", fn.Name(), d.verb)
 			}
@@ -2513,11 +2529,6 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 						where = "extern"
 					}
 					decls[d] = attach(fn, where, d.Doc)
-					if recv := fn.Signature().Recv(); recv != nil && decls[d] == nil && c.contract(fn) == nil {
-						if _, ok := strict[typeKey(recv.Type())]; ok {
-							c.errorf(d.Name.Pos(), "%s has no contract, but its type is strict (use //pact:free if it needs none)", d.Name.Name)
-						}
-					}
 				}
 				if d.Body != nil && c.reading == "" && recovers(c.info, d.Body) {
 					if k := funcKey(fn); k != "" {
@@ -2566,18 +2577,6 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 	for _, cm := range confinedMarks {
 		if !c.hasAccessKey(cm.stKey) {
 			c.errorf(cm.d.pos, "confined field %s must belong to a struct with access rules (//pact:guarded, //pact:owned, or //pact:on read/write)", cm.f.Name())
-		}
-	}
-	for _, k := range slices.Sorted(maps.Keys(strict)) {
-		sm := strict[k]
-		mset := types.NewMethodSet(types.NewPointer(sm.n))
-		for sel := range mset.Methods() {
-			if len(sel.Index()) <= 1 {
-				continue
-			}
-			if fn, ok := sel.Obj().(*types.Func); ok && c.contract(fn) == nil {
-				c.errorf(sm.pos, "%s has no contract, but its type %s is strict (use //pact:free if it needs none)", fn.Name(), sm.n.Obj().Name())
-			}
 		}
 	}
 	return decls
@@ -2755,6 +2754,9 @@ func (c *checker) where(stTyp types.Type, stKey string, v *types.Var, d directiv
 	k := &compiler{c: c, pos: d.pos, lookup: func(name string) (symbol, error) {
 		obj, idx, _ := types.LookupFieldOrMethod(ptr, true, c.pkg, name)
 		if _, ok := obj.(*types.Var); !ok {
+			if name == "v" {
+				return symbol{t: recvPH, typ: ptr, typeKey: stKey}, nil
+			}
 			return symbol{}, fmt.Errorf("unknown field %s", name)
 		}
 		t, typ, tk, behindPtr, err := c.fieldPathWithKey(recvPH, ptr, stKey, false, idx, false)
@@ -2781,7 +2783,7 @@ func (c *checker) where(stTyp types.Type, stKey string, v *types.Var, d directiv
 	bad := false
 	for _, a := range as {
 		if a.Token == "" || c.kind(a.Token) != Permit {
-			c.errorf(d.pos, "a field can only stand for permits, not %s", c.show(a))
+			c.errorf(d.pos, "a field can only stand for affine tokens, not %s", c.show(a))
 			bad = true
 		}
 	}
@@ -2864,7 +2866,7 @@ func (c *checker) typeOp(n *types.Named, d directive) error {
 	}
 	for _, cl := range ct.Clauses {
 		if op == "send" && slices.ContainsFunc(cl.A, c.hasMust) {
-			return fmt.Errorf("a channel can't carry a must, because an unread value would lose it")
+			return fmt.Errorf("a channel can't carry a linear token, because an unread value would lose it")
 		}
 	}
 	spec.Clauses = append(spec.Clauses, ct.Clauses...)
@@ -3311,7 +3313,7 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 			return r, fmt.Errorf("only one token can become another")
 		}
 		if c.kind(as[0].Token) == Fact && c.kind(r.Then.Token) != Fact && !strings.HasPrefix(r.Then.Token, readPrefix) {
-			return r, fmt.Errorf("a fact can't become the %s %s, because a fact can be used again and again", c.kind(r.Then.Token), c.show(r.Then))
+			return r, fmt.Errorf("a fact can't become the %s %s, because a fact can be used again and again", kindLabel(c.kind(r.Then.Token)), c.show(r.Then))
 		}
 		return r, nil
 	}
@@ -3321,7 +3323,7 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 	r.Then = then[0]
 	if r.Then.Token != "" {
 		if c.kind(r.Then.Token) != Fact && !strings.HasPrefix(r.Then.Token, readPrefix) {
-			return r, fmt.Errorf("a rule can't give the permit %s, because it could be used again and again", c.show(r.Then))
+			return r, fmt.Errorf("a rule can't give the %s %s, because it could be used again and again", kindLabel(c.kind(r.Then.Token)), c.show(r.Then))
 		}
 	} else if !last {
 		owned := false

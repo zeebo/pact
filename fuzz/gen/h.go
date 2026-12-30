@@ -5,7 +5,7 @@ import (
 	"math/rand/v2"
 )
 
-//pact:must Open(v int)
+//pact:token linear Open(v int)
 //pact:fact Closed(v int)
 //pact:fact Synced(v int)
 
@@ -76,7 +76,7 @@ func mke() (v int, err error) {
 func mk1() int { next++; st[next+1000] = 1; return next + 1000 }
 
 //pact:requires Open(v)
-//pact:assume always Closed(v)
+//pact:assume provides Closed(v)
 //pact:assume nopanic
 func eat(v int) {
 	if st[v] != 1 {
@@ -87,7 +87,7 @@ func eat(v int) {
 }
 
 //pact:requires Open(v) or Closed(v)
-//pact:assume always Closed(v)
+//pact:assume provides Closed(v)
 //pact:assume nopanic
 func rel(v int) {
 	if st[v] == 0 {
@@ -143,7 +143,7 @@ func mkeTyped() (v int, err *myErr) {
 }
 
 //pact:requires Open(v)
-//pact:assume always Closed(v)
+//pact:assume provides Closed(v)
 //pact:assume nopanic
 func eatInt(v int) int {
 	if st[v] != 1 {

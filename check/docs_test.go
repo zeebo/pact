@@ -16,9 +16,9 @@ func TestEverythingDocumented(t *testing.T) {
 	}
 	ref := string(b)
 	verbs := slices.Concat(contractVerbs,
-		[]string{Fact, Permit, Must, Abstract, "rule"},                                        // package level
-		[]string{"owned", "guarded", "carries", "on", "strict", "const", "where", "guards", "invariant"}, // types and fields
-		[]string{"assume", "assert", "use", "turn", "freeze", "fold", "unfold"},               // bodies
+		[]string{Fact, "token", "rule"},                                        // package level
+		[]string{"owned", "guarded", "on", "const", "where", "guards", "invariant"}, // types and fields
+		[]string{"assume", "assert", "use", "turn", "fold", "unfold"},               // bodies
 		[]string{"distrust"}, // workspace
 	)
 	for _, v := range verbs {
@@ -32,8 +32,8 @@ func TestEverythingDocumented(t *testing.T) {
 		}
 	}
 	for line := range strings.Lines(prelude) {
-		for _, kind := range []string{Fact, Permit, Must, Abstract} {
-			if rest, ok := strings.CutPrefix(line, "//pact:"+kind+" "); ok {
+		for _, prefix := range []string{"//pact:fact ", "//pact:token affine ", "//pact:token linear ", "//pact:token abstract "} {
+			if rest, ok := strings.CutPrefix(line, prefix); ok {
 				name, _, _ := strings.Cut(rest, "(")
 				if !strings.Contains(ref, "| `"+name+"(") {
 					t.Errorf("prelude token %s isn't in the prelude table", name)

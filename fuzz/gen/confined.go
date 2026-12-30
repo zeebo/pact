@@ -68,7 +68,7 @@ func (cs *CStore) bufView() (r []byte) {
 	return cs.mu.buf
 }
 
-//pact:permit CIterValid(it *CIter)
+//pact:token affine CIterValid(it *CIter)
 type CIter struct {
 	buf []byte
 }

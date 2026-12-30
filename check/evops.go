@@ -997,7 +997,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				case nextKey != "" && ev.Field != nil && nextKey != typeKey(ev.Field.Type()) && f.special[nextKey]:
 					f.report(pos, "a pointer to %s would escape its access rules", fieldLabel)
 					reportedEscape = true
-				case f.consts[fk]:
+				case f.consts[fk] && !f.assumedConsts[fk]:
 					f.report(pos, "a pointer to the const field %s could change it", fieldLabel)
 					reportedEscape = true
 				case ownedElem != nil:
@@ -1922,7 +1922,7 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 			}
 			return
 		}
-		if meta.fieldKey != "" && f.consts[meta.fieldKey] {
+		if meta.fieldKey != "" && f.consts[meta.fieldKey] && !f.assumedConsts[meta.fieldKey] {
 			f.report(pos, "%s is const, so it can only be set when the struct is built", label)
 			return
 		}

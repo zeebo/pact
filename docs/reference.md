@@ -22,20 +22,16 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 | Directive | Goes on | Kind | In short |
 |---|---|---|---|
 | [`fact`](#fact) | package | built in | declares something that never becomes false |
-| [`permit`](#permit) | package | built in | declares something used up by whoever requires it |
-| [`must`](#must) | package | built in | a permit that can't be forgotten |
-| [`abstract`](#abstract) | package | built in | a token that each field defines |
+| [`token`](#token) | package | built in | declares a unique resource (`affine`, `linear`, or `abstract`) |
 | [`rule`](#rule) | package | built in | how tokens follow from each other |
 | [`requires`](#requires) | function | built in | the caller needs this |
 | [`provides`](#provides) | function | built in | the caller gets this |
-| [`always`](#always) | function | built in | the caller gets this even after a panic |
 | [`borrows`](#borrows) | function | built in | the caller needs this, and keeps it |
+| [`clears`](#clears) | function | built in | clears an affine token if held |
 | [`nopanic`](#nopanic) | function | built in | can't panic |
-| [`noreturn`](#noreturn) | function | built in | ends the process |
-| [`goexit`](#goexit) | function | built in | ends the goroutine (runs defers, never returns) |
+| [`exits`](#exits) | function | built in | ends the process or goroutine |
 | [`never`](#never) | function | built in | what won't be done to a parameter |
 | [`fn`](#fn) | function | built in | a contract for a function parameter |
-| [`free`](#free) | function | built in | has nothing to say |
 | [`pure`](#pure) | method | built in | deterministic value getter usable in contracts |
 | [`reads`](#reads-writes), [`writes`](#reads-writes) | function | shorthand | needs access to owned data |
 | [`noescape`](#noescape) | function | shorthand | doesn't keep a parameter |
@@ -45,16 +41,13 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 | [`guards`](#guards) | field | shorthand | what a lock protects |
 | [`invariant`](#invariant) | field, struct, slice/map type, local var, loop | built in | facts or comparisons that always hold for a field, struct, slice/map elements, local variable, or loop |
 | [`on`](#on) | type | built in | what an operation needs or gives |
-| [`strict`](#strict) | type | built in | every method needs a contract |
 | [`owned`](#owned) | struct type or anonymous struct field | shorthand | fields need `Own` |
 | [`guarded`](#guarded) | struct type or anonymous struct field | shorthand | lock inside struct guards its fields |
-| [`carries`](#carries) | channel type | shorthand | sending hands permits over |
-| [`assume`](#assume) | body, or before a contract | built in | believe this |
+| [`assume`](#assume) | body, field, or before a contract | built in | believe this |
 | [`assert`](#assert) | body | built in | check this |
-| [`use`](#use) | body | built in | use up a permit |
+| [`use`](#use) | body | built in | use up a token |
 | [`turn`](#turn) | body | built in | apply a `becomes` rule |
 | [`fold`](#fold-unfold), [`unfold`](#fold-unfold) | body | built in | swap a token with its definition |
-| [`freeze`](#freeze) | body | shorthand | nobody will change this again |
 | [`distrust`](#distrust) | workspace contract | built in | reject a dependency's assumptions |
 
 ## How to write things
@@ -100,14 +93,14 @@ addresses have no name.
 several joined by `&&`. What it provides can be a comparison too, as in
 `provides x != nil if err == nil`.
 
-**`read P(x)`** is the read-only version of a permit. Whoever holds `P(x)`, or
+**`read P(x)`** is the read-only version of an affine token. Whoever holds `P(x)`, or
 only `read P(x)`, can lend out `read P(x)`. Nobody can hold both `P(x)` and
 `read P(x)`.
 
 **Comments** can follow after `//`:
 
 ```go
-//pact:permit Ticket(n int) // one per seat
+//pact:token affine Ticket(n int) // one per seat
 ```
 
 **Placement.** Contracts belong in the comment directly above the function. Put
@@ -142,14 +135,21 @@ func handle(id int) {
 }
 ```
 
-### `permit`
+### `token`
 
-`//pact:permit Name(x T, ...)`
+`//pact:token affine Name(x T, ...)`
 
-There is only one, and requiring it uses it up. It can also go unused.
+`//pact:token linear Name(x T, ...)`
+
+`//pact:token abstract Name(x T, ...)`
+
+Declares a unique resource token.
+
+**`affine`** — there is only one, and requiring it uses it up. It can also go
+unused.
 
 ```go
-//pact:permit Turn(player int)
+//pact:token affine Turn(player int)
 
 //pact:requires Turn(player)
 func move(player int) {}
@@ -164,15 +164,11 @@ func cheat(player int) {
 func pass(player int) {}
 ```
 
-### `must`
-
-`//pact:must Name(x T, ...)`
-
-A permit that has to be used up on every path out of a function, including
-panics, or handed to the caller with `provides`.
+**`linear`** — a unique token that has to be used up on every path out of a
+function, including panics, or handed to the caller with `provides`.
 
 ```go
-//pact:must Rented(car string)
+//pact:token linear Rented(car string)
 
 //pact:assume provides Rented(car)
 func rent(car string) {}
@@ -187,22 +183,19 @@ func joyride(car string) {
 } // error: Rented(car) is still held at this return
 ```
 
-**A definition** can follow a `fact`, `permit` or `must`, after `=`. See
-[`fold`](#fold-unfold). A fact can only stand for facts and comparisons, and a
-permit can't stand for a must.
+**A definition** can follow a `fact`, `token affine`, or `token linear`, after
+`=`. See [`fold`](#fold-unfold). A fact can only stand for facts and
+comparisons, and an affine token can't stand for a linear token.
 
-### `abstract`
-
-`//pact:abstract Name(x T, ...)`
-
-Has no meaning until a field gives it one with [`where`](#where). It lets one
-contract, such as that of `Lock`, mean something different for every lock.
+**`abstract`** — has no meaning until a field gives it one with
+[`where`](#where). It lets one contract, such as that of `Lock`, mean something
+different for every lock.
 
 A contract line that mentions an abstract token is skipped for fields that don't
 define it. So pact ignores locks that nobody described.
 
 ```go
-//pact:abstract Slot(s any)
+//pact:token abstract Slot(s any)
 
 type Sem struct{}
 
@@ -212,7 +205,7 @@ func (s *Sem) Take() {}
 //pact:requires Slot(s)
 func (s *Sem) Put() {}
 
-//pact:permit Tape(d *Drive)
+//pact:token affine Tape(d *Drive)
 
 type Drive struct{}
 
@@ -266,7 +259,7 @@ func example(n int) {
 `//pact:rule A becomes B`
 
 One token can be exchanged for another, with [`turn`](#turn). A `fact` can't
-become a `permit` or `must`, because a fact can be reused.
+become an `affine` or `linear` token, because a fact can be reused.
 
 Without a typed binder list `(x T, ...)`, names in a rule stand for any value.
 With one, bound names carry their Go type, allowing pure method calls and field
@@ -285,11 +278,10 @@ method with a matching contract. With `assume`, pact believes that they all do.
 
 | Directive | The caller | The body |
 |---|---|---|
-| `requires A` | must have A, and gives up permits | has A at the start |
+| `requires A` | must have A, and gives up unique tokens | has A at the start |
 | `provides A` | gets A | must have A when it returns |
-| `always A` | gets A, even if the call panics | must have A on every way out |
 | `borrows A` | must have A, and keeps it | has A at the start, and must still have it on every way out |
-| `clears A` | loses permit A (and `read A`) if held, before `provides` and on panic | nothing required |
+| `clears A` | loses affine token A (and `read A`) if held, before `provides` and on panic | nothing required |
 
 ### `requires`
 
@@ -305,11 +297,11 @@ With `or`, either one will do. The body starts with one of them, without knowing
 which:
 
 ```go
-//pact:must Raised(flag int)
+//pact:token linear Raised(flag int)
 //pact:fact Lowered(flag int)
 
 //pact:requires Raised(flag) or Lowered(flag)
-//pact:always Lowered(flag)
+//pact:provides Lowered(flag)
 func lower(flag int) {
 	//pact:use Raised(flag) or Lowered(flag)
 	//pact:assume Lowered(flag)
@@ -327,7 +319,7 @@ func twice(flag int) {
 `//pact:provides A`, `//pact:provides A if err == nil`,
 `//pact:provides A if ok && err == nil`
 
-If the call panics, it provides nothing. See [`always`](#always).
+If the call panics, it provides nothing.
 
 With a condition (one comparison or several joined by `&&`), the caller must
 establish every part of the condition before using A, via `if` or tagged
@@ -354,14 +346,6 @@ func example(s string) {
 }
 ```
 
-### `always`
-
-`//pact:always A`
-
-Like `provides`, but also true if the call panics. It can't have a condition or
-mention a result, because a panic returns nothing. The [guide](guide.md#panics)
-shows why a commit needs it.
-
 ### `borrows`
 
 `//pact:borrows A`
@@ -369,10 +353,10 @@ shows why a commit needs it.
 The caller has A again afterwards, even if the call panics. The body may lend A
 on, but not use it up.
 
-Two borrowed permits in one call must be different ones:
+Two borrowed unique tokens in one call must be different ones:
 
 ```go
-//pact:permit Account(id int)
+//pact:token affine Account(id int)
 
 //pact:borrows Account(from)
 //pact:borrows Account(to)
@@ -388,14 +372,14 @@ func toSelf(a int) {
 
 `//pact:clears A`
 
-`A` must be a permit (not a `must`, `fact`, `read` permit, or comparison),
-without `if`, `or`, or result references. Calling the function removes `A` (and
-`read A`) from the caller's state if held—both on panic and before any
-`provides` clauses take effect—without failing if `A` isn't held. This models
-Go's iterator pattern:
+`A` must be an `affine` token (not a `linear` token, `fact`, `read` token, or
+comparison), without `if`, `or`, or result references. Calling the function
+removes `A` (and `read A`) from the caller's state if held—both on panic and
+before any `provides` clauses take effect—without failing if `A` isn't held.
+This models Go's iterator pattern:
 
 ```go
-//pact:permit IterReady(it *Iter)
+//pact:token affine IterReady(it *Iter)
 
 type Iter struct{}
 
@@ -456,28 +440,27 @@ process if `f` panics.
 Inside a function body, `//pact:assume nopanic` can be placed directly above
 (or on the same line as) any statement or block (`{ ... }`, `if`, `for`,
 `switch`, `select`, assignment, call, `defer`, etc.) to assume that operations
-within that statement or block do not panic. Other checks (locks, `must`
+within that statement or block do not panic. Other checks (locks, `linear`
 tokens, `confined`, invariants, `requires`) still apply inside the span, and
 the assumption is reported by `pact.Audit` (`-audit`).
 
-### `noreturn`
+### `exits`
 
-`//pact:assume noreturn`
+`//pact:assume exits process`
 
-The function ends the process, like `os.Exit`. Nothing after a call to it has to
-be checked. It can't be proven, so it needs `assume`.
+`//pact:exits goroutine`
 
-### `goexit`
+`//pact:assume exits goroutine`
 
-`//pact:goexit`
+Marks a function that never returns normally:
 
-`//pact:assume goexit`
-
-The function terminates the current goroutine, like `runtime.Goexit` or
-`testing.TB.Fatal`. Code after a call to it is unreachable on the normal path,
-while defers run (unrecoverably) and held `must` tokens or borrows are still
-checked for leaks. Without `assume`, pact verifies that the body has no
-reachable normal return.
+- **`exits process`** ends the process, like `os.Exit`. Nothing after a call to
+  it has to be checked. It can't be proven, so it needs `assume`.
+- **`exits goroutine`** terminates the current goroutine, like `runtime.Goexit`
+  or `testing.TB.Fatal`. Code after a call to it is unreachable on the normal
+  path, while defers run (unrecoverably) and held `linear` tokens or borrows are
+  still checked for leaks. Without `assume`, pact verifies that the body has no
+  reachable normal return.
 
 ### `never`
 
@@ -532,8 +515,8 @@ after it returns.
 `//pact:writes x` is shorthand for `borrows Own(x)`.
 
 For parameters whose type is [`owned`](#owned). Calling a pointer-receiver method
-on a by-value field while holding only read access (`reads`, `RLock`, or
-`Frozen`) requires the method to have [`noescape`](#noescape) and `never write`
+on a by-value field while holding only read access (`reads` or `RLock`)
+requires the method to have [`noescape`](#noescape) and `never write`
 on its receiver; pact infers both from Go bodies and checks explicit promises on
 interfaces and bodyless methods.
 
@@ -566,13 +549,6 @@ func example(s []int) {
 
 The argument can be a function literal, a plain function, or a parameter that has
 the same `fn` lines. Method values aren't supported. Wrap them in a literal.
-
-### `free`
-
-`//pact:free`
-
-The function has nothing to say. It only matters for types marked
-[`strict`](#strict).
 
 ### `pure`
 
@@ -659,12 +635,16 @@ another slice—is reported. `append` is accepted when the base is `nil`, a
 composite literal, `s[:k:k]`, `s[:cap(s)]`, `slices.Clip(s)`, or an unaliased
 fresh local or named-result slice built in place with `x = append(x, ...)`.
 
+Writing `//pact:assume const` lets contracts rely on the field being constant
+while skipping write checks in the declaring package (and appears in `-pact.audit`).
+
 ### `where`
 
 `//pact:where Token(field) = A`
 
-Says what an [`abstract`](#abstract) token means for this field. `A` can mention
-the field and the struct's other `const` fields. It can only be permits.
+Says what an [`abstract`](#token) token means for this field. `A` can mention
+`v` (a pointer to the enclosing struct), the field, and the struct's other
+`const` fields. It can only be `affine` tokens.
 
 Whatever A stands for starts out inside the field, so building the struct uses it
 up. It can be something that [`on new`](#on) provides for the struct itself, which
@@ -933,7 +913,7 @@ Fields marked `const` don't count for `read`. `on new provides ...` is trusted
 and appears in the audit.
 
 ```go
-//pact:permit Writer(j *Journal)
+//pact:token affine Writer(j *Journal)
 
 // Journal can be read by anyone, but has one writer.
 //
@@ -974,24 +954,6 @@ func badToken() Token {
 
 A channel type with rules must be used by name. Converting it to a plain
 `chan T` is reported, because the rules would be lost.
-
-### `strict`
-
-`//pact:strict`
-
-Every method of the type (including promoted methods from embedded types), in
-the package that declares it, needs a contract. Use [`free`](#free) for those
-with nothing to say. This catches a new method that forgot to say what it needs.
-
-```go
-//pact:strict
-type Handle struct{}
-
-//pact:free
-func (h *Handle) Name() string { return "" }
-
-func (h *Handle) Read() {} // error: Read has no contract, but its type is strict
-```
 
 ### `owned`
 
@@ -1044,14 +1006,6 @@ func (s *Store) Count() int {
 }
 ```
 
-### `carries`
-
-`//pact:carries A`
-
-Shorthand, on a channel type, for `on send requires A` and
-`on recv provides A if ok`. A can't be a `must`, because a value that is never
-received would lose it.
-
 ## Inside a body
 
 These are statements. They take effect where they stand, and can name any local
@@ -1064,9 +1018,9 @@ closure captures it and something reassigns it.
 
 A holds from here on. Pact believes it. This is where tokens come from.
 
-In front of `provides`, `always`, `borrows`, `nopanic`, `noreturn`, `never` or
-`noescape`, it means that the body isn't checked against that line. Everything
-else in the body still is.
+In front of `provides`, `borrows`, `nopanic`, `exits`, `never`, `noescape`,
+`pure`, `confined`, or a field `const`, it means that the implementation isn't
+checked against that line. Everything else still is.
 
 Every `assume` appears in the audit:
 `go vet -vettool=$(which pactvet) -pact.audit ./...`
@@ -1097,7 +1051,7 @@ func example(n int) {
 
 `//pact:use A`
 
-Use up a permit. For the function that really does the work, such as the body of
+Use up a token. For the function that really does the work, such as the body of
 `Close`. It appears in the audit too, because it is a claim that the work is done.
 
 ### `turn`
@@ -1107,7 +1061,7 @@ Use up a permit. For the function that really does the work, such as the body of
 Give up A for B, if a [`rule`](#rule) says that A becomes B.
 
 ```go
-//pact:permit Draft(id int)
+//pact:token affine Draft(id int)
 //pact:fact Published(id int)
 //pact:rule Draft(id) becomes Published(id)
 
@@ -1118,13 +1072,6 @@ func publish(id int) {
 }
 ```
 
-### `freeze`
-
-`//pact:freeze x`
-
-Shorthand for `turn Own(x) into Frozen(x)`. From here on, anyone may read `x` and
-nobody may write it.
-
 ### `fold`, `unfold`
 
 `//pact:fold Name(x)` gives up what `Name(x)` stands for, and gives you `Name(x)`.
@@ -1134,8 +1081,8 @@ something](guide.md#structs-that-hold-something).
 
 ### On function literals
 
-Contract directives (`requires`, `provides`, `always`, `borrows`, `clears`,
-`reads`, `writes`, `nopanic`, `noreturn`, `goexit`, `noescape`, `fn`) can be
+Contract directives (`requires`, `provides`, `borrows`, `clears`,
+`reads`, `writes`, `nopanic`, `exits`, `noescape`, `fn`) can be
 placed directly above a single-variable function literal declaration
 (`f := func(...) { ... }` or `var f = func(...) { ... }`) or at the top of its
 body. The variable must not be reassigned or have its address taken, and using
@@ -1144,7 +1091,7 @@ named function).
 
 `requires` and `nopanic` can also stand at the top of a function literal in a
 `go` statement, naming either outer variables or the literal's own parameters.
-`requires` moves those permits into the goroutine. See [Handing data to another
+`requires` moves those tokens into the goroutine. See [Handing data to another
 goroutine](guide.md#handing-data-to-another-goroutine).
 
 ## Workspace contracts
@@ -1163,11 +1110,10 @@ These tokens can be used without declaring or importing anything.
 
 | Token | Kind | Means |
 |---|---|---|
-| `Own(x)` | permit | the right to read and write what `x` points to |
-| `Frozen(x)` | fact | what `x` points to never changes again. It gives `read Own(x)` |
+| `Own(x)` | affine | the right to read and write what `x` points to |
 | `Inside(m)` | abstract | what the lock `m` protects |
-| `Locked(m)` | must | `m` has to be unlocked |
-| `RLocked(m)` | must | `m` has to be read-unlocked |
+| `Locked(m)` | linear | `m` has to be unlocked |
+| `RLocked(m)` | linear | `m` has to be read-unlocked |
 
 `Shared(x)` is another way to write `read Own(x)`.
 
@@ -1187,11 +1133,11 @@ The prelude has contracts for:
   `slices.Insert`, `slices.Replace`, `maps.Clone`, `maps.Copy`, `time.Now`,
   `time.Since`, `time.Until`, and `encoding/binary` `AppendUint16`/`32`/`64`
 - `errors.New`, `errors.Join`, and `fmt.Errorf`
-- `os.Exit`, `log.Fatal`, `log.Fatalf` and `log.Fatalln` (`noreturn`)
+- `os.Exit`, `log.Fatal`, `log.Fatalf` and `log.Fatalln` (`exits process`)
 - `runtime.Goexit` and `testing.TB` / `*testing.T` / `*testing.B` / `*testing.F`
-  `Fatal`, `Fatalf`, `FailNow`, `Skip`, `Skipf`, and `SkipNow` (`goexit`)
+  `Fatal`, `Fatalf`, `FailNow`, `Skip`, `Skipf`, and `SkipNow` (`exits goroutine`)
 - `io.Reader`, `io.Writer`, and the `Read` and `Write` methods of a few common
   types, which don't keep the buffer
 
 Everything there is written with the directives on this page. The only names pact
-itself knows are the ones the shorthands expand to: `Own`, `Frozen` and `Inside`.
+itself knows are the ones the shorthands expand to: `Own` and `Inside`.

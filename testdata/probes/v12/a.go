@@ -1,6 +1,6 @@
 package v12
 
-//pact:must Open(v int)
+//pact:token linear Open(v int)
 
 var next int
 

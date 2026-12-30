@@ -81,9 +81,10 @@ random branches and panics, and prints `UNSOUND` if one breaks its contract.
 
 | Where | What |
 |---|---|
+| `internal/events`, `internal/lower` | lowering `go/ssa` into pact's event IR |
 | `check/contract.go`, `check/check.go` | parsing directives, declarations, and what packages export |
-| `check/flow.go`, `check/expr.go`, `check/call.go` | following a function's paths |
+| `check/flow.go`, `check/evflow.go`, `check/evops.go`, `check/evcall.go` | following a function's paths on events |
+| `check/summaries.go`, `check/shallow.go`, `check/slice.go` | package-level `never`, escape, and slice summaries |
 | `check/state.go` | what is known at a point, and how branches merge |
 | `check/logic.go` | the solver for comparisons |
-| `check/never.go` | `never` clauses |
 | `check/prelude` | ownership, locks and the standard library, written in pact |

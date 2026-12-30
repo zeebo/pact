@@ -860,7 +860,7 @@ func (f *fn) evLitContract(anon *events.Func, forGo bool) *Contract {
 			ct.Clauses = append(ct.Clauses, Clause{Verb: "nopanic", Assumed: d.assume})
 			continue
 		}
-		if forGo && d.verb != "requires" && d.verb != "borrows" && d.verb != "noreturn" && d.verb != "goexit" {
+		if forGo && d.verb != "requires" && d.verb != "borrows" && d.verb != "exits" {
 			f.report(d.pos, "//pact:%s isn't understood on a go statement", d.verb)
 			continue
 		}
@@ -1500,7 +1500,7 @@ func (f *fn) evCompileLoopInv(g *events.GhostData) (Invariant, bool) {
 			bad = true
 		}
 		if a.Token != "" && f.kind(a.Token) != Fact {
-			fail("an invariant can only hold facts and comparisons, not the %s %s", f.kind(a.Token), f.show(a))
+			fail("an invariant can only hold facts and comparisons, not the %s %s", kindLabel(f.kind(a.Token)), f.show(a))
 			bad = true
 		}
 	}

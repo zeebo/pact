@@ -1001,8 +1001,8 @@ func (f *fn) evPerformCall(bs *evBlockState, ef *events.Func, ev events.Event, o
 		places[recvPH] = append(embPlaces, places[recvPH]...)
 	}
 
-	isGoExit := ct != nil && ct.has("goexit")
-	safe := probeFnSafe || (ct != nil && ct.has("noreturn"))
+	isGoExit := ct != nil && ct.exitsGoroutine()
+	safe := probeFnSafe || (ct != nil && ct.exitsProcess())
 
 	var retBounds []retBound
 	var retNonNil uint64
@@ -1172,15 +1172,6 @@ func (f *fn) evPerformCall(bs *evBlockState, ef *events.Func, ev events.Event, o
 		give()
 		clearToks()
 		resetMutated()
-		if ct != nil {
-			for _, cl := range ct.Clauses {
-				if cl.Verb == "always" {
-					for _, a := range f.evLine(pos, cl, b, places) {
-						f.give(a, nil, pos)
-					}
-				}
-			}
-		}
 		recoverable := !isGoExit && (fun == nil || fun.FullName() != "runtime.Goexit")
 		f.mayPanicKind(pos, name, recoverable, isGoExit)
 		f.st = st
@@ -1224,7 +1215,7 @@ func (f *fn) evPerformCall(bs *evBlockState, ef *events.Func, ev events.Event, o
 	}
 	if ct != nil {
 		for _, cl := range ct.Clauses {
-			if cl.Verb == "provides" || cl.Verb == "always" {
+			if cl.Verb == "provides" {
 				for _, a := range f.evLine(pos, cl, b, places) {
 					f.give(a, b.atoms(cl.If), pos)
 				}
@@ -1263,7 +1254,7 @@ func (f *fn) evPerformCall(bs *evBlockState, ef *events.Func, ev events.Event, o
 		}
 	}
 
-	if ct != nil && ct.has("noreturn") {
+	if ct != nil && ct.exitsProcess() {
 		f.learn(eq("true", "false"))
 	} else if isGoExit {
 		f.learn(eq("true", "false"))

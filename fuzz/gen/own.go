@@ -13,7 +13,7 @@ type S struct{ n int }
 //pact:nopanic
 func (s *S) readVal() int { return s.n }
 
-//pact:permit GuardTok(k int)
+//pact:token affine GuardTok(k int)
 
 type UnguardedBank struct {
 	//pact:guards GuardTok(k)
@@ -96,7 +96,16 @@ type Bank struct {
 	s *S
 }
 
-//pact:carries Own(v)
+//pact:fact Frozen(s *S)
+//pact:rule (s *S) Frozen(s) gives read Own(s)
+//pact:rule Own(s) becomes Frozen(s)
+
+//pact:fact FrozenEmb(s *EmbS)
+//pact:rule (s *EmbS) FrozenEmb(s) gives read Own(s)
+//pact:rule Own(s) becomes FrozenEmb(s)
+
+//pact:on send requires Own(v)
+//pact:on recv provides Own(v) if ok
 type Ch chan *S
 
 // The oracle: who holds each object right now.

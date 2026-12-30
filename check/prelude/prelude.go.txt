@@ -27,26 +27,19 @@ import (
 
 // Own is the right to read and write what x points to.
 //
-//pact:permit Own(x any)
-
-// Frozen means that what x points to never changes again.
-//
-//pact:fact Frozen(x any)
-
-//pact:rule Frozen(x) gives read Own(x)
-//pact:rule Own(x) becomes Frozen(x)
+//pact:token affine Own(x any)
 
 // ---- locks ----
 
 // Inside is whatever a lock protects. Each lock field says what that is with
 // //pact:where Inside(mu) = ... A lock without a definition is left alone.
 //
-//pact:abstract Inside(m any)
+//pact:token abstract Inside(m any)
 
 // Locked and RLocked are the duty to unlock.
 //
-//pact:must Locked(m any)
-//pact:must RLocked(m any)
+//pact:token linear Locked(m any)
+//pact:token linear RLocked(m any)
 
 //pact:assume nopanic
 //pact:assume provides Locked(m) && Inside(m)
@@ -98,55 +91,55 @@ var _ = errors.Join
 //pact:assume provides err != nil
 var _ = fmt.Errorf
 
-//pact:assume noreturn
+//pact:assume exits process
 var _ = os.Exit
 
-//pact:assume noreturn
+//pact:assume exits process
 var _ = log.Fatal
 
-//pact:assume noreturn
+//pact:assume exits process
 var _ = log.Fatalf
 
-//pact:assume noreturn
+//pact:assume exits process
 var _ = log.Fatalln
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = runtime.Goexit
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = testing.TB.Fatal
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = testing.TB.Fatalf
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = testing.TB.FailNow
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = testing.TB.Skip
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = testing.TB.Skipf
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = testing.TB.SkipNow
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = (*testing.T).Fatal
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = (*testing.T).Fatalf
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = (*testing.T).FailNow
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = (*testing.T).Skip
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = (*testing.T).Skipf
 
-//pact:assume goexit
+//pact:assume exits goroutine
 var _ = (*testing.T).SkipNow
 
 //pact:assume nopanic

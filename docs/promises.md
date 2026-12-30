@@ -4,9 +4,9 @@ If pact reports nothing, and everything it was told to assume is true, then on
 every path through the functions it checked:
 
 - every `requires` was met when the call was made
-- no permit was used twice
-- no `must` was forgotten, even if something panicked
-- every `provides`, `always`, `borrows`, `nopanic` and `never` was kept
+- no unique token was used twice
+- no `linear` token was forgotten, even if something panicked
+- every `provides`, `borrows`, `nopanic` and `never` was kept
 
 Pact never guesses. If it can't prove something, it reports it, even if the code
 is right.
@@ -58,7 +58,7 @@ the code follows your protocol, not that the protocol is correct.
   expression on it, or calling a helper method on a lock field that neither names
   its abstract tokens nor is read-only and non-escaping.
 - Calling a pointer-receiver method on a by-value field under read-only access
-  (`RLock`, `reads`, `Frozen`) when `noescape` and `never write` can't be
+  (`RLock`, `reads`) when `noescape` and `never write` can't be
   inferred from Go source (such as interface or bodyless methods) and aren't
   promised explicitly.
 

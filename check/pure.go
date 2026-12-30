@@ -540,7 +540,7 @@ func (c *checker) compileInvariant(key string, d directive, lookup func(string) 
 			bad = true
 		}
 		if a.Token != "" && c.kind(a.Token) != Fact {
-			c.errorf(d.pos, "an invariant can only hold facts and comparisons, not the %s %s", c.kind(a.Token), c.show(a))
+			c.errorf(d.pos, "an invariant can only hold facts and comparisons, not the %s %s", kindLabel(c.kind(a.Token)), c.show(a))
 			bad = true
 		}
 	}

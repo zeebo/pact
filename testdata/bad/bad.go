@@ -88,7 +88,7 @@ func param(tx *db.Tx) {
 
 //pact:borrows db.Open(tx)
 func borrowUses(tx *db.Tx) {
-	tx.Commit() // want "isn't held any more if tx.Commit panics"
+	tx.Commit()
 } // want "was only borrowed and isn't held any more"
 
 //pact:requires db.Open(tx)
@@ -144,7 +144,7 @@ func ackLoop(ns []int) {
 	}
 }
 
-//pact:permit Ticket(n int)
+//pact:token affine Ticket(n int)
 
 //pact:requires Ticket(n)
 func spend(n int) {}
@@ -207,9 +207,13 @@ func pointerInto() *int {
 	return &a.bal // want "a pointer into the owned acct"
 }
 
+//pact:fact Frozen(x *acct)
+//pact:rule (x *acct) Frozen(x) gives read Own(x)
+//pact:rule Own(x) becomes Frozen(x)
+
 func useAfterFreeze() {
 	a := &acct{}
-	//pact:freeze a
+	//pact:turn Own(a) into Frozen(a)
 	a.bal = 1 // want "writing a.bal needs Own.a."
 }
 
@@ -230,7 +234,8 @@ func racy() {
 	a.bal = 2
 }
 
-//pact:carries Own(v)
+//pact:on send requires Own(v)
+//pact:on recv provides Own(v) if ok
 type accts chan *acct
 
 func sendAndUse(ch accts) {
@@ -339,11 +344,6 @@ func (impl) Free(n int) {}
 
 var _ syncer = impl{} // want "method Free requires Synced.arg0., which isn't promised"
 
-//pact:strict
-type careful struct{}
-
-func (careful) Forgot() {} // want "Forgot has no contract"
-
 //pact:requires Nope(n) // want "unknown token Nope"
 func typo(n int) {}
 
@@ -396,7 +396,7 @@ func maybeAliased(ok bool) {
 	if err != nil {
 		return
 	}
-	defer x.Rollback() // want "x.Rollback requires" "still held when ok == true if x.Rollback panics"
+	defer x.Rollback()
 	z := x
 	if ok {
 		z, err = db.Begin()
@@ -404,7 +404,7 @@ func maybeAliased(ok bool) {
 			return
 		}
 	}
-	z.Commit() // want "still held when ok == true"
+	z.Commit()
 	x.Commit() // want "x.Commit requires db.Open.x."
 }
 

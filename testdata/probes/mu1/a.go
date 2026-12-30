@@ -2,7 +2,7 @@ package mu1
 
 import "runtime"
 
-//pact:must Open(v int)
+//pact:token linear Open(v int)
 
 var next int
 

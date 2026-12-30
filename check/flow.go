@@ -1372,6 +1372,9 @@ func (c *checker) hasConst(t types.Type) types.Type {
 			prefix := k + "."
 			anonPrefix := k + "$"
 			for ck := range c.consts {
+				if c.assumedConsts[ck] {
+					continue
+				}
 				if strings.HasPrefix(ck, prefix) || strings.HasPrefix(ck, anonPrefix) {
 					return t
 				}
@@ -1437,8 +1440,8 @@ func (f *fn) finish(vals []term, pos token.Pos) {
 	if f.trackRet && !f.st.dead() {
 		f.recordRetBounds(vals)
 	}
-	if f.contract.proves("goexit") {
-		f.report(pos, "%s says goexit, so it must not return normally", f.name)
+	if f.contract.provesExitsGoroutine() {
+		f.report(pos, "%s says exits goroutine, so it must not return normally", f.name)
 	}
 	b := slices.Clone(f.bind)
 	for i, t := range vals {
@@ -1453,7 +1456,7 @@ func (f *fn) finish(vals []term, pos token.Pos) {
 	f.returnBorrows(pos, "at this return")
 	var todo []Clause
 	for _, cl := range f.contract.Clauses {
-		if cl.Verb == "provides" || cl.Verb == "always" {
+		if cl.Verb == "provides" {
 			todo = append(todo, cl)
 		}
 	}
@@ -1713,13 +1716,6 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 		when = "if " + why + " exits"
 	}
 	f.returnBorrows(pos, when)
-	for _, cl := range f.contract.Clauses {
-		if cl.Verb == "always" && !cl.Assumed {
-			for _, a := range f.meaning(cl.A) {
-				f.take(a, pos, when+", "+f.name+" still provides")
-			}
-		}
-	}
 	f.leaks(pos, when)
 }
 

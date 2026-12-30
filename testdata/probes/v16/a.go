@@ -92,7 +92,7 @@ L:
 
 // must tokens still checked in a span
 //
-//pact:must Open(v int)
+//pact:token linear Open(v int)
 
 var next int
 

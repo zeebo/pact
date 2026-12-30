@@ -6,15 +6,15 @@ import "sync"
 //pact:owned
 type state struct{ term int }
 
-//pact:permit Pair(a, b *state) = Own(a) && Own(b)
+//pact:token affine Pair(a, b *state) = Own(a) && Own(b)
 
-//pact:must Sess(a *state) = Own(a)
+//pact:token linear Sess(a *state) = Own(a)
 
-//pact:permit Wrapped(a *state) = Pair(a, a)
+//pact:token affine Wrapped(a *state) = Pair(a, a)
 
 //pact:fact Seen(n int)
 
-//pact:permit Tagged(a *state, n int) = Own(a) && Seen(n)
+//pact:token affine Tagged(a *state, n int) = Own(a) && Seen(n)
 
 // unfold while holding only read access
 //pact:borrows read Pair(a, b)
@@ -98,7 +98,7 @@ func ok3(a, b *state) int {
 
 var _ sync.Mutex
 
-//pact:permit Tok(n int) = Seen(n)
+//pact:token affine Tok(n int) = Seen(n)
 
 //pact:requires Tok(n)
 func spend(n int) {}
@@ -112,7 +112,7 @@ func u09(n int) {
 	spend(n)
 }
 
-//pact:must Job(n int) = Seen(n)
+//pact:token linear Job(n int) = Seen(n)
 
 //pact:assume provides Job(n) && Seen(n)
 func start(n int) {}

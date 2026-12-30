@@ -17,15 +17,15 @@ import (
 // Kinds of token.
 const (
 	Fact     = "fact"     // once true, always true; copy freely
-	Permit   = "permit"   // unique; may be dropped
-	Must     = "must"     // unique; must be given up
+	Permit   = "affine"   // unique; may be dropped
+	Must     = "linear"   // unique; must be given up
 	Abstract = "abstract" // stands for something else in each field that defines it
 )
 
 const preludePath = "pact/prelude"
 
-// Own is only special as the meaning of the shorthands reads, writes, owned
-// and freeze. The prelude declares it.
+// Own is only special as the meaning of the shorthands reads, writes, and
+// owned. The prelude declares it.
 const Own = preludePath + ".Own"
 
 const readPrefix = "read " // marks the read-only version of a permit
@@ -96,7 +96,7 @@ type Assert struct {
 }
 
 // A Clause is one line of a contract. The verb is requires, provides, always,
-// borrows, nopanic, noreturn, never or free.
+// borrows, clears, nopanic, exits, never, confined, fn, or pure.
 type Clause struct {
 	Verb    string
 	A       []Assert
@@ -320,6 +320,18 @@ func (c *Contract) has(verb string) bool {
 // proves reports whether the body must be shown to satisfy verb.
 func (c *Contract) proves(verb string) bool {
 	return c != nil && slices.ContainsFunc(c.Clauses, func(cl Clause) bool { return cl.Verb == verb && !cl.Assumed })
+}
+
+func (c *Contract) exitsProcess() bool {
+	return c != nil && slices.ContainsFunc(c.Clauses, func(cl Clause) bool { return cl.Verb == "exits" && cl.Op == "process" })
+}
+
+func (c *Contract) exitsGoroutine() bool {
+	return c != nil && slices.ContainsFunc(c.Clauses, func(cl Clause) bool { return cl.Verb == "exits" && cl.Op == "goroutine" })
+}
+
+func (c *Contract) provesExitsGoroutine() bool {
+	return c != nil && slices.ContainsFunc(c.Clauses, func(cl Clause) bool { return cl.Verb == "exits" && cl.Op == "goroutine" && !cl.Assumed })
 }
 
 func (c *Contract) never(param int, op string) bool {
@@ -1374,7 +1386,7 @@ func (k *compiler) token(call *ast.CallExpr) (Assert, error) {
 	a := Assert{Token: d.Key}
 	if read {
 		if d.Kind != Permit && d.Kind != Abstract {
-			return a, fmt.Errorf("only a permit has a read version, and %s is a %s", name, d.Kind)
+			return a, fmt.Errorf("only an affine token has a read version, and %s is a %s", name, kindLabel(d.Kind))
 		}
 		a.Token = readPrefix + d.Key
 	}
@@ -1433,8 +1445,14 @@ func (k *compiler) resolve(fun ast.Expr) *TokenDecl {
 // fits checks the type of a token argument.
 func (c *checker) fits(s symbol, d *TokenDecl, i int, free bool) error {
 	if d.Key == Own && s.typ != nil && !free {
-		if _, ptr := under(s.typ).(*types.Pointer); ptr && c.owned[typeKey(s.typ)] {
-			return nil
+		if _, ptr := under(s.typ).(*types.Pointer); ptr {
+			tk := s.typeKey
+			if tk == "" {
+				tk = typeKey(s.typ)
+			}
+			if c.owned[tk] {
+				return nil
+			}
 		}
 		if s.behindPtr {
 			if _, isSt := under(s.typ).(*types.Struct); isSt {
@@ -1480,6 +1498,21 @@ func (c *checker) fits(s symbol, d *TokenDecl, i int, free bool) error {
 		return fmt.Errorf("has type %s, but the token wants %s", got, want)
 	}
 	return nil
+}
+
+func kindLabel(k string) string {
+	switch k {
+	case Fact:
+		return "fact"
+	case Permit:
+		return "affine token"
+	case Must:
+		return "linear token"
+	case Abstract:
+		return "abstract token"
+	default:
+		return k
+	}
 }
 
 func (c *checker) kind(key string) string {
@@ -1553,12 +1586,9 @@ func typeContainsConfineableSeen(t types.Type, seen map[types.Type]bool) bool {
 func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *types.Signature) error {
 	from := k.c.pkg.Path()
 	switch verb {
-	case "nopanic", "free", "noreturn", "goexit", "pure":
+	case "nopanic", "pure":
 		if text != "" {
 			return fmt.Errorf("%s takes no arguments", verb)
-		}
-		if verb == "noreturn" && !assume {
-			return fmt.Errorf("noreturn can't be proven: use //pact:assume noreturn")
 		}
 		if verb == "pure" {
 			if err := validatePureSig(sig); err != nil {
@@ -1567,6 +1597,20 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		}
 		ct.Clauses = append(ct.Clauses, Clause{Verb: verb, Assumed: assume, From: from})
 		return nil
+	case "exits":
+		switch strings.TrimSpace(text) {
+		case "process":
+			if !assume {
+				return fmt.Errorf("exits process can't be proven: use //pact:assume exits process")
+			}
+			ct.Clauses = append(ct.Clauses, Clause{Verb: "exits", Op: "process", Assumed: assume, From: from})
+			return nil
+		case "goroutine":
+			ct.Clauses = append(ct.Clauses, Clause{Verb: "exits", Op: "goroutine", Assumed: assume, From: from})
+			return nil
+		default:
+			return fmt.Errorf("want exits process or exits goroutine")
+		}
 	case "noescape", "never":
 		if strings.TrimSpace(text) == "" {
 			return fmt.Errorf("%s needs something after it", verb)
@@ -1689,7 +1733,7 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		}
 		ct.Clauses = append(ct.Clauses, Clause{Verb: "confined", Op: op, Param: resIdx, A: as, Assumed: assume, From: from})
 		return nil
-	case "requires", "provides", "always", "borrows", "clears", "reads", "writes":
+	case "requires", "provides", "borrows", "clears", "reads", "writes":
 	default:
 		return fmt.Errorf("unknown directive %q", verb)
 	}
@@ -1746,25 +1790,22 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 				return fmt.Errorf("a conditional requires can't offer a choice")
 			}
 			if a.Token != "" && k.c.kind(a.Token) != Fact {
-				return fmt.Errorf("a conditional requires can only require facts and comparisons, not the %s %s", k.c.kind(a.Token), k.c.show(a))
+				return fmt.Errorf("a conditional requires can only require facts and comparisons, not the %s %s", kindLabel(k.c.kind(a.Token)), k.c.show(a))
 			}
 		}
 		if verb == "clears" {
 			if a.Token == "" {
-				return fmt.Errorf("clears only applies to permits, not comparisons")
+				return fmt.Errorf("clears only applies to affine tokens, not comparisons")
 			}
 			if strings.HasPrefix(a.Token, readPrefix) {
-				return fmt.Errorf("clears applies to a permit, not a read permit")
+				return fmt.Errorf("clears applies to an affine token, not a read token")
 			}
 			if k.c.kind(a.Token) != Permit {
-				return fmt.Errorf("clears only applies to permits, not the %s %s", k.c.kind(a.Token), k.c.show(a))
+				return fmt.Errorf("clears only applies to affine tokens, not the %s %s", kindLabel(k.c.kind(a.Token)), k.c.show(a))
 			}
 		}
 	}
 	cl.A = as
-	if verb == "always" && mentionsResult(as) {
-		return fmt.Errorf("always can't mention a result, because a panic returns none")
-	}
 	if verb != "provides" {
 		if mentionsResult(as) {
 			return fmt.Errorf("%s can't mention a result", verb)
@@ -1844,8 +1885,8 @@ func (c *checker) refines(impl, spec *Contract) string {
 	if spec.proves("nopanic") && !impl.has("nopanic") {
 		return "isn't known to be nopanic"
 	}
-	if spec.proves("goexit") && !impl.has("goexit") && !impl.has("noreturn") {
-		return "isn't known to goexit"
+	if spec.provesExitsGoroutine() && !impl.exitsGoroutine() && !impl.exitsProcess() {
+		return "isn't known to exit the goroutine"
 	}
 	for _, cl := range spec.Clauses {
 		if cl.Verb == "never" && !cl.Assumed && !impl.never(cl.Param, cl.Op) {
@@ -1978,7 +2019,7 @@ func (c *checker) refines(impl, spec *Contract) string {
 			continue
 		}
 		switch k.verb {
-		case "provides", "always":
+		case "provides":
 			if c.hasMust(a) {
 				return "provides " + c.show(a) + ", which nobody would know to give up"
 			}
@@ -2014,15 +2055,8 @@ func (c *checker) refines(impl, spec *Contract) string {
 		if _, ok := im[k]; ok || believed[k] {
 			continue
 		}
-		if k.verb == "provides" || k.verb == "always" {
-			if _, ok := im[item{"always", k.s}]; ok {
-				continue
-			}
+		if k.verb == "provides" {
 			if len(a.Cmp) == 1 || (a.Token != "" && c.kind(a.Token) == Fact) || len(a.Or) > 0 {
-				verbs := []string{"always"}
-				if k.verb == "provides" {
-					verbs = append(verbs, "provides")
-				}
 				var combined []Clause
 				for _, cl := range spec.Clauses {
 					if cl.Verb == "requires" || cl.Verb == "borrows" {
@@ -2030,11 +2064,11 @@ func (c *checker) refines(impl, spec *Contract) string {
 					}
 				}
 				for _, cl := range impl.Clauses {
-					if slices.Contains(verbs, cl.Verb) {
+					if cl.Verb == "provides" {
 						combined = append(combined, cl)
 					}
 				}
-				st := stateWith(e.cond, combined, append(verbs, "requires", "borrows")...)
+				st := stateWith(e.cond, combined, "provides", "requires", "borrows")
 				if entailsAssert(st, a) {
 					continue
 				}

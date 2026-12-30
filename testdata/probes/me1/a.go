@@ -3,8 +3,8 @@ package me1
 type Log struct{}
 
 //pact:fact Durable(l *Log, n int)
-//pact:must Open(v int)
-//pact:permit Tick(v int)
+//pact:token linear Open(v int)
+//pact:token affine Tick(v int)
 
 //pact:assume provides Durable(l, n) if err == nil
 func (l *Log) Sync(n int) (err error) { return nil }

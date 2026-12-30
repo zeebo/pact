@@ -93,7 +93,7 @@ type wrongField struct {
 }
 
 type notPermit struct {
-	//pact:where Inside(mu) = Durable(l, n) // want "can only stand for permits"
+	//pact:where Inside(mu) = Durable(l, n) // want "can only stand for affine tokens"
 	mu Spin
 	//pact:const
 	l *Log
@@ -125,7 +125,7 @@ type flying struct{}
 //pact:on send requires Turn(v) // want "on send is for channel types"
 type notChan struct{}
 
-//pact:permit Turn(n int)
+//pact:token affine Turn(n int)
 
 //pact:on send requires Turn(v)
 //pact:on recv provides Turn(v) if ok
@@ -147,7 +147,7 @@ type Log struct{}
 
 //pact:fact Durable(l *Log, n int)
 //pact:rule Durable(l, n) && m <= n gives Durable(l, m)
-//pact:rule Durable(l, n) gives Turn(n) // want "can't give the permit"
+//pact:rule Durable(l, n) gives Turn(n) // want "can't give the affine token"
 //pact:rule Turn(n) gives Durable(l, n) // want "only start from facts"
 
 //pact:assume provides Durable(l, n) if err == nil
@@ -169,9 +169,13 @@ func batch(l, other *Log, lo, hi int) {
 	}
 }
 
+//pact:fact Frozen(x *badFrozenMsg)
+//pact:rule (x *badFrozenMsg) Frozen(x) gives read Own(x)
+//pact:rule Own(x) becomes Frozen(x)
+
 func noRule(n int) {
 	//pact:assume Turn(n)
-	//pact:turn Turn(n) into Frozen(n) // want "no rule says|Own is for"
+	//pact:turn Turn(n) into Frozen(n) // want "no rule says|has type int"
 }
 
 type RW struct {
@@ -284,13 +288,13 @@ func conv() io.Writer { // want "doesn't promise never"
 	return &badWriter{}
 }
 
-//pact:noreturn // want "noreturn can't be proven"
+//pact:exits process // want "exits process can't be proven"
 func forever() {}
 
-//pact:permit Own(x int) // want "already in the prelude"
+//pact:token affine Own(x int) // want "already in the prelude"
 
-//pact:permit Blank(e *envelope)
-//pact:must Unsealed(e *envelope)
+//pact:token affine Blank(e *envelope)
+//pact:token linear Unsealed(e *envelope)
 
 //pact:on new provides Blank(v)
 type envelope struct{ n int }
@@ -347,13 +351,13 @@ type tally struct {
 	n  int
 }
 
-//pact:permit Counted(mu sync.Mutex)
+//pact:token affine Counted(mu sync.Mutex)
 
 func unmade() *tally {
 	return &tally{} // want "puts something inside mu, which needs Counted"
 }
 
-//pact:must Ready(n int)
+//pact:token linear Ready(n int)
 
 //pact:assume provides Ready(n) if ok && err == nil
 func prepare2(n int) (ok bool, err error) { return true, nil }
@@ -443,7 +447,7 @@ func unhashableLookup(m map[any]int, k any) bool {
 }
 
 //pact:fact BadFact(n int)
-//pact:permit BadPermit(n int)
+//pact:token affine BadPermit(n int)
 //pact:rule BadFact(n) becomes BadPermit(n) // want "a fact can't become"
 
 //pact:requires BadFact("nope") // want "has type untyped string, but the token wants int"
@@ -1167,7 +1171,7 @@ func badLockedGenericBoxTransitive() LockedType {
 	return genericBoxCaller[LockedType]() // want "making a LockedType requires Impossible"
 }
 
-//pact:permit OneShotTok()
+//pact:token affine OneShotTok()
 
 //pact:on new requires OneShotTok()
 type OneShotBad struct{ n int }
@@ -1179,7 +1183,7 @@ func badOneShotTwice() (OneShotBad, OneShotBad) {
 
 // ---- negative tests for embedded guarded/access-controlled structs ----
 
-//pact:permit EmbGuarded(mu sync.Mutex)
+//pact:token affine EmbGuarded(mu sync.Mutex)
 
 //pact:on new provides EmbGuarded(v.mu)
 //pact:on read borrows read EmbGuarded(v.mu)
@@ -1355,11 +1359,11 @@ func badPureMutableField(h *invMutableHolder) int {
 	return 0
 }
 
-//pact:permit InvPermit(x int)
+//pact:token affine InvPermit(x int)
 //pact:fact InvFact(x int)
 
 type badInvDecls struct {
-	//pact:invariant InvPermit(a) // want "an invariant can only hold facts and comparisons, not the permit"
+	//pact:invariant InvPermit(a) // want "an invariant can only hold facts and comparisons, not the affine token"
 	a int
 	//pact:invariant InvFact(a) // want "unknown name a"
 	b int
@@ -1466,12 +1470,12 @@ func badDeferRecoverZeroUnnamed(cancel func(), f func()) (invRoot, error) {
 
 // ---- goexit negative tests ----
 
-//pact:goexit
+//pact:exits goroutine
 func badGoexitReturns(t *testing.T, cond bool) {
 	if cond {
 		t.Fatal("boom")
 	}
-} // want "badGoexitReturns says goexit, so it must not return normally"
+} // want "badGoexitReturns says exits goroutine, so it must not return normally"
 
 //pact:requires Ready(n)
 func badGoexitLeak(t *testing.T, n int) {
@@ -1618,7 +1622,7 @@ func badCtxErrReassigned(ctx context.Context) (err error) {
 
 // ---- conditional requires negative tests ----
 
-//pact:requires Turn(n) if ok // want "a conditional requires can only require facts and comparisons, not the permit Turn"
+//pact:requires Turn(n) if ok // want "a conditional requires can only require facts and comparisons, not the affine token Turn"
 func badCondRequiresPermit(n int, ok bool) {}
 
 //pact:requires InvValidRoot(m.Get()) if m.IsSome()
@@ -1720,7 +1724,7 @@ func badPureFloatEq() badTaggedOutcome {
 
 // ---- //pact:clears negative tests ----
 
-//pact:permit BadIterReady(it *badIter)
+//pact:token affine BadIterReady(it *badIter)
 
 type badIter struct{}
 
@@ -1771,19 +1775,19 @@ func badIterGoClears(it *badIter) {
 	}
 }
 
-//pact:clears Ready(n) // want "clears only applies to permits, not the must Ready"
+//pact:clears Ready(n) // want "clears only applies to affine tokens, not the linear token Ready"
 func badClearsMust(n int) {}
 
-//pact:clears InvValidRoot(r) // want "clears only applies to permits, not the fact InvValidRoot"
+//pact:clears InvValidRoot(r) // want "clears only applies to affine tokens, not the fact InvValidRoot"
 func badClearsFact(r invRoot) {}
 
-//pact:clears read BadIterReady(it) // want "clears applies to a permit, not a read permit"
+//pact:clears read BadIterReady(it) // want "clears applies to an affine token, not a read token"
 func badClearsRead(it *badIter) {}
 
-//pact:clears n > 0 // want "clears only applies to permits, not comparisons"
+//pact:clears n > 0 // want "clears only applies to affine tokens, not comparisons"
 func badClearsCmp(n int) {}
 
-//pact:permit BadStepReady(x any)
+//pact:token affine BadStepReady(x any)
 
 type badStepIface interface {
 	Step(x int)
@@ -1830,7 +1834,7 @@ func useBadTopStructInv() {
 //pact:assume invariant v > 0 // want "invariant can't be assumed"
 type badAssumeSliceInv []int
 
-//pact:invariant InvPermit(v) // want "an invariant can only hold facts and comparisons, not the permit"
+//pact:invariant InvPermit(v) // want "an invariant can only hold facts and comparisons, not the affine token"
 type badSliceInvPermit []int
 
 //pact:invariant InvFact(x) // want "unknown name x"
@@ -2184,7 +2188,7 @@ func useBadLoopInvariants(n int, m *Spin) {
 		y--
 	}
 
-	//pact:invariant Inside(m) // want "an invariant can only hold facts and comparisons, not the permit"
+	//pact:invariant Inside(m) // want "an invariant can only hold facts and comparisons, not the affine token"
 	for i := 0; i < n; i++ {
 		_ = i
 	}
@@ -2197,7 +2201,7 @@ func useBadLoopInvariants(n int, m *Spin) {
 
 // ---- expression fresh-id collision regressions ----
 
-//pact:permit FreshPerm(x int)
+//pact:token affine FreshPerm(x int)
 
 func freshMaybeErr() error { return nil }
 
@@ -2826,7 +2830,7 @@ func (s *badConfinedStore) badUpgradeReadView() (r map[string]int) {
 	return s.badReadView() // want "returning r would escape its guard Own.s.mu."
 }
 
-//pact:permit BadIterValid(it *badConfinedIter)
+//pact:token affine BadIterValid(it *badConfinedIter)
 type badConfinedIter struct {
 	key []byte
 }
@@ -3129,13 +3133,13 @@ type badFrozenMsg struct {
 
 func badFrozenArrWrite() {
 	m := &badFrozenMsg{}
-	//pact:freeze m
+	//pact:turn Own(m) into Frozen(m)
 	m.arr[0] = 5 // want "writing m.arr needs Own.m."
 }
 
 func badFrozenArrStructWrite() {
 	m := &badFrozenMsg{}
-	//pact:freeze m
+	//pact:turn Own(m) into Frozen(m)
 	m.items[1].x = 7 // want "writing m.items needs Own.m."
 }
 
@@ -3208,7 +3212,7 @@ type badHugeElem [1 << 28]int64
 func badMakeHugeElem() int { return len(make([]badHugeElem, 1<<20)) } // want "badMakeHugeElem is nopanic, but make with a variable size may panic"
 
 // 11_nilmust: nil interface receiver panics before consuming must token.
-//pact:must BadNilMustOpen(v int)
+//pact:token linear BadNilMustOpen(v int)
 
 //pact:assume provides BadNilMustOpen(v)
 //pact:assume nopanic
@@ -3961,4 +3965,38 @@ type badDepBoxStorer interface{ DepBoxStore(n int) }
 
 func badAssertCrossPkgHiddenGeneric() {
 	dep.GetDepHiddenBox().(badDepBoxStorer).DepBoxStore(1) // want "asserting any to badDepBoxStorer could reach"
+}
+
+// ---- token / exits / guards Own(v) negative tests ----
+
+//pact:token bogus BadTokKind(x int) // want "want //pact:token affine|linear|abstract"
+
+//pact:exits bogus // want "want exits process or exits goroutine"
+func badExitsKind() {}
+
+type badUnownedGuardsV struct {
+	//pact:guards Own(v) // want "Own is for a pointer to a type marked //pact:owned or a guarded struct field"
+	mu sync.Mutex
+	n  int
+}
+
+//pact:owned
+type badManualGuarded struct {
+	//pact:guards Own(v)
+	mu    sync.RWMutex
+	count int
+}
+
+func (g *badManualGuarded) BadReadUnlocked() int {
+	return g.count // want "reading g.count needs read Own.g."
+}
+
+func (g *badManualGuarded) BadWriteUnlocked() {
+	g.count = 1 // want "writing g.count needs Own.g."
+}
+
+func (g *badManualGuarded) BadWriteUnderRLock() {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	g.count++ // want "writing g.count needs Own.g."
 }

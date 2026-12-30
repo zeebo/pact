@@ -8,9 +8,9 @@ import (
 	"unsafe"
 )
 
-//pact:must Open(v int)
+//pact:token linear Open(v int)
 //pact:fact Seen(v int)
-//pact:permit Tick(v int)
+//pact:token affine Tick(v int)
 
 var next int
 

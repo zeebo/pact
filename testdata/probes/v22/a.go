@@ -62,26 +62,30 @@ func r07(m *msg) { m.id.Set("x") }
 //pact:reads m
 func r08(m *msg) []byte { return m.buf.Bytes() }
 
+//pact:fact Frozen(x *msg)
+//pact:rule (x *msg) Frozen(x) gives read Own(x)
+//pact:rule Own(x) becomes Frozen(x)
+
 var sink int
 
 // frozen
 func z01() int {
 	m := &msg{body: "final"}
-	//pact:freeze m
+	//pact:turn Own(m) into Frozen(m)
 	go func() { sink = len(m.body) }()
 	return m.buf.Len()
 }
 
 func z02() string {
 	m := &msg{body: "final"}
-	//pact:freeze m
+	//pact:turn Own(m) into Frozen(m)
 	go func() { sink = len(m.body) }()
 	return m.id.String()
 }
 
 func z03() {
 	m := &msg{body: "final"}
-	//pact:freeze m
+	//pact:turn Own(m) into Frozen(m)
 	go func() { sink = len(m.body) }()
 	m.id.Set("x")
 }

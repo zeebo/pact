@@ -1047,12 +1047,8 @@ func (f *fn) directive(d directive) {
 				f.take(a, d.pos, "use")
 			}
 		}
-	case "freeze", "turn":
-		text := d.text
-		if d.verb == "freeze" {
-			text = "Own(" + text + ") into Frozen(" + text + ")"
-		}
-		lhs, rhs, ok := strings.Cut(text, " into ")
+	case "turn":
+		lhs, rhs, ok := strings.Cut(d.text, " into ")
 		if !ok {
 			f.report(d.pos, "want //pact:turn A into B")
 			return

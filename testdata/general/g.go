@@ -96,8 +96,8 @@ func (p *plain) unlock()          { p.mu.Unlock() }
 
 // ---- a new abstract token: a semaphore that hands out slots ----
 
-//pact:abstract Slot(s any)
-//pact:permit Disk(p *Pool)
+//pact:token abstract Slot(s any)
+//pact:token affine Disk(p *Pool)
 
 type Sem struct{}
 
@@ -114,7 +114,7 @@ type Pool struct {
 	tab *Pool
 }
 
-//pact:permit Slots(p *Pool)
+//pact:token affine Slots(p *Pool)
 
 //pact:borrows Slots(p)
 func (p *Pool) write() {}
@@ -130,7 +130,7 @@ func (p *Pool) Do() error {
 
 // ---- rules on operations ----
 
-//pact:permit Writer(j *journal)
+//pact:token affine Writer(j *journal)
 
 //pact:on new provides Writer(v)
 //pact:on write borrows Writer(v)
@@ -155,7 +155,7 @@ func useOnce() bool {
 	return o.done
 }
 
-//pact:permit Turn(n int)
+//pact:token affine Turn(n int)
 
 //pact:on send requires Turn(v)
 //pact:on recv provides Turn(v) if ok
@@ -206,7 +206,7 @@ func batch(l *Log, lo, hi int) {
 	ack(l, lo)
 }
 
-//pact:permit Draft(n int)
+//pact:token affine Draft(n int)
 //pact:fact Published(n int)
 //pact:rule Draft(n) becomes Published(n)
 
@@ -220,10 +220,14 @@ func publish(n int) {
 	read(n)
 }
 
+//pact:fact Frozen(x *state)
+//pact:rule (x *state) Frozen(x) gives read Own(x)
+//pact:rule Own(x) becomes Frozen(x)
+
 func freeze() int {
 	s := &state{}
 	s.term = 1
-	//pact:freeze s
+	//pact:turn Own(s) into Frozen(s)
 	go func() { fmt.Println(s.term) }()
 	return s.term
 }
@@ -313,8 +317,8 @@ func lends(b []byte) (n int) {
 	return n
 }
 
-//pact:permit Blank(e *envelope)
-//pact:must Unsealed(e *envelope)
+//pact:token affine Blank(e *envelope)
+//pact:token linear Unsealed(e *envelope)
 
 //pact:on new provides Blank(v)
 type envelope struct{ n int }
@@ -400,7 +404,7 @@ func stamped() {
 	e.seal()
 }
 
-//pact:permit Counted(mu sync.Mutex)
+//pact:token affine Counted(mu sync.Mutex)
 
 //pact:on new provides Counted(v.mu)
 //pact:on read borrows read Counted(v.mu)
@@ -425,7 +429,7 @@ func tallies() (*tally, *tally) {
 	return u, &tally{}
 }
 
-//pact:must Ready(n int)
+//pact:token linear Ready(n int)
 
 //pact:assume provides Ready(n) if ok && err == nil
 func prepare2(n int) (ok bool, err error) { return true, nil }
@@ -1245,7 +1249,7 @@ func useSecretNoPanic() Secret {
 	return newSecret(3)
 }
 
-//pact:permit BuildOnce()
+//pact:token affine BuildOnce()
 
 //pact:on new requires BuildOnce()
 type OneShot struct{ n int }
@@ -1309,7 +1313,7 @@ type fakeRoot struct {
 //pact:assume provides ValidRoot(r) if err == nil
 func (r fakeRoot) Validate() (err error) { return nil }
 
-//pact:permit FenceGuarded(mu sync.Mutex)
+//pact:token affine FenceGuarded(mu sync.Mutex)
 
 //pact:on new provides FenceGuarded(v.mu)
 //pact:on read borrows read FenceGuarded(v.mu)
@@ -1474,7 +1478,7 @@ func returnEitherDirect(h *fakeHandler) (result dep.Either[dep.Maybe[fakeRoot], 
 
 // ---- goexit and prelude additions ----
 
-//pact:goexit
+//pact:exits goroutine
 func mustFail(t testing.TB, msg string) {
 	t.Helper()
 	t.Fatal(msg)
@@ -1916,7 +1920,7 @@ func clientWriteLoopWithIfMerge(flag bool) (o taggedDecOutcome, err error) {
 
 // ---- //pact:clears (iterator pattern) ----
 
-//pact:permit IterReady(it *iter)
+//pact:token affine IterReady(it *iter)
 
 type iter struct{}
 
@@ -1966,7 +1970,7 @@ func iterRepeatedIf(it *iter) {
 	}
 }
 
-//pact:permit IfaceIterReady(it ifaceIter)
+//pact:token affine IfaceIterReady(it ifaceIter)
 
 type ifaceIter interface {
 	//pact:clears IfaceIterReady(recv)
@@ -3099,7 +3103,7 @@ func useConfinedSliceAndPtr(n int, str string) ([]int, string) {
 
 // Borrowed iterator view using //pact:confined read r to IterValid(it).
 
-//pact:permit IterValid(it *confinedIter)
+//pact:token affine IterValid(it *confinedIter)
 type confinedIter struct {
 	key []byte
 }
@@ -3471,7 +3475,7 @@ func goodPtrEq[T any](a, b *T) bool { return a == b }
 func goodUsePtrEq(a, b *state) bool { return goodPtrEq(a, b) }
 
 // Learning != nil on non-panicking continuation of interface/function dispatch.
-//pact:must GoodSyncNeeded(b goodSyncBatch)
+//pact:token linear GoodSyncNeeded(b goodSyncBatch)
 
 type goodSyncBatch interface {
 	Put()
@@ -3715,4 +3719,59 @@ func goodWideningIndex(x int8, s []int) int {
 		return s[int(x)]
 	}
 	return 0
+}
+
+// ---- guards Own(v) & assume const ----
+
+//pact:owned
+type goodManualGuarded struct {
+	//pact:guards Own(v)
+	mu    sync.RWMutex
+	count int
+}
+
+func (g *goodManualGuarded) Inc() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.count++
+}
+
+func (g *goodManualGuarded) Get() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.count
+}
+
+type goodManualGuardedAnon struct {
+	//pact:owned
+	mu struct {
+		//pact:guards Own(v)
+		sync.RWMutex
+		count int
+	}
+}
+
+func (g *goodManualGuardedAnon) Inc() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.mu.count++
+}
+
+type goodAssumeConstBox struct {
+	//pact:assume const
+	id int
+}
+
+//pact:fact GoodAssumeConstFact(n int)
+
+//pact:assume provides GoodAssumeConstFact(n)
+func goodAssumeConstMark(n int) {}
+
+//pact:requires GoodAssumeConstFact(b.id)
+func goodAssumeConstUse(b *goodAssumeConstBox) {}
+
+func goodAssumeConstInitAndUse(b *goodAssumeConstBox) {
+	b.id = 42
+	goodAssumeConstMark(b.id)
+	goodAssumeConstUse(b)
 }
