@@ -19,12 +19,14 @@ import (
 // place: those it calls directly or defers.
 type fn struct {
 	*checker
-	node     ast.Node
-	name     string
-	sig      *types.Signature
-	contract *Contract // never nil
-	bind     binding   // placeholders to entry values
-	captured map[*types.Var]bool
+	node      ast.Node
+	fnBody    *ast.BlockStmt
+	name      string
+	sig       *types.Signature
+	contract  *Contract // never nil
+	bind      binding   // placeholders to entry values
+	captured  map[*types.Var]bool
+	sliceSafe *sliceSafety
 
 	assigned        map[*types.Var]bool
 	dirty           map[*types.Var]string
@@ -131,7 +133,7 @@ func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.S
 		ct = new(Contract)
 	}
 	f := &fn{
-		checker: c, node: node, name: name, sig: sig, contract: ct,
+		checker: c, node: node, fnBody: body, name: name, sig: sig, contract: ct,
 		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{},
 		nonEscapingAddr: map[*types.Var]bool{}, callMutates: map[*ast.CallExpr][]callMut{}, outerFns: outerFns, localFns: map[*types.Var]*Contract{},
 		noAddr:  map[*types.Var]bool{},
@@ -146,6 +148,14 @@ func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.S
 	}
 	f.scan(root)
 	return f
+}
+
+func (f *fn) getSliceSafety() *sliceSafety {
+	if f.sliceSafe == nil {
+		ss := f.checker.analyzeSliceSafety(f.node, f.fnBody, f.sig, f.checker.typeParamOps)
+		f.sliceSafe = &ss
+	}
+	return f.sliceSafe
 }
 
 // scan finds the variables whose value could change behind the analysis.
@@ -291,34 +301,34 @@ func (f *fn) scan(root ast.Node) {
 		})
 	}
 	walk(root, nil)
-	calleeContract := func(call *ast.CallExpr) *Contract {
+	calleeContract := func(call *ast.CallExpr) (*types.Func, *Contract) {
 		if fun, ok := typeutil.Callee(f.info, call).(*types.Func); ok {
-			return f.checker.contract(fun)
+			return fun, f.checker.contract(fun)
 		}
 		if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
 			if pv, ok := f.info.Uses[id].(*types.Var); ok {
 				if f.sig != nil && !f.assigned[pv] && f.dirty[pv] == "" && !candVars[pv] {
 					for i := range f.sig.Params().Len() {
 						if f.sig.Params().At(i) == pv {
-							return f.contract.fn(i)
+							return nil, f.contract.fn(i)
 						}
 					}
 				}
 				if fc := f.outerFns[pv]; fc != nil && !f.assigned[pv] && f.dirty[pv] == "" && !candVars[pv] {
-					return fc
+					return nil, fc
 				}
 			}
 		}
-		return nil
+		return nil, nil
 	}
 	for _, cand := range cands {
 		if spawned[cand.call] || deferred[cand.call] {
 			f.dirty[cand.v] = "has its address taken"
 			continue
 		}
-		ct := calleeContract(cand.call)
-		if ct != nil && ct.noescape(cand.slot) {
-			ro := ct.never(cand.slot, "write")
+		fun, ct := calleeContract(cand.call)
+		if f.checker.funcNoEscape(fun, ct, cand.slot) {
+			ro := f.checker.funcNever(fun, ct, cand.slot, "write")
 			f.nonEscapingAddr[cand.v] = true
 			if !ro {
 				f.assigned[cand.v] = true
@@ -3040,10 +3050,12 @@ func (f *fn) evalAssignTarget(l ast.Expr, t term, from ast.Expr) {
 	case *ast.SelectorExpr:
 		if s := f.info.Selections[l]; s != nil {
 			_, owner, _ := f.pathFull(l, s, true, false)
-			if key, baseKey, _, _, _ := f.lastFieldExpr(l, s); key != "" {
+			if key, baseKey, ft, _, _ := f.lastFieldExpr(l, s); key != "" {
 				f.checkFieldInvariants(key, t, l.Pos(), src(l))
 				if f.confined[key] {
 					f.checkConfinedStore(src(l), key, baseKey, owner, t, from, l.Pos())
+				} else if ft != nil && (isPtr(ft) || types.IsInterface(ft)) && len(f.defsOf(key)) > 0 {
+					f.checkDefPtrStore(src(l), key, t, from, l.Pos())
 				} else {
 					f.checkTetherEscape("storing into "+src(l), t, l.Pos())
 				}

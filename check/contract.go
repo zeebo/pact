@@ -849,10 +849,15 @@ func (c *checker) placeOfWithKey(typ types.Type, curKey string, idx []int, v *ty
 }
 
 func namedOf(t types.Type) *types.Named {
-	if p, ok := types.Unalias(t).(*types.Pointer); ok {
-		t = p.Elem()
+	u := types.Unalias(t)
+	if p, ok := u.(*types.Pointer); ok {
+		u = types.Unalias(p.Elem())
+	} else if tp, ok := u.(*types.TypeParam); ok {
+		if p, ok := coreOf(tp).(*types.Pointer); ok {
+			u = types.Unalias(p.Elem())
+		}
 	}
-	n, _ := types.Unalias(t).(*types.Named)
+	n, _ := u.(*types.Named)
 	return n
 }
 
@@ -1048,7 +1053,65 @@ func under(t types.Type) types.Type {
 	if t == nil {
 		return nil
 	}
+	if tp, ok := types.Unalias(t).(*types.TypeParam); ok {
+		if core := coreOf(tp); core != nil {
+			return core
+		}
+	}
 	return t.Underlying()
+}
+
+// coreOf returns the underlying type shared by every type in tp's type set,
+// or nil if the constraint names no types or names types that differ.
+func coreOf(tp *types.TypeParam) types.Type {
+	iface, _ := tp.Constraint().Underlying().(*types.Interface)
+	if iface == nil {
+		return nil
+	}
+	var core types.Type
+	ok := true
+	var walk func(it *types.Interface, seen map[*types.Interface]bool)
+	add := func(t types.Type) {
+		u := t.Underlying()
+		if _, isTP := types.Unalias(t).(*types.TypeParam); isTP {
+			ok = false
+			return
+		}
+		if core == nil {
+			core = u
+		} else if !types.Identical(core, u) {
+			ok = false
+		}
+	}
+	walk = func(it *types.Interface, seen map[*types.Interface]bool) {
+		if seen[it] {
+			return
+		}
+		seen[it] = true
+		for et := range it.EmbeddedTypes() {
+			switch e := types.Unalias(et).(type) {
+			case *types.Union:
+				for term := range e.Terms() {
+					if in, isIface := term.Type().Underlying().(*types.Interface); isIface {
+						walk(in, seen)
+					} else {
+						add(term.Type())
+					}
+				}
+			default:
+				if in, isIface := et.Underlying().(*types.Interface); isIface {
+					walk(in, seen)
+				} else {
+					add(et)
+				}
+			}
+		}
+	}
+	walk(iface, map[*types.Interface]bool{})
+	if !ok {
+		return nil
+	}
+	return core
 }
 
 func isUntyped(t types.Type) bool {

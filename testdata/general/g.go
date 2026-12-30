@@ -4,11 +4,13 @@ package general
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	goiter "iter"
 	"maps"
 	"math/bits"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -3491,4 +3494,211 @@ func goodFnCallLearnsNonNil(fn func(), c goodCloser, l *Spin) {
 		l.Acquire()
 	}
 	_ = c
+}
+
+// ---- go variadic ----
+
+//pact:requires len(s) >= 2
+func goodGoVarNeed2(s ...string) {}
+
+//pact:nopanic
+func goodGoVarNoPanic(s ...int) int {
+	if len(s) > 0 {
+		return s[0]
+	}
+	return 0
+}
+
+func goodGoVariadicCalls(xs []string) {
+	go goodGoVarNeed2("a", "b")
+	go goodGoVarNeed2("a", "b", "c")
+	if len(xs) >= 2 {
+		go goodGoVarNeed2(xs...)
+	}
+	go goodGoVarNoPanic()
+	go goodGoVarNoPanic(1, 2)
+}
+
+// ---- core type in generic body ----
+
+//pact:nopanic
+func goodCoreSliceIndex[S ~[]int](s S) int {
+	if len(s) > 0 {
+		return s[0]
+	}
+	return 0
+}
+
+// ---- safe local append & slices/maps stdlib helpers on const-bearing structs ----
+
+func goodAppendLocalLoop(ls []*int) []initConstReplica {
+	var rs []initConstReplica
+	for _, l := range ls {
+		rs = append(rs, initConstReplica{log: l})
+	}
+	return rs
+}
+
+func goodAppendLocalPrealloc(ls []*int) []initConstReplica {
+	rs := make([]initConstReplica, 0, len(ls))
+	for _, l := range ls {
+		rs = append(rs, initConstReplica{log: l})
+	}
+	return rs
+}
+
+func goodMapAppend[T, U any](s []T, f func(T) U) []U {
+	out := make([]U, 0, len(s))
+	for _, v := range s {
+		out = append(out, f(v))
+	}
+	return out
+}
+
+func goodFilter[T any](s []T, keep func(T) bool) []T {
+	var out []T
+	for _, v := range s {
+		if keep(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func goodMapValues[K comparable, V any](m map[K]V) []V {
+	out := make([]V, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
+}
+
+func goodGenericAndStdlibConstSlices(ls []*int, rs []initConstReplica, m map[string]initConstReplica, seq goiter.Seq[initConstReplica], seq2 goiter.Seq2[string, initConstReplica]) {
+	_ = goodMapAppend(ls, func(l *int) initConstReplica { return initConstReplica{log: l} })
+	_ = goodFilter(rs, func(r initConstReplica) bool { return r.log != nil })
+	_ = goodMapValues(m)
+	_ = slices.Clone(rs)
+	_ = slices.Concat(rs, rs)
+	_ = slices.Collect(slices.Values(rs))
+	_ = slices.Repeat(rs, 2)
+	_ = slices.Grow(rs, 4)
+	_ = slices.AppendSeq(slices.Clip(rs), seq)
+	_ = slices.AppendSeq([]initConstReplica(nil), seq)
+	_ = maps.Clone(m)
+	_ = maps.Collect(seq2)
+}
+
+// ---- pointer lock built from fresh local & inferred read-only lock method ----
+
+func goodPtrLockBuiltFromFreshLocal() *goodPtrLockNode {
+	m := new(sync.Mutex)
+	return &goodPtrLockNode{mu: m, st: &state{}}
+}
+
+type goodCountedLock struct {
+	mu sync.Mutex
+	n  int
+}
+
+//pact:assume provides Locked(l) && Inside(l)
+func (l *goodCountedLock) Lock() { l.mu.Lock() }
+
+//pact:requires Locked(l) && Inside(l)
+func (l *goodCountedLock) Unlock() {
+	//pact:use Locked(l) && Inside(l)
+	l.mu.Unlock()
+}
+
+func (l *goodCountedLock) ReadCount() int { return l.n }
+
+type goodCountedNode struct {
+	//pact:guards Own(st)
+	mu goodCountedLock
+	//pact:const
+	st *state
+}
+
+func (n *goodCountedNode) CallReadOnlyLockMethod() int {
+	return n.mu.ReadCount()
+}
+
+// ---- never-alias positive guards ----
+
+//pact:never write(p)
+func goodNeverShallowCloneSlotWrite(p []byte) {
+	xs := make([][]byte, 1)
+	ys := slices.Clone(xs)
+	ys[0] = p
+	if xs[0] != nil {
+		xs[0][0] = 1
+	}
+}
+
+//pact:never return(p)
+func goodNeverShallowCloneReturn(p []byte) [][]byte {
+	xs := make([][]byte, 1)
+	ys := slices.Clone(xs)
+	ys[0] = p
+	return xs
+}
+
+//pact:never write(p)
+func goodNeverLocalFuncLitRead(p []byte) int {
+	f := func(b []byte) int { return len(b) }
+	return f(p)
+}
+
+// ---- inferred never/noescape & stdlib read-only pointer methods ----
+
+type goodReadOnlySub struct{ n int }
+
+func (s *goodReadOnlySub) get() int { return s.n }
+
+type goodReadOnlyStats struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		buf     bytes.Buffer
+		builder strings.Builder
+		lst     list.List
+		count   atomic.Int64
+		sub     goodReadOnlySub
+		depBox  dep.DepReadOnlyBox
+	}
+}
+
+func (s *goodReadOnlyStats) ReadUnderRLock() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.buf.Len() + len(s.mu.buf.String()) +
+		s.mu.builder.Len() + len(s.mu.builder.String()) +
+		s.mu.lst.Len() + int(s.mu.count.Load()) +
+		s.mu.sub.get() + s.mu.depBox.Len()
+}
+
+//pact:owned
+type goodReadOnlyOwned struct {
+	buf    bytes.Buffer
+	sub    goodReadOnlySub
+	depBox dep.DepReadOnlyBox
+}
+
+//pact:reads o
+func goodReadOnlyUnderReads(o *goodReadOnlyOwned) int {
+	return o.buf.Len() + o.sub.get() + o.depBox.Len()
+}
+
+//pact:never write(p)
+func goodCrossPkgNeverSlice(p []byte) int {
+	return dep.DepReadOnlySlice(p)
+}
+
+// ---- widening integer conversion in nopanic ----
+
+//pact:nopanic
+func goodWideningIndex(x int8, s []int) int {
+	if x >= 0 && int(x) < len(s) {
+		return s[int(x)]
+	}
+	return 0
 }

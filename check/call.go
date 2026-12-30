@@ -83,8 +83,10 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 		case s == nil:
 		case s.Kind() == types.MethodVal:
 			valToPtr := false
-			methodPtr := isPtr(s.Obj().(*types.Func).Signature().Recv().Type())
-			readOnlyPtr := methodPtr && ct != nil && ct.never(-1, "write") && ct.noescape(-1)
+			recvTyp := s.Obj().(*types.Func).Signature().Recv().Type()
+			methodPtr := isPtr(recvTyp)
+			ifaceMethod := types.IsInterface(recvTyp)
+			readOnlyPtr := methodPtr && f.checker.funcNever(fun, ct, -1, "write") && f.checker.funcNoEscape(fun, ct, -1)
 			if methodPtr && !isPtr(s.Recv()) {
 				if readOnlyPtr {
 					if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
@@ -109,7 +111,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 					recv = f.addr(x.X)
 				}
 				if t, embTyp, _, _, err := f.fieldPathWithKey(recv, s.Recv(), f.exprTypeKey(x.X), f.exprBehindPtr(x.X), s.Index()[:len(s.Index())-1], methodPtr); err == nil && recv != "" {
-					if !methodPtr && isPtr(embTyp) {
+					if !methodPtr && !ifaceMethod && isPtr(embTyp) {
 						recv = ""
 					} else {
 						recv = t
@@ -133,7 +135,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 				if origRecv != "" && recv != "" && recv != origRecv {
 					f.propagateTethers(recv, origRecv)
 				}
-			} else if !methodPtr && isPtr(s.Recv()) {
+			} else if !methodPtr && !ifaceMethod && isPtr(s.Recv()) {
 				// Calling a value method on a pointer copies *p at this point.
 				recv = ""
 			}
@@ -218,7 +220,7 @@ func (f *fn) prepareWithFun(e *ast.CallExpr) ([]term, term) {
 			}
 			m := f.midExprMut
 			var raw term
-			if shift == 1 && i == 0 {
+			if shift == 1 && i == 0 && !types.IsInterface(methodSel.Recv()) {
 				raw = f.exprAllowDefPtr(a)
 			} else {
 				raw = f.expr(a)
@@ -362,6 +364,36 @@ func (f *fn) perform(e *ast.CallExpr, ops []term, mode string) []term {
 	return f.performCall(e, ops, "", false, mode)
 }
 
+// variadicOps returns ops as the callee's parameters see them: the arguments
+// that go to a variadic parameter become one slice term of known length.
+func (f *fn) variadicOps(e *ast.CallExpr, sig *types.Signature, ops []term) []term {
+	if sig == nil || !sig.Variadic() || e.Ellipsis.IsValid() {
+		return ops
+	}
+	shift := 0
+	if s, ok := called(f.info, e).(*ast.SelectorExpr); ok {
+		if sel := f.info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
+			shift = 1
+		}
+	}
+	vIdx := sig.Params().Len() - 1 - shift
+	if vIdx < 0 || vIdx > len(ops)-1 {
+		return ops
+	}
+	nVar := len(ops) - 1 - vIdx
+	vs := f.fresh(e.Lparen, 600, "variadic")
+	if nVar == 0 {
+		f.learn(eq(vs, "nil"))
+	} else {
+		f.learn(ne(vs, "nil"))
+	}
+	f.learn(eq("len("+vs+")", constTerm(constant.MakeInt64(int64(nVar)))))
+	paramOps := make([]term, 1+vIdx+1)
+	copy(paramOps, ops[:1+vIdx])
+	paramOps[1+vIdx] = vs
+	return paramOps
+}
+
 func (f *fn) performCall(e *ast.CallExpr, ops []term, fnTerm term, fnNonNil bool, mode string) []term {
 	if tv := f.info.Types[e.Fun]; tv.IsType() {
 		return []term{f.conversion(e, tv.Type, ops[1])}
@@ -378,7 +410,7 @@ func (f *fn) performCall(e *ast.CallExpr, ops []term, fnTerm term, fnNonNil bool
 	}
 
 	fun, _ := callee.(*types.Func)
-	f.checkZeroTypeParams(calleeFunc(f.info, e), funcIdent(called(f.info, e)), e.Pos())
+	f.checkZeroTypeParams(calleeFunc(f.info, e), funcIdent(called(f.info, e)), e.Pos(), e)
 	sig, _ := under(f.info.TypeOf(e.Fun)).(*types.Signature)
 	if sig == nil { // a type parameter whose types are all functions
 		f.mayPanic(e.Pos(), src(e.Fun))
@@ -419,23 +451,7 @@ func (f *fn) performCall(e *ast.CallExpr, ops []term, fnTerm term, fnNonNil bool
 			shift = 1
 		}
 	}
-	paramOps := ops
-	if sig.Variadic() && !e.Ellipsis.IsValid() {
-		vIdx := sig.Params().Len() - 1 - shift
-		if vIdx >= 0 && vIdx <= len(ops)-1 {
-			nVar := len(ops) - 1 - vIdx
-			vs := f.fresh(e.Lparen, 600, "variadic")
-			if nVar == 0 {
-				f.learn(eq(vs, "nil"))
-			} else {
-				f.learn(ne(vs, "nil"))
-			}
-			f.learn(eq("len("+vs+")", constTerm(constant.MakeInt64(int64(nVar)))))
-			paramOps = make([]term, 1+vIdx+1)
-			copy(paramOps, ops[:1+vIdx])
-			paramOps[1+vIdx] = vs
-		}
-	}
+	paramOps := f.variadicOps(e, sig, ops)
 	isGoExit := ct.has("goexit")
 	if ct.has("noreturn") {
 		safe = true
@@ -600,7 +616,13 @@ func (f *fn) performCall(e *ast.CallExpr, ops []term, fnTerm term, fnNonNil bool
 	clearToks()
 	resetMutated()
 	if fun != nil && types.IsInterface(recvType(fun)) {
-		if ops[0] != "" {
+		recvIsTypeParam := false
+		if sel, ok := called(f.info, e).(*ast.SelectorExpr); ok {
+			if s := f.info.Selections[sel]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
+				_, recvIsTypeParam = types.Unalias(s.Recv()).(*types.TypeParam)
+			}
+		}
+		if ops[0] != "" && !recvIsTypeParam {
 			f.learn(ne(ops[0], "nil"))
 		}
 	} else if fun == nil && !isLit(e.Fun) && fnTerm != "" {
@@ -725,23 +747,23 @@ func callArgPos(e *ast.CallExpr, i int) token.Pos {
 	return e.Pos()
 }
 
+// namesRecvToken reports whether ct says something about a token of its receiver.
+func namesRecvToken(ct *Contract) bool {
+	if ct == nil {
+		return false
+	}
+	var names func(a Assert) bool
+	names = func(a Assert) bool {
+		if a.Token != "" && slices.ContainsFunc(a.Args, func(t term) bool { return strings.Contains(string(t), recvPH) }) {
+			return true
+		}
+		return slices.ContainsFunc(a.Or, names)
+	}
+	return slices.ContainsFunc(ct.Clauses, func(cl Clause) bool { return slices.ContainsFunc(cl.A, names) })
+}
+
 func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, places map[string][]placeCand, safe *bool) {
 	argTypes := callArgTypes(f.info, e)
-	checkSliceCopyType := func(t types.Type) {
-		if sl, ok := under(t).(*types.Slice); ok {
-			if nc := f.hasNoCopy(sl.Elem()); nc != nil {
-				f.report(e.Pos(), "a %s must never be copied", f.checker.str(nc))
-			}
-			f.copiedDefs(e.Pos(), sl.Elem())
-		}
-	}
-	checkSliceConstType := func(t types.Type) {
-		if sl, ok := under(t).(*types.Slice); ok {
-			if ct := f.hasConst(sl.Elem()); ct != nil {
-				f.report(e.Pos(), "overwriting a whole %s would change its const fields", f.checker.str(ct))
-			}
-		}
-	}
 	checkMapCopyType := func(t types.Type) {
 		if m, ok := under(t).(*types.Map); ok {
 			for _, et := range []types.Type{m.Key(), m.Elem()} {
@@ -752,21 +774,18 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, places 
 			}
 		}
 	}
-	fk := funcKey(fun)
-	switch fk {
-	case "sync.RWMutex.RLocker":
-		for _, cand := range places[recvPH] {
-			if len(f.defsOf(cand.key)) > 0 {
+	for _, cand := range places[recvPH] {
+		if len(f.defsOf(cand.key)) > 0 {
+			ct := f.checker.contract(fun)
+			if !namesRecvToken(ct) && !(f.checker.funcNoEscape(fun, ct, -1) && f.checker.funcNever(fun, ct, -1, "write")) {
 				f.report(e.Pos(), "calling %s would let its rules be used through another name", src(e.Fun))
 				break
 			}
 		}
-	case "slices.Clone":
-		*safe = true
-		if len(argTypes) >= 1 {
-			checkSliceCopyType(argTypes[0])
-		}
-	case "slices.Clip":
+	}
+	fk := funcKey(fun)
+	switch fk {
+	case "slices.Clone", "slices.Clip":
 		*safe = true
 	case "slices.Equal", "slices.Contains", "slices.Index":
 		if len(argTypes) >= 1 {
@@ -780,19 +799,8 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, places 
 				*safe = true
 			}
 		}
-	case "slices.Grow", "slices.Repeat":
-		if len(argTypes) >= 1 {
-			checkSliceCopyType(argTypes[0])
-		}
-	case "slices.Reverse", "slices.Sort", "slices.SortFunc", "slices.SortStableFunc":
-		if len(argTypes) >= 1 {
-			checkSliceCopyType(argTypes[0])
-			checkSliceConstType(argTypes[0])
-		}
 	case "slices.Delete", "slices.DeleteFunc", "slices.Compact", "slices.CompactFunc":
 		if len(argTypes) >= 1 {
-			checkSliceCopyType(argTypes[0])
-			checkSliceConstType(argTypes[0])
 			sliceTyp := argTypes[0]
 			if f.zeroUnsafeElem[typeKey(sliceTyp)] {
 				if fk == "slices.Delete" && len(ops) >= 4 && ops[2] != "" && ops[3] != "" && f.st.entails(eq(ops[2], ops[3])) {
@@ -800,10 +808,6 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, places 
 				}
 				f.report(e.Pos(), "%s zeroes removed backing-array elements of %s, which breaks its element invariant", fk, f.checker.str(sliceTyp))
 			}
-		}
-	case "slices.Concat":
-		if len(argTypes) >= 1 {
-			checkSliceCopyType(f.info.TypeOf(e))
 		}
 	case "maps.Clone":
 		*safe = true
@@ -816,8 +820,6 @@ func (f *fn) stdlibCallPre(e *ast.CallExpr, fun *types.Func, ops []term, places 
 			start = 3
 		}
 		if len(argTypes) >= 1 {
-			checkSliceCopyType(argTypes[0])
-			checkSliceConstType(argTypes[0])
 			sliceTyp := argTypes[0]
 			if fk == "slices.Replace" && f.zeroUnsafeElem[typeKey(sliceTyp)] {
 				shrinkSafe := len(ops) >= 4 && ops[2] != "" && ops[3] != "" &&
@@ -1640,20 +1642,8 @@ func (f *fn) builtin(e *ast.CallExpr, name string, ops []term) term {
 		}
 		isNilBase := len(ops) >= 1 && (ops[0] == "nil" || (!tupleCall && len(e.Args) >= 1 && f.info.Types[e.Args[0]].IsNil()) || (ops[0] != "" && f.st.entails(eq(ops[0], "nil"))))
 		if ct := f.hasConst(elem); ct != nil && len(argTypes) > 1 && !isNilBase {
-			clipped := false
-			if !tupleCall && len(e.Args) >= 1 {
-				switch a0 := ast.Unparen(e.Args[0]).(type) {
-				case *ast.SliceExpr:
-					if a0.Max != nil && a0.High != nil && src(a0.High) == src(a0.Max) {
-						clipped = true
-					}
-				case *ast.CallExpr:
-					if fn, ok := typeutil.Callee(f.info, a0).(*types.Func); ok && funcKey(fn) == "slices.Clip" {
-						clipped = true
-					}
-				}
-			}
-			if !clipped {
+			safeAppend := !tupleCall && f.getSliceSafety().safeAppendCalls[e]
+			if !safeAppend {
 				f.report(e.Pos(), "appending could overwrite a whole %s in its backing array and change its const fields", f.checker.str(ct))
 			}
 		}
@@ -2192,7 +2182,8 @@ func (f *fn) goCall(e *ast.CallExpr) {
 	if ct == nil {
 		return
 	}
-	for i, t := range ops[1:] {
+	sig, _ := under(f.info.TypeOf(e.Fun)).(*types.Signature)
+	for i, t := range f.variadicOps(e, sig, ops)[1:] {
 		b = append(b, [2]string{ph(pre, i), t})
 	}
 	name := src(e.Fun)

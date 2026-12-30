@@ -43,10 +43,10 @@ Then, in your own module:
 
     go vet -vettool=$(which pactvet) ./...
 
-Pass `-pact.contracts=dir` to apply workspace-wide contracts, or `-pact.audit` to
-list every trusted directive. On Go 1.28 with `GOEXPERIMENT=vetfiles`, you can
-also enable `github.com/zeebo/pact/check.Analyzer` in a `go.vet` file so
-`go test` runs pact automatically.
+Pass `-pact.audit` to list every trusted directive. On Go 1.28 with
+`GOEXPERIMENT=vetfiles`, you can also enable
+`github.com/zeebo/pact/check.Analyzer` in a `go.vet` file so `go test` runs pact
+automatically.
 
 Code without contracts gets no reports, so you can start with one rule and one
 package. Keep running the standard `go vet` too.

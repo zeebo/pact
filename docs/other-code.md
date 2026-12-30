@@ -97,14 +97,7 @@ var _ = os.Open
 var _ = (*os.File).Close
 ```
 
-Pass the directory directly to `pactvet` with `-pact.contracts`:
-
-    go vet -vettool=$(which pactvet) -pact.contracts=contracts ./...
-
-If the directory isn't inside the current module (or you want an explicit import
-path), write `-pact.contracts=your.org/mod/contracts=./contracts`.
-
-You can also embed them in a dedicated checker binary (or for `go.vet` below):
+Embed them in a dedicated checker binary (or export an analyzer for `go.vet` below):
 
 <!-- not checked -->
 ```go
@@ -158,9 +151,8 @@ Then record the dependency and run tests with the experiment enabled:
     GOEXPERIMENT=vetfiles go mod tidy
     GOEXPERIMENT=vetfiles go test ./...
 
-`go.vet` doesn't pass flags like `-pact.contracts` and caches analysis results
-hermetically. To use workspace contracts with `go.vet`, export an analyzer using
-`//go:embed` in your contracts package:
+`go.vet` caches analysis results hermetically. To use workspace contracts with
+`go.vet`, export an analyzer using `//go:embed` in your contracts package:
 
 <!-- not checked -->
 ```go

@@ -24,6 +24,18 @@ type neverCheck struct {
 	sig        *types.Signature
 	ct         *Contract // of the function being checked
 	reassigned map[*types.Var]bool
+	localLits  map[*types.Var]*ast.FuncLit
+	probe      bool
+	violated   uint8
+}
+
+var allNeverDeny = map[string]bool{
+	"store":  true,
+	"return": true,
+	"go":     true,
+	"write":  true,
+	"addr":   true,
+	"copy":   true,
 }
 
 func (c *checker) nevers(node ast.Node, body *ast.BlockStmt, sig *types.Signature, ct *Contract) {
@@ -43,6 +55,7 @@ func (c *checker) nevers(node ast.Node, body *ast.BlockStmt, sig *types.Signatur
 		return
 	}
 	reassigned := c.reassignedVars(node)
+	localLits := c.computeLocalLits(node, body)
 	for i := -1; i < sig.Params().Len(); i++ {
 		if byParam[i] == nil {
 			continue
@@ -51,10 +64,295 @@ func (c *checker) nevers(node ast.Node, body *ast.BlockStmt, sig *types.Signatur
 		if i >= 0 {
 			v = sig.Params().At(i)
 		}
-		n := &neverCheck{c, v.Name(), v, byParam[i], map[*types.Var]int{v: 1}, node, sig, ct, reassigned}
+		n := &neverCheck{
+			checker:    c,
+			name:       v.Name(),
+			v:          v,
+			deny:       byParam[i],
+			taint:      map[*types.Var]int{v: 1},
+			node:       node,
+			sig:        sig,
+			ct:         ct,
+			reassigned: reassigned,
+			localLits:  localLits,
+		}
 		for n.spread(body) { // find every variable that may share memory with v
 		}
 		n.enforce(body)
+	}
+}
+
+func (c *checker) computeLocalLits(node ast.Node, body *ast.BlockStmt) map[*types.Var]*ast.FuncLit {
+	lits := map[*types.Var]*ast.FuncLit{}
+	assigned := map[*types.Var]int{}
+	addrTaken := map[*types.Var]bool{}
+	isLocal := func(v *types.Var) bool {
+		return v != nil && v.Pos() >= node.Pos() && v.Pos() < node.End()
+	}
+	noteLit := func(l, r ast.Expr) {
+		v := c.varOf(l)
+		if !isLocal(v) {
+			return
+		}
+		assigned[v]++
+		if lit, ok := ast.Unparen(r).(*ast.FuncLit); ok && assigned[v] == 1 {
+			lits[v] = lit
+		} else {
+			delete(lits, v)
+		}
+	}
+	ast.Inspect(body, func(m ast.Node) bool {
+		switch m := m.(type) {
+		case *ast.UnaryExpr:
+			if m.Op == token.AND {
+				if v := c.varOf(m.X); v != nil {
+					addrTaken[v] = true
+				}
+			}
+		case *ast.AssignStmt:
+			if len(m.Lhs) == len(m.Rhs) {
+				for i := range m.Lhs {
+					noteLit(m.Lhs[i], m.Rhs[i])
+				}
+			} else {
+				for _, l := range m.Lhs {
+					if v := c.varOf(l); isLocal(v) {
+						assigned[v] += 2
+						delete(lits, v)
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(m.Names) == len(m.Values) {
+				for i := range m.Names {
+					noteLit(m.Names[i], m.Values[i])
+				}
+			}
+		}
+		return true
+	})
+	for v := range addrTaken {
+		delete(lits, v)
+	}
+	return lits
+}
+
+func (c *checker) inferNever(decls map[*ast.FuncDecl]*Contract, needLocalBodies bool) {
+	type cand struct {
+		fn         *types.Func
+		fd         *ast.FuncDecl
+		sig        *types.Signature
+		ct         *Contract
+		reassigned map[*types.Var]bool
+		localLits  map[*types.Var]*ast.FuncLit
+	}
+	byFn := map[*types.Func]*cand{}
+	var all []*cand
+	for _, file := range c.pass.Files {
+		for _, d := range file.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fn, ok := c.info.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			orig := fn.Origin()
+			if orig == nil {
+				orig = fn
+			}
+			cd := &cand{
+				fn:  orig,
+				fd:  fd,
+				sig: fn.Signature(),
+				ct:  decls[fd],
+			}
+			byFn[orig] = cd
+			all = append(all, cd)
+		}
+	}
+	if len(all) == 0 {
+		return
+	}
+
+	callees := map[*types.Func][]*types.Func{}
+	callers := map[*types.Func][]*types.Func{}
+	addEdge := func(from, to *types.Func) {
+		if to == nil {
+			return
+		}
+		orig := to.Origin()
+		if orig == nil {
+			orig = to
+		}
+		if byFn[orig] == nil {
+			return
+		}
+		callees[from] = append(callees[from], orig)
+		callers[orig] = append(callers[orig], from)
+	}
+	for _, cd := range all {
+		seen := map[*types.Func]bool{}
+		ast.Inspect(cd.fd.Body, func(m ast.Node) bool {
+			switch m := m.(type) {
+			case *ast.CallExpr:
+				if f, ok := typeutil.Callee(c.info, m).(*types.Func); ok {
+					orig := f.Origin()
+					if orig == nil {
+						orig = f
+					}
+					if !seen[orig] {
+						seen[orig] = true
+						addEdge(cd.fn, orig)
+					}
+				}
+			case *ast.SelectorExpr:
+				if s := c.info.Selections[m]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
+					if f, ok := s.Obj().(*types.Func); ok {
+						orig := f.Origin()
+						if orig == nil {
+							orig = f
+						}
+						if !seen[orig] {
+							seen[orig] = true
+							addEdge(cd.fn, orig)
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	active := map[*types.Func]bool{}
+	var order []*cand
+	var queue []*types.Func
+	inQueue := map[*types.Func]bool{}
+	enqueue := func(fn *types.Func) {
+		if !inQueue[fn] {
+			inQueue[fn] = true
+			queue = append(queue, fn)
+		}
+	}
+	if needLocalBodies {
+		for _, cd := range all {
+			active[cd.fn] = true
+			order = append(order, cd)
+		}
+	} else {
+		var seeds []*types.Func
+		for _, cd := range all {
+			if cd.fn.Exported() || cd.sig.Recv() != nil {
+				active[cd.fn] = true
+				seeds = append(seeds, cd.fn)
+			}
+		}
+		for len(seeds) > 0 {
+			f := seeds[0]
+			seeds = seeds[1:]
+			for _, to := range callees[f] {
+				if !active[to] {
+					active[to] = true
+					seeds = append(seeds, to)
+				}
+			}
+		}
+		for _, cd := range all {
+			if active[cd.fn] {
+				order = append(order, cd)
+			}
+		}
+	}
+	if len(order) == 0 {
+		return
+	}
+
+	for _, cd := range order {
+		ops := make([]uint8, 1+cd.sig.Params().Len())
+		if cd.sig.Recv() != nil {
+			ops[0] = neverAll
+		}
+		for i := range cd.sig.Params().Len() {
+			ops[1+i] = neverAll
+		}
+		c.inferredNever[cd.fn] = neverFact{Ops: ops}
+		cd.reassigned = c.reassignedVars(cd.fd)
+		cd.localLits = c.computeLocalLits(cd.fd, cd.fd.Body)
+		enqueue(cd.fn)
+	}
+
+	for len(queue) > 0 {
+		fn := queue[0]
+		queue = queue[1:]
+		inQueue[fn] = false
+		cd := byFn[fn]
+		cur := c.inferredNever[fn]
+		changed := false
+		for i := -1; i < cd.sig.Params().Len(); i++ {
+			slot := i + 1
+			if cur.Ops[slot] == 0 {
+				continue
+			}
+			v := cd.sig.Recv()
+			if i >= 0 {
+				v = cd.sig.Params().At(i)
+			}
+			if v == nil {
+				continue
+			}
+			nc := &neverCheck{
+				checker:    c,
+				name:       v.Name(),
+				v:          v,
+				deny:       allNeverDeny,
+				taint:      map[*types.Var]int{v: 1},
+				node:       cd.fd,
+				sig:        cd.sig,
+				ct:         cd.ct,
+				reassigned: cd.reassigned,
+				localLits:  cd.localLits,
+				probe:      true,
+			}
+			for nc.spread(cd.fd.Body) {
+			}
+			nc.enforce(cd.fd.Body)
+			viol := nc.violated
+			if viol&(neverStore|neverGo) != 0 {
+				viol |= neverWrite
+			}
+			next := cur.Ops[slot] &^ viol
+			if next != cur.Ops[slot] {
+				cur.Ops[slot] = next
+				changed = true
+			}
+		}
+		if changed {
+			c.inferredNever[fn] = cur
+			for _, caller := range callers[fn] {
+				if active[caller] {
+					enqueue(caller)
+				}
+			}
+		}
+	}
+
+	for _, cd := range order {
+		if !cd.fn.Exported() && cd.sig.Recv() == nil {
+			continue
+		}
+		fact := c.inferredNever[cd.fn]
+		anySet := false
+		for _, b := range fact.Ops {
+			if b != 0 {
+				anySet = true
+				break
+			}
+		}
+		if anySet {
+			out := neverFact{Ops: fact.Ops}
+			c.pass.ExportObjectFact(cd.fn, &out)
+		}
 	}
 }
 
@@ -247,6 +545,11 @@ func (n *neverCheck) valDepth(e ast.Expr) int {
 					}
 				}
 				return 0
+			case "Add", "Slice", "SliceData":
+				if len(e.Args) >= 1 {
+					return n.valDepth(e.Args[0])
+				}
+				return 0
 			case "append":
 				best := n.valDepth(e.Args[0])
 				for _, a := range e.Args[1:] {
@@ -269,13 +572,16 @@ func (n *neverCheck) valDepth(e ast.Expr) int {
 		}
 		// A result may share memory with an argument unless the callee says not.
 		found := false
-		n.args(e, func(i int, a ast.Expr, ct *Contract) {
-			if n.holds(a) && !ct.never(i, "return") {
+		if lit := n.calledLocalLit(e); lit != nil {
+			if n.mentions(lit.Body) {
 				found = true
 			}
-		})
-		if lit, ok := ast.Unparen(e.Fun).(*ast.FuncLit); ok && n.mentions(lit.Body) {
-			found = true
+		} else {
+			n.args(e, func(i int, a ast.Expr, fn *types.Func, ct *Contract) {
+				if n.holds(a) && !n.funcNever(fn, ct, i, "return") {
+					found = true
+				}
+			})
 		}
 		if found {
 			return 1
@@ -383,9 +689,19 @@ func (n *neverCheck) mentions(b ast.Node) bool {
 	return found
 }
 
-// args visits the receiver and arguments of a call with their indexes and the
-// contract that covers them.
-func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, ct *Contract)) {
+func (n *neverCheck) calledLocalLit(e *ast.CallExpr) *ast.FuncLit {
+	if lit, ok := ast.Unparen(e.Fun).(*ast.FuncLit); ok {
+		return lit
+	}
+	if v := n.varOf(e.Fun); v != nil {
+		return n.localLits[v]
+	}
+	return nil
+}
+
+// args visits the receiver and arguments of a call with their indexes, callee,
+// and the contract that covers them.
+func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, fn *types.Func, ct *Contract)) {
 	fn, _ := typeutil.Callee(n.info, e).(*types.Func)
 	ct := n.contract(fn)
 	if v := n.varOf(e.Fun); v != nil { // one of our own parameters, with fn lines
@@ -400,11 +716,11 @@ func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, ct *Con
 		if s := n.info.Selections[sel]; s != nil {
 			switch s.Kind() {
 			case types.MethodVal:
-				visit(-1, sel.X, ct)
+				visit(-1, sel.X, fn, ct)
 			case types.MethodExpr:
 				shift = -1
 			case types.FieldVal:
-				visit(noParam, sel.X, nil)
+				visit(noParam, sel.X, nil, nil)
 			}
 		}
 	}
@@ -427,7 +743,7 @@ func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, ct *Con
 					if sig.Variadic() && i > last {
 						i = last
 					}
-					visit(i, e.Args[0], ct)
+					visit(i, e.Args[0], fn, ct)
 				}
 			}
 		}
@@ -438,7 +754,7 @@ func (n *neverCheck) args(e *ast.CallExpr, visit func(i int, a ast.Expr, ct *Con
 		if sig != nil && sig.Variadic() && i > last {
 			i = last
 		}
-		visit(i, a, ct)
+		visit(i, a, fn, ct)
 	}
 }
 
@@ -472,7 +788,7 @@ func (n *neverCheck) spread(body ast.Node) bool {
 					return
 				}
 				k := n.selIndirs(s)
-				if n.deny["store"] && k > 0 {
+				if !n.probe && n.deny["store"] && k > 0 {
 					return // reported as a store, so the pointer's owner stays clean
 				}
 				d += k
@@ -486,7 +802,7 @@ func (n *neverCheck) spread(body ast.Node) bool {
 				}
 				l = x.X
 			case *ast.StarExpr:
-				if n.deny["store"] {
+				if !n.probe && n.deny["store"] {
 					return
 				}
 				d++
@@ -504,9 +820,18 @@ func (n *neverCheck) spread(body ast.Node) bool {
 		r = ast.Unparen(r)
 		switch x := r.(type) {
 		case *ast.UnaryExpr:
-			if x.Op == token.AND {
-				mark(x.X, d-1)
+			switch x.Op {
+			case token.AND:
+				if _, lit := ast.Unparen(x.X).(*ast.CompositeLit); lit {
+					reverseMark(x.X, d-1)
+				} else {
+					mark(x.X, d-1)
+				}
+			case token.ARROW:
+				mark(x.X, d+1)
 			}
+		case *ast.TypeAssertExpr:
+			reverseMark(x.X, d)
 		case *ast.SliceExpr:
 			if _, ok := under(n.info.TypeOf(x.X)).(*types.Array); ok {
 				mark(x.X, d-1)
@@ -531,9 +856,35 @@ func (n *neverCheck) spread(body ast.Node) bool {
 				}
 			}
 		case *ast.CallExpr:
-			if b, ok := typeutil.Callee(n.info, x).(*types.Builtin); ok && b.Name() == "append" && len(x.Args) >= 1 {
-				mark(x.Args[0], d)
+			if b, ok := typeutil.Callee(n.info, x).(*types.Builtin); ok {
+				switch b.Name() {
+				case "append":
+					if len(x.Args) >= 1 {
+						mark(x.Args[0], d)
+					}
+				case "Add", "Slice", "SliceData":
+					if len(x.Args) >= 1 {
+						reverseMark(x.Args[0], d)
+					}
+				}
+				break
 			}
+			if n.info.Types[x.Fun].IsType() {
+				if len(x.Args) == 1 {
+					reverseMark(x.Args[0], d)
+				}
+				break
+			}
+			if fn, ok := typeutil.Callee(n.info, x).(*types.Func); ok && isShallowReadOnlyClone(funcKey(fn)) && d == 2 {
+				// Shallow clones allocate fresh outer slots, so storing into an outer
+				// slot of the clone cannot mutate the source container.
+				break
+			}
+			n.args(x, func(i int, a ast.Expr, fn *types.Func, ct *Contract) {
+				if shares(n.info.TypeOf(a)) && !n.funcNever(fn, ct, i, "return") {
+					reverseMark(a, d)
+				}
+			})
 		default:
 			if shares(n.info.TypeOf(r)) {
 				mark(r, d)
@@ -587,6 +938,17 @@ func (n *neverCheck) spread(body ast.Node) bool {
 					}
 				}
 			}
+			for _, e := range []ast.Expr{m.Key, m.Value} {
+				if e != nil {
+					if v := n.varOf(e); v != nil && n.taint[v] >= 2 && shares(v.Type()) {
+						vd := n.taint[v]
+						if _, ok := under(n.info.TypeOf(m.X)).(*types.Array); !ok {
+							vd++
+						}
+						reverseMark(m.X, vd)
+					}
+				}
+			}
 		case *ast.TypeSwitchStmt:
 			as, ok := m.Assign.(*ast.AssignStmt)
 			if ok {
@@ -601,6 +963,9 @@ func (n *neverCheck) spread(body ast.Node) bool {
 		case *ast.SendStmt:
 			if d := n.valDepth(m.Value); d > 0 {
 				mark(m.Chan, d+1)
+			}
+			if cd := n.valDepth(m.Chan); cd >= 3 {
+				reverseMark(m.Value, cd-1)
 			}
 		case *ast.CallExpr:
 			if b, ok := typeutil.Callee(n.info, m).(*types.Builtin); ok {
@@ -634,7 +999,7 @@ func (n *neverCheck) spread(body ast.Node) bool {
 					break
 				}
 			}
-			if lit, ok := ast.Unparen(m.Fun).(*ast.FuncLit); ok {
+			if lit := n.calledLocalLit(m); lit != nil {
 				var params []*types.Var
 				if lit.Type.Params != nil {
 					for _, fl := range lit.Type.Params.List {
@@ -693,6 +1058,10 @@ func (n *neverCheck) spread(body ast.Node) bool {
 }
 
 func (n *neverCheck) bad(op string, pos token.Pos, how string) {
+	if n.probe {
+		n.violated |= neverOpBit(op)
+		return
+	}
 	if n.deny[op] {
 		n.errorf(pos, "%s is never to be %s, but this %s", n.name, map[string]string{
 			"store": "stored", "return": "returned", "go": "used by a goroutine", "addr": "addressed", "copy": "copied", "write": "written to",
@@ -888,7 +1257,7 @@ func (n *neverCheck) enforce(body *ast.BlockStmt) {
 						fn := s.Obj().(*types.Func)
 						ct := n.contract(fn)
 						recvType := fn.Signature().Recv().Type()
-						if n.v == n.varOf(m.X) && !isPtr(recvType) && !ct.never(-1, "copy") {
+						if n.v == n.varOf(m.X) && !isPtr(recvType) && !n.funcNever(fn, ct, -1, "copy") {
 							n.bad("copy", m.Pos(), "copies it in method value "+src(m))
 						}
 						addrTaken := false
@@ -902,9 +1271,11 @@ func (n *neverCheck) enforce(body *ast.BlockStmt) {
 								if op == "addr" && addrTaken {
 									continue
 								}
-								if n.deny[op] && !ct.never(-1, op) {
+								if n.deny[op] && !n.funcNever(fn, ct, -1, op) {
 									n.bad(op, m.Pos(), "captures it in method value "+src(m)+", which doesn't promise the same")
-									break
+									if !n.probe {
+										break
+									}
 								}
 							}
 						}
@@ -985,7 +1356,7 @@ func (n *neverCheck) passed(e *ast.CallExpr) {
 		}
 		return
 	}
-	if _, ok := ast.Unparen(e.Fun).(*ast.FuncLit); ok {
+	if n.calledLocalLit(e) != nil {
 		for _, a := range e.Args {
 			if n.v == n.varOf(a) {
 				n.bad("copy", a.Pos(), "passes a copy to a function literal")
@@ -993,13 +1364,12 @@ func (n *neverCheck) passed(e *ast.CallExpr) {
 		}
 		return
 	}
-	fn, _ := typeutil.Callee(n.info, e).(*types.Func)
 	var s *types.Selection
 	if sel, ok := called(n.info, e).(*ast.SelectorExpr); ok {
 		s = n.info.Selections[sel]
 	}
-	n.args(e, func(i int, a ast.Expr, ct *Contract) {
-		if n.v == n.varOf(a) && !ct.never(i, "copy") {
+	n.args(e, func(i int, a ast.Expr, fn *types.Func, ct *Contract) {
+		if n.v == n.varOf(a) && !n.funcNever(fn, ct, i, "copy") {
 			if i >= 0 || (i == -1 && fn != nil && fn.Signature().Recv() != nil && !isPtr(fn.Signature().Recv().Type())) {
 				n.bad("copy", a.Pos(), "passes a copy to "+src(e.Fun))
 			}
@@ -1022,9 +1392,11 @@ func (n *neverCheck) passed(e *ast.CallExpr) {
 			if op == "addr" && addrTaken {
 				continue
 			}
-			if n.deny[op] && !ct.never(i, op) {
+			if n.deny[op] && !n.funcNever(fn, ct, i, op) {
 				n.bad(op, a.Pos(), "passes it to "+src(e.Fun)+", which doesn't promise the same")
-				return
+				if !n.probe {
+					return
+				}
 			}
 		}
 	})

@@ -440,7 +440,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 			return t
 		case *types.Func:
 			f.funcValue(obj, e.Pos())
-			f.checkZeroTypeParams(obj, e, e.Pos())
+			f.checkZeroTypeParams(obj, e, e.Pos(), nil)
 			id := f.fresh(e.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			if !f.recovers[funcKey(obj)] {
@@ -455,7 +455,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 		if s == nil {
 			if fn, ok := f.info.Uses[e.Sel].(*types.Func); ok {
 				f.funcValue(fn, e.Pos())
-				f.checkZeroTypeParams(fn, e.Sel, e.Pos())
+				f.checkZeroTypeParams(fn, e.Sel, e.Pos(), nil)
 				id := f.fresh(e.Sel.Pos(), 0, src(e))
 				f.learn(ne(id, "nil"))
 				if !f.recovers[funcKey(fn)] {
@@ -468,7 +468,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 		if s.Kind() == types.MethodExpr {
 			fn := s.Obj().(*types.Func)
 			f.funcValue(fn, e.Pos())
-			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
+			f.checkZeroTypeParams(fn, e.Sel, e.Pos(), nil)
 			id := f.fresh(e.Sel.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			if !types.IsInterface(recvType(fn)) && !f.recovers[funcKey(fn)] {
@@ -485,14 +485,17 @@ func (f *fn) exprVal(e ast.Expr) term {
 			} else {
 				x = f.expr(e.X)
 			}
-			if funcKey(fn) == "sync.RWMutex.RLocker" && f.exprHasDefs(e.X, s) {
-				f.report(e.Pos(), "calling RLocker on %s would let its rules be used through another name", src(e.X))
+			if f.exprHasDefs(e.X, s) {
+				ct := f.checker.contract(fn)
+				if !namesRecvToken(ct) && !(f.checker.funcNoEscape(fn, ct, -1) && f.checker.funcNever(fn, ct, -1, "write")) {
+					f.report(e.Pos(), "taking method value %s would let its rules be used through another name", src(e))
+				}
 			}
 			f.method(e, s, x)
 			f.methodValIface(e, s, x)
 			f.checkTetherEscape("method value "+src(e), x, e.Pos())
 			f.funcValue(fn, e.Pos())
-			f.checkZeroTypeParams(fn, e.Sel, e.Pos())
+			f.checkZeroTypeParams(fn, e.Sel, e.Pos(), nil)
 			id := f.fresh(e.Sel.Pos(), 0, src(e))
 			f.learn(ne(id, "nil"))
 			if !types.IsInterface(recvType(fn)) && !f.recovers[funcKey(fn)] {
@@ -505,7 +508,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 	case *ast.IndexExpr:
 		if fn := f.funcRef(e.X); fn != nil && f.info.Instances[funcIdent(e.X)].TypeArgs != nil {
 			f.funcValue(fn, e.Pos())
-			f.checkZeroTypeParams(fn, funcIdent(e.X), e.Pos())
+			f.checkZeroTypeParams(fn, funcIdent(e.X), e.Pos(), nil)
 			return ""
 		}
 		x := f.expr(e.X)
@@ -566,7 +569,7 @@ func (f *fn) exprVal(e ast.Expr) term {
 	case *ast.IndexListExpr:
 		if fn := f.funcRef(e.X); fn != nil {
 			f.funcValue(fn, e.Pos())
-			f.checkZeroTypeParams(fn, funcIdent(e.X), e.Pos())
+			f.checkZeroTypeParams(fn, funcIdent(e.X), e.Pos(), nil)
 		}
 		return ""
 
@@ -1714,6 +1717,8 @@ func (f *fn) compositeWithKey(e *ast.CompositeLit, addr bool, tk string) term {
 				fpos = fieldPos[fd.Name()]
 				if f.confined[key] {
 					f.checkConfinedStore(f.checker.str(typ)+"."+fd.Name(), key, tk, id, v, fieldExpr[fd.Name()], fpos)
+				} else if (isPtr(fd.Type()) || types.IsInterface(fd.Type())) && len(f.defsOf(key)) > 0 {
+					f.checkDefPtrStore(f.checker.str(typ)+"."+fd.Name(), key, v, fieldExpr[fd.Name()], fpos)
 				} else if !anonLitInits[fd.Name()] {
 					f.checkTetherEscape("storing "+src(fieldExpr[fd.Name()])+" in "+fd.Name(), v, fpos)
 				}
@@ -1997,18 +2002,26 @@ func (f *fn) exprHasDefs(recv ast.Expr, s *types.Selection) bool {
 	return false
 }
 
-func (f *fn) checkZeroTypeParams(fn *types.Func, instIdent *ast.Ident, pos token.Pos) {
-	if fn == nil {
+func (f *fn) checkZeroTypeParams(fn *types.Func, instIdent *ast.Ident, pos token.Pos, call *ast.CallExpr) {
+	if fn == nil || f.probe || f.quiet {
 		return
 	}
 	ops := f.checker.typeParamOps(fn)
-	if ops == (zeroTypeParamFact{}) {
+	if ops.isZero() {
 		return
 	}
 	args := f.checker.instTypeArgs(fn, instIdent)
 	orig := fn.Origin()
 	if orig == nil {
 		orig = fn
+	}
+	var safeAppendArgs map[int]bool
+	if call != nil && len(ops.AppendParams) > 0 {
+		safeAppendArgs = f.getSliceSafety().safeAppendArgs[call]
+	}
+	argPos := pos
+	if instIdent != nil {
+		argPos = instIdent.Pos()
 	}
 	for i, a := range args {
 		if i >= 64 {
@@ -2018,7 +2031,7 @@ func (f *fn) checkZeroTypeParams(fn *types.Func, instIdent *ast.Ident, pos token
 		if f.hasAnyNewReq && ops.Mask&bit != 0 {
 			f.madeZero(a, pos)
 		}
-		f.checker.checkTypeParamArg(pos, orig, a, ops, bit)
+		f.checker.checkTypeParamArg(argPos, orig, a, ops, bit, safeAppendArgs)
 	}
 }
 
@@ -2427,7 +2440,7 @@ func (f *fn) methodValIface(e *ast.SelectorExpr, s *types.Selection, x term) {
 	if curTerm == "" || !f.st.entails(ne(curTerm, "nil")) {
 		f.mayPanic(e.Pos(), "evaluating method value "+src(e)+" on a nil interface")
 	}
-	if curTerm != "" {
+	if _, tp := types.Unalias(cur).(*types.TypeParam); curTerm != "" && !tp {
 		f.learn(ne(curTerm, "nil"))
 	}
 }
@@ -2440,7 +2453,7 @@ func (f *fn) method(e *ast.SelectorExpr, s *types.Selection, x term) {
 	}
 	_, ptrRecv := types.Unalias(recv.Type()).(*types.Pointer)
 	ct := f.checker.contract(fn)
-	writeRecv := ptrRecv && !(ct != nil && ct.never(-1, "write") && ct.noescape(-1))
+	writeRecv := ptrRecv && !(f.checker.funcNever(fn, ct, -1, "write") && f.checker.funcNoEscape(fn, ct, -1))
 	cur := s.Recv()
 	curKey := f.exprTypeKey(e.X)
 	curTerm := x

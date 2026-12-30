@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"iter"
 	"maps"
 	"math/bits"
 	"os"
@@ -226,7 +227,9 @@ func returns(p []byte, c chan []byte) []byte {
 	return append(p, 1) // want "returns it"
 }
 
-func keep(f func() byte) {}
+var keptFn func() byte
+
+func keep(f func() byte) { keptFn = f }
 
 //pact:never write(p), addr(p)
 func writes(p []byte) {
@@ -243,7 +246,7 @@ func passes(p []byte) {
 	unknown(p) // want "passes it to unknown"
 }
 
-func unknown(p []byte) {}
+func unknown(p []byte) { global = p }
 
 //pact:fn f noescape p
 func lend(b []byte, f func(p []byte)) { f(b) }
@@ -2343,7 +2346,7 @@ func badAuditStdlibZeroAndCopy(s badStdPosSlice, nc []badAuditNoCopy, ncm map[in
 		_ = slices.Compact(s)         // want "slices.Compact zeroes removed backing-array elements"
 		_ = slices.Replace(s, 0, 2, 1) // want "slices.Replace may zero removed backing-array elements"
 	}
-	_ = slices.Clone(nc) // want "a badAuditNoCopy must never be copied"
+	_ = slices.Clone(nc) // want "could copy a badAuditNoCopy, which must never be copied"
 	_ = maps.Clone(ncm)  // want "a badAuditNoCopy must never be copied"
 	if len(nc) >= 2 {
 		_ = [2]badAuditNoCopy(nc) // want "a badAuditNoCopy must never be copied"
@@ -3385,7 +3388,7 @@ func badConstViaGeneric(r *badConstReplica, other *int) {
 }
 
 func badConstViaReverse(rs []badConstReplica) {
-	slices.Reverse(rs) // want "overwriting a whole badConstReplica would change its const fields"
+	slices.Reverse(rs) // want "could overwrite a whole badConstReplica and change its const fields"
 }
 
 // 08_ownedbypass: pointer conversion and generic read/write bypassing owned access rules.
@@ -3467,4 +3470,352 @@ func badNeverReturnViaPointer(p []byte) []byte {
 	q := &x
 	*q = p
 	return x // want "p is never to be returned, but this returns it"
+}
+
+// ---- nil-dispatch through type parameter ----
+
+type badNilDispBox struct{ x int }
+
+func (b *badNilDispBox) noop() {}
+
+type badNilDispPtr interface {
+	*badNilDispBox
+	noop()
+}
+
+//pact:requires p != nil
+func badNilDispNeedNonNil[P badNilDispPtr](p P) {}
+
+func badNilDispatchCall[P badNilDispPtr](p P) {
+	p.noop()
+	badNilDispNeedNonNil(p) // want "badNilDispNeedNonNil requires p != nil"
+}
+
+func badNilDispatchMethodVal[P badNilDispPtr](p P) {
+	_ = p.noop
+	badNilDispNeedNonNil(p) // want "badNilDispNeedNonNil requires p != nil"
+}
+
+// ---- go variadic ----
+
+//pact:requires len(s) >= 2
+func badGoVarNeed2(s ...string) {}
+
+func badGoVariadicTooFew() {
+	go badGoVarNeed2("onlyone") // want "badGoVarNeed2 requires 2 <= len"
+}
+
+// ---- core type in generic body ----
+
+type badCorePos struct {
+	//pact:invariant v > 0
+	v int
+}
+
+func badCoreOwnedRead[P ~*badOwnedMsg](p P) badOwnedMsg {
+	return *p // want "reading p needs read Own.p."
+}
+
+func badCoreOwnedWrite[P ~*badOwnedMsg](p P, m badOwnedMsg) {
+	*p = m // want "writing p needs Own.p."
+}
+
+func badCoreMakeInv[S ~[]badCorePos](n int) S {
+	return make(S, n) // want "invariant on badCorePos.v requires 0 < 0"
+}
+
+func badCoreMapReadInv[M ~map[string]badCorePos](m M, k string) badCorePos {
+	return m[k] // want "invariant on badCorePos.v requires 0 < 0"
+}
+
+func badCoreAppendConst[S ~[]badConstReplica](s S, v badConstReplica) S {
+	return append(s[:0], v) // want "appending could overwrite a whole badConstReplica"
+}
+
+func badCoreCopyConst[S ~[]badConstReplica](dst, src S) {
+	copy(dst, src) // want "overwriting a whole badConstReplica would change its const fields"
+}
+
+// ---- generic summary: core types, fields, copies, recover, assert ----
+
+func badSummarySetS[S ~[]E, E any](s S, i int, v E) { s[i] = v }
+func badSummaryMakeS[S ~[]E, E any](n int) S        { return make(S, n) }
+func badSummaryDerefP[P ~*E, E any](p P) E          { return *p }
+func badSummaryStoreP[P ~*E, E any](p P, v E)       { *p = v }
+func badSummaryMapRead[M ~map[K]V, K comparable, V any](m M, k K) V {
+	return m[k]
+}
+
+func badSummaryCoreUses(rs []badConstReplica, o badConstReplica, m *badOwnedMsg, seq iter.Seq[badConstReplica]) {
+	badSummarySetS(rs, 0, o)                   // want "using badConstReplica as a type argument to badSummarySetS could overwrite a whole badConstReplica"
+	_ = badSummaryMakeS[[]badCorePos](1)       // want "invariant on badCorePos.v requires 0 < 0"
+	_ = badSummaryDerefP(m)                    // want "using badOwnedMsg as a type argument to badSummaryDerefP would access \*badOwnedMsg"
+	badSummaryStoreP(m, badOwnedMsg{})         // want "using badOwnedMsg as a type argument to badSummaryStoreP would access \*badOwnedMsg"
+	_ = badSummaryMapRead(map[string]badCorePos{}, "k") // want "invariant on badCorePos.v requires 0 < 0"
+	_ = slices.AppendSeq(rs[:0], seq)          // want "using badConstReplica as a type argument to AppendSeq could overwrite a whole badConstReplica"
+}
+
+type badSummaryCell[T any] struct{ v T }
+
+func (c *badSummaryCell[T]) Get() T     { return c.v }
+func (c *badSummaryCell[T]) Set(v T)    { c.v = v }
+func (c *badSummaryCell[T]) Both() [2]T { return [2]T{c.v, c.v} }
+func (c *badSummaryCell[T]) Send(ch chan T) {
+	ch <- c.v
+}
+func (c *badSummaryCell[T]) Throw() { panic(c.v) }
+
+func badSummaryFirst[T any](s []T) T { return s[0] }
+
+func badSummaryFieldAndCopyUses(c *badSummaryCell[badConstReplica], o badConstReplica, om *badSummaryCell[badOwnedMsg], ms []badOwnedMsg, nc *badSummaryCell[badAuditNoCopy], ch chan badAuditNoCopy) {
+	c.Set(o)           // want "using badConstReplica as a type argument to Set could overwrite a whole badConstReplica"
+	_ = om.Get()       // want "using badOwnedMsg as a type argument to Get would access \*badOwnedMsg"
+	om.Set(badOwnedMsg{}) // want "using badOwnedMsg as a type argument to Set would access \*badOwnedMsg"
+	_ = badSummaryFirst(ms) // want "using badOwnedMsg as a type argument to badSummaryFirst would access \*badOwnedMsg"
+	_ = nc.Both()      // want "using badAuditNoCopy as a type argument to Both could copy a badAuditNoCopy"
+	nc.Send(ch)        // want "using badAuditNoCopy as a type argument to Send could copy a badAuditNoCopy"
+	nc.Throw()         // want "using badAuditNoCopy as a type argument to Throw could copy a badAuditNoCopy"
+}
+
+func badSummaryRecoverTry[T any](f func() T) T {
+	defer func() { recover() }()
+	return f()
+}
+
+func badSummaryRecoverUse() badCorePos {
+	return badSummaryRecoverTry(func() badCorePos { return badCorePos{v: 1} }) // want "invariant on badCorePos.v requires 0 < 0"
+}
+
+type badSummaryStrictIface interface {
+	Error() string
+	DepAck(n int)
+}
+
+type badSummaryStrictErr struct{}
+
+func (*badSummaryStrictErr) Error() string { return "" }
+
+//pact:requires dep.Good(n)
+func (*badSummaryStrictErr) DepAck(n int) {}
+
+func badSummaryGenericAssert[T any](x any) T { return x.(T) }
+
+func badSummaryAssertUses(x any, err error) {
+	_ = badSummaryGenericAssert[badSummaryStrictIface](x) // want "asserting any to badSummaryStrictIface could reach"
+	_, _ = errors.AsType[badSummaryStrictIface](err)      // want "asserting any to badSummaryStrictIface could reach"
+}
+
+// ---- lock method, interface method expr, and lock construction ----
+
+type badLockHelper struct{ mu sync.Mutex }
+
+//pact:assume provides Locked(l) && Inside(l)
+func (l *badLockHelper) Lock() { l.mu.Lock() }
+
+//pact:requires Locked(l) && Inside(l)
+func (l *badLockHelper) Unlock() {
+	//pact:use Locked(l) && Inside(l)
+	l.mu.Unlock()
+}
+
+func (l *badLockHelper) Self() *badLockHelper { return l }
+
+type badLockHelperNode struct {
+	//pact:guards Own(st)
+	mu badLockHelper
+	//pact:const
+	st *badOwnedMsg
+}
+
+func badLockHelperMethod(n *badLockHelperNode) {
+	_ = n.mu.Self() // want "calling n.mu.Self would let its rules be used through another name"
+}
+
+type badPtrLockNode struct {
+	//pact:guards Own(st)
+	mu *sync.Mutex
+	//pact:const
+	st *badOwnedMsg
+}
+
+func badLockIfaceExpr(n *badPtrLockNode) {
+	if n.mu == nil {
+		return
+	}
+	sync.Locker.Lock(n.mu) // want "reading n.mu would let its rules be used through another name" "calling sync.Locker.Lock would let its rules be used through another name"
+}
+
+func badLockFromParam(m *sync.Mutex) *badPtrLockNode {
+	return &badPtrLockNode{mu: m, st: &badOwnedMsg{}} // want "storing m in badPtrLockNode.mu would let its rules be used through another name"
+}
+
+func badLockSharedLocal() (*badPtrLockNode, *badPtrLockNode) {
+	m := new(sync.Mutex)
+	a := &badPtrLockNode{mu: m, st: &badOwnedMsg{}}
+	b := &badPtrLockNode{mu: m, st: &badOwnedMsg{}} // want "storing m in badPtrLockNode.mu would let its rules be used through another name"
+	return a, b
+}
+
+// ---- cross-package interface assertions (exported and unexported strict types) ----
+
+type badDepAcker interface {
+	DepAck(n int)
+}
+
+type badDepHiddenAcker interface {
+	DepHiddenAck(n int)
+}
+
+func badAssertCrossPkgExported() {
+	dep.GetDepStrictExported().(badDepAcker).DepAck(1) // want "asserting any to badDepAcker could reach"
+}
+
+func badAssertCrossPkgHidden() {
+	dep.GetDepStrictHidden().(badDepHiddenAcker).DepHiddenAck(1) // want "asserting any to badDepHiddenAcker could reach"
+}
+
+// ---- never-alias through calls, conversions, channels, assertions, ranges, closures, chains ----
+
+func badNeverID(xs [][]byte) [][]byte { return xs }
+
+type badNeverNode struct {
+	next *badNeverNode
+	buf  []byte
+}
+
+//pact:never write(p)
+func badNeverViaCall(p []byte) {
+	xs := make([][]byte, 1)
+	ys := badNeverID(xs)
+	ys[0] = p    // want "p is never to be written to"
+	xs[0][0] = 1 // want "p is never to be written to"
+}
+
+//pact:never write(p)
+func badNeverViaClip(p []byte) {
+	xs := make([][]byte, 1)
+	ys := slices.Clip(xs)
+	ys[0] = p    // want "p is never to be written to"
+	xs[0][0] = 1 // want "p is never to be written to"
+}
+
+//pact:never write(p)
+func badNeverViaChan(p []byte) {
+	xs := make([][]byte, 1)
+	ch := make(chan [][]byte, 1)
+	ch <- xs
+	ys := <-ch
+	ys[0] = p
+	xs[0][0] = 1 // want "p is never to be written to"
+}
+
+//pact:never write(p)
+func badNeverViaTypeAssert(p []byte) {
+	xs := make([][]byte, 1)
+	var a any = xs
+	ys := a.([][]byte)
+	ys[0] = p
+	xs[0][0] = 1 // want "p is never to be written to"
+}
+
+//pact:never write(p)
+func badNeverViaRange(p []byte) {
+	grid := make([][][]byte, 1)
+	grid[0] = make([][]byte, 1)
+	for _, row := range grid {
+		row[0] = p
+	}
+	grid[0][0][0] = 1 // want "p is never to be written to"
+}
+
+//pact:never write(p)
+func badNeverViaClosureVar(p []byte) {
+	xs := make([][]byte, 1)
+	put := func(s [][]byte, b []byte) { s[0] = b }
+	put(xs, p)
+	xs[0][0] = 1 // want "p is never to be written to"
+}
+
+//pact:never write(p)
+func badNeverViaPtrChain(p []byte) {
+	a := &badNeverNode{}
+	b := &badNeverNode{next: a}
+	b.next.buf = p
+	a.buf[0] = 1 // want "p is never to be written to"
+}
+
+// ---- unsafe appends & mutating inferred pointer methods ----
+
+func badAppendAliasedLocal(l *int) {
+	s := make([]badConstReplica, 0, 2)
+	s = append(s, badConstReplica{log: l})
+	t := s
+	s = append(s, badConstReplica{log: l}) // want "appending could overwrite a whole badConstReplica"
+	_ = t
+}
+
+func badAppendParamSlice(s []badConstReplica, l *int) []badConstReplica {
+	return append(s, badConstReplica{log: l}) // want "appending could overwrite a whole badConstReplica"
+}
+
+type badAppendGroup struct{ members []badConstReplica }
+
+func (g *badAppendGroup) Add(l *int) {
+	g.members = append(g.members, badConstReplica{log: l}) // want "appending could overwrite a whole badConstReplica"
+}
+
+type badMutSub struct{ n int }
+
+func (s *badMutSub) inc() { s.n++ }
+
+type badMutStats struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		sub    badMutSub
+		depBox dep.DepMutBox
+	}
+}
+
+func (s *badMutStats) BadRLockMutLocal() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.mu.sub.inc() // want "writing s.mu.sub needs Own.s.mu."
+}
+
+func (s *badMutStats) BadRLockMutCrossPkg() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.mu.depBox.Inc() // want "writing s.mu.depBox needs Own.s.mu."
+}
+
+// ---- coverage tests for copy/clear const, iface ==, slice high bound, narrowing int conv ----
+
+func badCopyConstSlice(dst, src []badConstReplica) {
+	copy(dst, src) // want "overwriting a whole badConstReplica would change its const fields"
+}
+
+func badClearConstSlice(rs []badConstReplica) {
+	clear(rs) // want "overwriting a whole badConstReplica would change its const fields"
+}
+
+//pact:nopanic
+func badNoPanicIfaceCmp(a, b any) bool {
+	return a == b // want "badNoPanicIfaceCmp is nopanic, but comparing interface values may panic"
+}
+
+//pact:nopanic
+func badNoPanicSliceHigh(s []int, n int) []int {
+	if n >= 0 {
+		return s[:n] // want "badNoPanicSliceHigh is nopanic, but slicing s may panic"
+	}
+	return nil
+}
+
+//pact:nopanic
+func badNoPanicNarrowConv(x int, s []int) int {
+	if x >= 0 && x < len(s) {
+		return s[int8(x)] // want "badNoPanicNarrowConv is nopanic, but indexing s.int8.x.. may panic"
+	}
+	return 0
 }

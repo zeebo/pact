@@ -269,6 +269,36 @@ func (f *fn) checkTetherEscape(action string, t term, pos token.Pos) {
 	}
 }
 
+// checkDefPtrStore enforces unaliased ingress into a pointer/interface field
+// that defines abstract tokens (//pact:where or //pact:guards).
+func (f *fn) checkDefPtrStore(targetDesc, fieldKey string, rhs term, rhsExpr ast.Expr, pos token.Pos) {
+	if rhs == "nil" || (rhsExpr != nil && f.info.Types[rhsExpr].IsNil()) || (rhs != "" && f.st.entails(eq(rhs, "nil"))) {
+		return
+	}
+	rhsLabel := "this value"
+	if rhsExpr != nil {
+		rhsLabel = src(rhsExpr)
+	} else if rhs != "" {
+		rhsLabel = f.describe(rhs)
+	}
+	if alloc, ok := f.st.freshOf(rhs); ok {
+		var aliases []term
+		for k, v := range f.st.fresh {
+			if v == alloc {
+				aliases = append(aliases, k)
+				delete(f.st.fresh, k)
+			}
+		}
+		th := tether{tok: tok{name: confinedLostTok}, field: fieldKey, expired: true}
+		for _, k := range aliases {
+			f.addTether(k, th)
+		}
+		f.addTether(rhs, th)
+		return
+	}
+	f.report(pos, "storing %s in %s would let its rules be used through another name", rhsLabel, targetDesc)
+}
+
 // checkConfinedStore enforces unaliased ingress into a //pact:confined field.
 func (f *fn) checkConfinedStore(targetDesc, fieldKey, baseKey string, owner term, rhs term, rhsExpr ast.Expr, pos token.Pos) {
 	if rhs == "nil" || (rhsExpr != nil && f.info.Types[rhsExpr].IsNil()) || (rhs != "" && f.st.entails(eq(rhs, "nil"))) {
@@ -392,7 +422,7 @@ func (f *fn) checkConfinedCall(e *ast.CallExpr, fun *types.Func, ct *Contract, s
 		if t == "" {
 			return
 		}
-		noEsc := ct != nil && ct.noescape(paramIdx)
+		noEsc := f.checker.funcNoEscape(fun, ct, paramIdx)
 		if !noEsc {
 			f.escapeFresh(t)
 		}
@@ -410,7 +440,7 @@ func (f *fn) checkConfinedCall(e *ast.CallExpr, fun *types.Func, ct *Contract, s
 			}
 			return
 		}
-		write := !ct.never(paramIdx, "write")
+		write := !f.checker.funcNever(fun, ct, paramIdx, "write")
 		f.checkTetherAccess(arg, t, pos, write)
 	}
 

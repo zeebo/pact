@@ -508,8 +508,12 @@ func clearFirst(b []byte) {
 	b[0] = 0    // error: b is never to be written to
 }
 
-func scramble(b []byte) {}
+func scramble(b []byte) { b[0] ^= 0xff }
 ```
+
+Pact infers `never` properties (and `noescape`) automatically from Go function
+bodies, including across packages, so you usually only need to write them on
+interface methods, `fn` parameters, or as explicit promises.
 
 `never` doesn't follow the order of statements. A variable that ever holds the
 parameter counts as the parameter throughout.
@@ -527,7 +531,11 @@ after it returns.
 
 `//pact:writes x` is shorthand for `borrows Own(x)`.
 
-For parameters whose type is [`owned`](#owned).
+For parameters whose type is [`owned`](#owned). Calling a pointer-receiver method
+on a by-value field while holding only read access (`reads`, `RLock`, or
+`Frozen`) requires the method to have [`noescape`](#noescape) and `never write`
+on its receiver; pact infers both from Go bodies and checks explicit promises on
+interfaces and bodyless methods.
 
 ### `fn`
 
@@ -645,6 +653,12 @@ func example(r *Replica, l *Log) {
 
 Set it in the literal: `&Replica{log: l}`.
 
+Overwriting a whole struct that has a `const` field—via `*r = ...`, `s[i] = ...`,
+`copy`, `clear`, or an `append` that may write into spare capacity observed by
+another slice—is reported. `append` is accepted when the base is `nil`, a
+composite literal, `s[:k:k]`, `s[:cap(s)]`, `slices.Clip(s)`, or an unaliased
+fresh local or named-result slice built in place with `x = append(x, ...)`.
+
 ### `where`
 
 `//pact:where Token(field) = A`
@@ -656,6 +670,19 @@ Whatever A stands for starts out inside the field, so building the struct uses i
 up. It can be something that [`on new`](#on) provides for the struct itself, which
 is how a lock guards the other fields of its own struct. The field also counts as
 `const`.
+
+To prevent aliasing the lock through another name, pact restricts how a `where`
+field can be used:
+
+- Reading or taking the address of a `where` field is only allowed to compare a
+  pointer/interface field against `nil` or to call a concrete method directly on
+  it (not through an interface method expression).
+- A method called on a `where` field must either name one of its abstract tokens
+  in its contract, or be non-escaping and read-only (`noescape` and
+  `never write` on the receiver).
+- A pointer or interface `where` field must be initialized with `nil` or a fresh,
+  unshared allocation (such as `new(T)` or `&T{...}`, directly or through an
+  unshared local variable).
 
 It works on embedded fields too. Use the type's name: `where Inside(Mutex) = ...`.
 

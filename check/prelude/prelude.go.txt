@@ -303,6 +303,8 @@ var _ = binary.AppendByteOrder.AppendUint64
 // ---- atomics ----
 
 //pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
 var _ = (*atomic.Bool).Load
 
 //pact:assume nopanic
@@ -315,6 +317,8 @@ var _ = (*atomic.Bool).Swap
 var _ = (*atomic.Bool).CompareAndSwap
 
 //pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
 var _ = (*atomic.Int32).Load
 
 //pact:assume nopanic
@@ -330,6 +334,8 @@ var _ = (*atomic.Int32).Swap
 var _ = (*atomic.Int32).CompareAndSwap
 
 //pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
 var _ = (*atomic.Int64).Load
 
 //pact:assume nopanic
@@ -345,6 +351,8 @@ var _ = (*atomic.Int64).Swap
 var _ = (*atomic.Int64).CompareAndSwap
 
 //pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
 var _ = (*atomic.Uint32).Load
 
 //pact:assume nopanic
@@ -360,6 +368,8 @@ var _ = (*atomic.Uint32).Swap
 var _ = (*atomic.Uint32).CompareAndSwap
 
 //pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
 var _ = (*atomic.Uint64).Load
 
 //pact:assume nopanic
@@ -375,6 +385,8 @@ var _ = (*atomic.Uint64).Swap
 var _ = (*atomic.Uint64).CompareAndSwap
 
 //pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
 var _ = (*atomic.Uintptr).Load
 
 //pact:assume nopanic

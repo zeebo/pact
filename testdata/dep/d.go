@@ -309,3 +309,31 @@ type DepRange struct {
 
 //pact:invariant len(k) > 0 && v > 0
 type DepPosMap map[string]int
+
+// ---- Cross-package strict types (exported and unexported) for interface assertions ----
+
+type DepStrictExported struct{}
+
+//pact:requires Good(n)
+func (*DepStrictExported) DepAck(n int) {}
+
+func GetDepStrictExported() any { return &DepStrictExported{} }
+
+type depStrictHidden struct{}
+
+//pact:requires Good(n)
+func (*depStrictHidden) DepHiddenAck(n int) {}
+
+func GetDepStrictHidden() any { return &depStrictHidden{} }
+
+// ---- Cross-package inferred never/noescape helpers ----
+
+type DepReadOnlyBox struct{ n int }
+
+func (b *DepReadOnlyBox) Len() int { return b.n }
+
+func DepReadOnlySlice(p []byte) int { return len(p) }
+
+type DepMutBox struct{ n int }
+
+func (b *DepMutBox) Inc() { b.n++ }

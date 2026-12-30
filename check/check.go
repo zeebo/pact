@@ -20,8 +20,6 @@ import (
 	"go/types"
 	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -40,91 +38,16 @@ var Analyzer = New("", nil)
 // assumes about a function.
 func New(path string, files fs.FS) *analysis.Analyzer {
 	var audit bool
-	var contractsFlag string
 	a := &analysis.Analyzer{
 		Name:      "pact",
 		Doc:       "check //pact: contracts",
-		FactTypes: []analysis.Fact{new(exports), new(noPanicFact), new(zeroTypeParamFact)},
+		FactTypes: []analysis.Fact{new(exports), new(noPanicFact), new(neverFact), new(zeroTypeParamFact)},
 	}
 	a.Run = func(pass *analysis.Pass) (any, error) {
-		wsPath, wsFiles := path, files
-		if wsFiles == nil && contractsFlag != "" {
-			wsPath, wsFiles = resolveWorkspaceFlag(contractsFlag, pass)
-		}
-		return run(pass, wsPath, wsFiles, audit)
+		return run(pass, path, files, audit)
 	}
 	a.Flags.BoolVar(&audit, "audit", false, "list everything that is trusted, instead of errors")
-	a.Flags.StringVar(&contractsFlag, "contracts", "", "workspace contracts as dir or importpath=dir")
 	return a
-}
-
-func resolveWorkspaceFlag(spec string, pass *analysis.Pass) (string, fs.FS) {
-	wsPath, dir, hasEq := strings.Cut(spec, "=")
-	if !hasEq {
-		dir = spec
-	}
-	if !filepath.IsAbs(dir) {
-		if _, err := os.Stat(dir); err != nil && len(pass.Files) > 0 {
-			if root := findModRoot(filepath.Dir(pass.Fset.Position(pass.Files[0].Pos()).Filename)); root != "" {
-				if cand := filepath.Join(root, dir); true {
-					if _, err := os.Stat(cand); err == nil {
-						dir = cand
-					}
-				}
-			}
-		}
-	}
-	if !hasEq {
-		wsPath = inferImportPath(dir)
-	}
-	return wsPath, os.DirFS(dir)
-}
-
-func findModRoot(dir string) string {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return ""
-	}
-	cur := abs
-	for {
-		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
-			return cur
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return ""
-		}
-		cur = parent
-	}
-}
-
-func inferImportPath(dir string) string {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return filepath.Base(dir)
-	}
-	cur := abs
-	for {
-		if b, err := os.ReadFile(filepath.Join(cur, "go.mod")); err == nil {
-			for line := range strings.Lines(string(b)) {
-				line = strings.TrimSpace(line)
-				if mod, ok := strings.CutPrefix(line, "module "); ok {
-					mod = strings.Trim(strings.Fields(mod)[0], "\"`")
-					rel, err := filepath.Rel(cur, abs)
-					if err == nil && rel != "." {
-						return mod + "/" + filepath.ToSlash(rel)
-					}
-					return mod
-				}
-			}
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return filepath.Base(abs)
 }
 
 //go:embed prelude/prelude.go.txt
@@ -150,6 +73,19 @@ type exports struct {
 	Confined         []string
 	Owned            []string
 	Recovers         []string
+	HiddenStrict     []hiddenStrictMethod
+}
+
+// hiddenStrictMethod describes a strict method (or promoted defsOf method) on
+// an unexported concrete type that escaped to an interface in its defining
+// package.
+type hiddenStrictMethod struct {
+	FuncKey     string
+	Type        string
+	Method      string
+	Sig         string
+	HiddenField string
+	Why         string
 }
 
 type named[T any] struct {
@@ -188,16 +124,90 @@ type noPanicFact struct {
 
 func (*noPanicFact) AFact() {}
 
+const (
+	neverStore uint8 = 1 << iota
+	neverReturn
+	neverGo
+	neverWrite
+	neverAddr
+	neverCopy
+	neverAll = neverStore | neverReturn | neverGo | neverWrite | neverAddr | neverCopy
+)
+
+func neverOpBit(op string) uint8 {
+	switch op {
+	case "store":
+		return neverStore
+	case "return":
+		return neverReturn
+	case "go":
+		return neverGo
+	case "write":
+		return neverWrite
+	case "addr":
+		return neverAddr
+	case "copy":
+		return neverCopy
+	}
+	return 0
+}
+
+// neverFact is an object fact attached to functions and methods whose Go bodies
+// were proven never to perform certain operations on their receiver/parameters.
+// Ops is indexed by param + 1 (0 = receiver, 1+i = parameter i).
+type neverFact struct {
+	Ops []uint8
+}
+
+func (*neverFact) AFact() {}
+
 // zeroTypeParamFact is an object fact attached to generic functions and
 // methods recording which type parameters (bit i = type param i, receiver
 // type params first then function type params) have a zero value constructed
 // or special operations performed on them inside the body.
+type appendParamOp struct {
+	Param  int
+	TpMask uint64
+}
+
 type zeroTypeParamFact struct {
-	Mask      uint64
-	ReadsPtr  uint64
-	WritesPtr uint64
-	Copies    uint64
-	Addrs     uint64
+	Mask         uint64
+	ReadsPtr     uint64
+	WritesPtr    uint64
+	Copies       uint64
+	Addrs        uint64
+	Asserts      uint64
+	FreshRet     bool
+	FreshIfNil   uint64
+	AppendParams []appendParamOp
+}
+
+func (z zeroTypeParamFact) isZero() bool {
+	return z.Mask == 0 && z.ReadsPtr == 0 && z.WritesPtr == 0 && z.Copies == 0 &&
+		z.Addrs == 0 && z.Asserts == 0 && !z.FreshRet && z.FreshIfNil == 0 && len(z.AppendParams) == 0
+}
+
+func zeroOpsEqual(a, b zeroTypeParamFact) bool {
+	return a.Mask == b.Mask && a.ReadsPtr == b.ReadsPtr && a.WritesPtr == b.WritesPtr &&
+		a.Copies == b.Copies && a.Addrs == b.Addrs && a.Asserts == b.Asserts &&
+		a.FreshRet == b.FreshRet && a.FreshIfNil == b.FreshIfNil &&
+		slices.Equal(a.AppendParams, b.AppendParams)
+}
+
+func addAppendParam(list *[]appendParamOp, param int, mask uint64) {
+	if mask == 0 {
+		return
+	}
+	for i := range *list {
+		if (*list)[i].Param == param {
+			(*list)[i].TpMask |= mask
+			return
+		}
+	}
+	*list = append(*list, appendParamOp{Param: param, TpMask: mask})
+	slices.SortFunc(*list, func(a, b appendParamOp) int {
+		return cmp.Compare(a.Param, b.Param)
+	})
 }
 
 func (*zeroTypeParamFact) AFact() {}
@@ -303,7 +313,11 @@ type checker struct {
 	seen            map[errKey]bool
 	addrs           map[*types.Var]*types.Var
 	inferredNoPanic map[*types.Func]noPanicFact
+	inferredNever   map[*types.Func]neverFact
 	neverClosed     map[*types.Var]bool
+	hiddenStrict    []hiddenStrictMethod
+	strictTypes     []types.Type
+	strictTypesDone bool
 	zeroTypeParams  map[*types.Func]zeroTypeParamFact
 	hasAnyNewReq    bool
 	newReqCache     map[types.Type]bool
@@ -365,7 +379,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
-		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, neverClosed: map[*types.Var]bool{},
+		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, inferredNever: map[*types.Func]neverFact{}, neverClosed: map[*types.Var]bool{},
 		zeroTypeParams: map[*types.Func]zeroTypeParamFact{}, newReqCache: map[types.Type]bool{}, specialCache: map[types.Type]bool{},
 	}
 	at := pass.Files[0].Name.Pos()
@@ -437,6 +451,11 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 				l.to[s] = true
 			}
 		}
+		for _, hs := range e.HiddenStrict {
+			if !slices.Contains(c.hiddenStrict, hs) {
+				c.hiddenStrict = append(c.hiddenStrict, hs)
+			}
+		}
 	}
 	decls := c.collect()
 	if !c.auditMode {
@@ -501,6 +520,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool) (an
 	c.inferNeverClosed()
 	c.inferZeroTypeParams()
 	needLocalBodies := len(c.special) > 0 || c.anyDirective() || c.anyContract()
+	c.inferNever(decls, needLocalBodies)
 	c.inferNoPanic(decls, needLocalBodies)
 	c.conversions()
 	if !needLocalBodies {
@@ -1078,13 +1098,317 @@ func (c *checker) export() {
 			e.Rules = append(e.Rules, r)
 		}
 	}
+	e.HiddenStrict = append(e.HiddenStrict, c.hiddenStrict...)
+	e.HiddenStrict = append(e.HiddenStrict, c.localHiddenStrict()...)
+	slices.SortFunc(e.HiddenStrict, func(a, b hiddenStrictMethod) int {
+		if r := strings.Compare(a.FuncKey, b.FuncKey); r != 0 {
+			return r
+		}
+		if r := strings.Compare(a.Method, b.Method); r != 0 {
+			return r
+		}
+		return strings.Compare(a.Sig, b.Sig)
+	})
+	e.HiddenStrict = slices.Compact(e.HiddenStrict)
+	if len(e.HiddenStrict) > 0 {
+		haveContract := map[string]bool{}
+		for _, x := range e.Contracts {
+			haveContract[x.Key] = true
+		}
+		for _, hs := range e.HiddenStrict {
+			if hs.FuncKey != "" && !haveContract[hs.FuncKey] {
+				if ct := c.contracts[hs.FuncKey]; ct != nil {
+					fc := filterContract(*ct)
+					if len(fc.Clauses) > 0 || len(fc.Fns) > 0 {
+						e.Contracts = append(e.Contracts, named[Contract]{Key: hs.FuncKey, V: fc})
+						haveContract[hs.FuncKey] = true
+					}
+				}
+			}
+		}
+		slices.SortFunc(e.Contracts, func(a, b named[Contract]) int {
+			return strings.Compare(a.Key, b.Key)
+		})
+	}
 	if len(e.Contracts) == 0 && len(e.Tokens) == 0 && len(e.Defs) == 0 && len(e.Ops) == 0 &&
 		len(e.Invariants) == 0 && len(e.StructInvariants) == 0 && len(e.ZeroUnsafeInv) == 0 &&
 		len(e.ElemInvariants) == 0 && len(e.ZeroUnsafeElem) == 0 && len(e.MapInvariants) == 0 && len(e.PureZero) == 0 &&
-		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Confined) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 {
+		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Confined) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 &&
+		len(e.HiddenStrict) == 0 {
 		return
 	}
 	c.pass.ExportPackageFact(e)
+}
+
+func methodSigKey(sig *types.Signature) string {
+	var b strings.Builder
+	b.WriteString("func(")
+	for i := range sig.Params().Len() {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			if sl, ok := sig.Params().At(i).Type().(*types.Slice); ok {
+				b.WriteString("...")
+				b.WriteString(canonType(sl.Elem()))
+				continue
+			}
+		}
+		b.WriteString(canonType(sig.Params().At(i).Type()))
+	}
+	b.WriteString(")->(")
+	for i := range sig.Results().Len() {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(canonType(sig.Results().At(i).Type()))
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func (c *checker) localHiddenStrict() []hiddenStrictMethod {
+	// Find unexported concrete types in this package with strict methods or
+	// embedded defsOf methods, then keep those converted to an interface.
+	var unexported []*types.Named
+	scope := c.pkg.Scope()
+	for _, name := range scope.Names() {
+		if ast.IsExported(name) {
+			continue
+		}
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || tn.IsAlias() {
+			continue
+		}
+		n, ok := tn.Type().(*types.Named)
+		if !ok {
+			continue
+		}
+		if _, isIface := n.Underlying().(*types.Interface); isIface {
+			continue
+		}
+		hasStrict := false
+		for _, cand := range []types.Type{n, types.NewPointer(n)} {
+			ms := types.NewMethodSet(cand)
+			for sel := range ms.Methods() {
+				cm, ok := sel.Obj().(*types.Func)
+				if !ok || !ast.IsExported(cm.Name()) {
+					continue
+				}
+				if c.refines(c.effectiveMethodContract(cm), nil) != "" {
+					hasStrict = true
+					break
+				}
+				idx := sel.Index()
+				for k := 1; k < len(idx); k++ {
+					if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
+						hasStrict = true
+						break
+					}
+				}
+				if hasStrict {
+					break
+				}
+			}
+			if hasStrict {
+				break
+			}
+		}
+		if hasStrict {
+			unexported = append(unexported, n)
+		}
+	}
+	if len(unexported) == 0 {
+		return nil
+	}
+	escaped := map[string]bool{}
+	noteIfaceConv := func(to, from types.Type) {
+		if to == nil || from == nil || !types.IsInterface(to) {
+			return
+		}
+		if _, ok := types.Unalias(to).(*types.TypeParam); ok {
+			return
+		}
+		if !types.IsInterface(from) {
+			escaped[canonType(from)] = true
+		}
+	}
+	finder := satisfy.Finder{Result: map[satisfy.Constraint]bool{}}
+	finder.Find(c.info, c.pass.Files)
+	for con := range finder.Result {
+		noteIfaceConv(con.LHS, con.RHS)
+	}
+	for _, file := range c.pass.Files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			switch n := n.(type) {
+			case *ast.FuncDecl:
+				if fn, ok := c.info.Defs[n.Name].(*types.Func); ok && n.Body != nil {
+					ast.Inspect(n.Body, func(m ast.Node) bool {
+						if _, isLit := m.(*ast.FuncLit); isLit {
+							return false
+						}
+						if ret, ok := m.(*ast.ReturnStmt); ok {
+							res := fn.Signature().Results()
+							if len(ret.Results) == res.Len() {
+								for i, r := range ret.Results {
+									noteIfaceConv(res.At(i).Type(), c.info.TypeOf(r))
+								}
+							}
+						}
+						return true
+					})
+				}
+			case *ast.FuncLit:
+				if lsig, ok := c.info.TypeOf(n).(*types.Signature); ok {
+					ast.Inspect(n.Body, func(m ast.Node) bool {
+						if m != n.Body {
+							if _, isLit := m.(*ast.FuncLit); isLit {
+								return false
+							}
+						}
+						if ret, ok := m.(*ast.ReturnStmt); ok {
+							res := lsig.Results()
+							if len(ret.Results) == res.Len() {
+								for i, r := range ret.Results {
+									noteIfaceConv(res.At(i).Type(), c.info.TypeOf(r))
+								}
+							}
+						}
+						return true
+					})
+				}
+			case *ast.AssignStmt:
+				if len(n.Lhs) == len(n.Rhs) {
+					for i := range n.Lhs {
+						noteIfaceConv(c.info.TypeOf(n.Lhs[i]), c.info.TypeOf(n.Rhs[i]))
+					}
+				}
+			case *ast.ValueSpec:
+				if n.Type != nil {
+					to := c.info.TypeOf(n.Type)
+					for _, r := range n.Values {
+						noteIfaceConv(to, c.info.TypeOf(r))
+					}
+				}
+			case *ast.CallExpr:
+				if tv := c.info.Types[n.Fun]; tv.IsType() && len(n.Args) == 1 {
+					noteIfaceConv(tv.Type, c.info.TypeOf(n.Args[0]))
+				} else if sig, ok := under(c.info.TypeOf(n.Fun)).(*types.Signature); ok && (len(n.Args) != 1 || !isTuple(c.info, n.Args[0])) {
+					nParams := sig.Params().Len()
+					for i, a := range n.Args {
+						pi := i
+						var pt types.Type
+						if sig.Variadic() && pi >= nParams-1 && nParams > 0 {
+							if sl, ok := sig.Params().At(nParams - 1).Type().(*types.Slice); ok && !n.Ellipsis.IsValid() {
+								pt = sl.Elem()
+							} else {
+								pt = sig.Params().At(nParams - 1).Type()
+							}
+						} else if pi < nParams {
+							pt = sig.Params().At(pi).Type()
+						}
+						noteIfaceConv(pt, c.info.TypeOf(a))
+					}
+				}
+			case *ast.SendStmt:
+				if ch, ok := under(c.info.TypeOf(n.Chan)).(*types.Chan); ok {
+					noteIfaceConv(ch.Elem(), c.info.TypeOf(n.Value))
+				}
+			case *ast.CompositeLit:
+				u := under(c.info.TypeOf(n))
+				if p, ok := u.(*types.Pointer); ok {
+					u = under(p.Elem())
+				}
+				switch u := u.(type) {
+				case *types.Slice:
+					for _, el := range n.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							el = kv.Value
+						}
+						noteIfaceConv(u.Elem(), c.info.TypeOf(el))
+					}
+				case *types.Array:
+					for _, el := range n.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							el = kv.Value
+						}
+						noteIfaceConv(u.Elem(), c.info.TypeOf(el))
+					}
+				case *types.Map:
+					for _, el := range n.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							noteIfaceConv(u.Key(), c.info.TypeOf(kv.Key))
+							noteIfaceConv(u.Elem(), c.info.TypeOf(kv.Value))
+						}
+					}
+				case *types.Struct:
+					for i, el := range n.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							if id, ok := kv.Key.(*ast.Ident); ok {
+								for fi := range u.NumFields() {
+									if u.Field(fi).Name() == id.Name {
+										noteIfaceConv(u.Field(fi).Type(), c.info.TypeOf(kv.Value))
+										break
+									}
+								}
+							}
+						} else if i < u.NumFields() {
+							noteIfaceConv(u.Field(i).Type(), c.info.TypeOf(el))
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	var out []hiddenStrictMethod
+	for _, n := range unexported {
+		for _, cand := range []types.Type{n, types.NewPointer(n)} {
+			if !escaped[canonType(cand)] {
+				continue
+			}
+			ms := types.NewMethodSet(cand)
+			for sel := range ms.Methods() {
+				cm, ok := sel.Obj().(*types.Func)
+				if !ok || !ast.IsExported(cm.Name()) {
+					continue
+				}
+				sig := methodSigKey(cm.Signature())
+				typeStr := canonType(cand)
+				hiddenField := ""
+				idx := sel.Index()
+				for k := 1; k < len(idx); k++ {
+					if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
+						hiddenField = field[strings.LastIndex(field, ".")+1:]
+						break
+					}
+				}
+				if hiddenField != "" {
+					out = append(out, hiddenStrictMethod{
+						FuncKey:     funcKey(cm),
+						Type:        typeStr,
+						Method:      cm.Name(),
+						Sig:         sig,
+						HiddenField: hiddenField,
+					})
+					continue
+				}
+				if why := c.refines(c.effectiveMethodContract(cm), nil); why != "" {
+					out = append(out, hiddenStrictMethod{
+						FuncKey: funcKey(cm),
+						Type:    typeStr,
+						Method:  cm.Name(),
+						Sig:     sig,
+						Why:     why,
+					})
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (c *checker) addInvariant(inv Invariant) {
@@ -1261,10 +1585,73 @@ func (c *checker) inferredNoPanicInfo(fn *types.Func) (noPanicFact, bool) {
 	return noPanicFact{}, false
 }
 
+func (c *checker) inferredNeverInfo(fn *types.Func) (neverFact, bool) {
+	if fn == nil {
+		return neverFact{}, false
+	}
+	orig := fn.Origin()
+	if orig == nil {
+		orig = fn
+	}
+	if orig.Pkg() == c.pkg {
+		info, ok := c.inferredNever[orig]
+		return info, ok
+	}
+	var fact neverFact
+	if c.pass.ImportObjectFact(orig, &fact) {
+		return fact, true
+	}
+	return neverFact{}, false
+}
+
+func (c *checker) funcNever(fn *types.Func, ct *Contract, param int, op string) bool {
+	if ct != nil && ct.never(param, op) {
+		return true
+	}
+	if fn == nil {
+		return false
+	}
+	bit := neverOpBit(op)
+	if bit == 0 {
+		return false
+	}
+	info, ok := c.inferredNeverInfo(fn)
+	if !ok {
+		return false
+	}
+	slot := param + 1
+	return slot >= 0 && slot < len(info.Ops) && info.Ops[slot]&bit != 0
+}
+
+func (c *checker) funcNoEscape(fn *types.Func, ct *Contract, param int) bool {
+	return c.funcNever(fn, ct, param, "store") &&
+		c.funcNever(fn, ct, param, "go") &&
+		c.funcNever(fn, ct, param, "return")
+}
+
 func (c *checker) effectiveContract(fn *types.Func) *Contract {
 	ct := c.contract(fn)
 	info, ok := c.inferredNoPanicInfo(fn)
-	if !ok || info.NonNil != 0 || info.FnNoPanic != 0 || len(info.MinLen) != 0 || ct.has("nopanic") {
+	addNoPanic := ok && info.NonNil == 0 && info.FnNoPanic == 0 && len(info.MinLen) == 0 && !ct.has("nopanic")
+	ninfo, nok := c.inferredNeverInfo(fn)
+	hasNewNever := false
+	if nok {
+		for slot, bits := range ninfo.Ops {
+			if bits == 0 {
+				continue
+			}
+			for _, op := range []string{"store", "return", "go", "write", "addr", "copy"} {
+				if bits&neverOpBit(op) != 0 && !ct.never(slot-1, op) {
+					hasNewNever = true
+					break
+				}
+			}
+			if hasNewNever {
+				break
+			}
+		}
+	}
+	if !addNoPanic && !hasNewNever {
 		return ct
 	}
 	var out Contract
@@ -1276,7 +1663,21 @@ func (c *checker) effectiveContract(fn *types.Func) *Contract {
 	if p := fn.Origin().Pkg(); p != nil {
 		from = p.Path()
 	}
-	out.Clauses = append(out.Clauses, Clause{Verb: "nopanic", From: from})
+	if addNoPanic {
+		out.Clauses = append(out.Clauses, Clause{Verb: "nopanic", From: from})
+	}
+	if hasNewNever {
+		for slot, bits := range ninfo.Ops {
+			if bits == 0 {
+				continue
+			}
+			for _, op := range []string{"store", "return", "go", "write", "addr", "copy"} {
+				if bits&neverOpBit(op) != 0 && !ct.never(slot-1, op) {
+					out.Clauses = append(out.Clauses, Clause{Verb: "never", Param: slot - 1, Op: op, From: from})
+				}
+			}
+		}
+	}
 	return &out
 }
 
@@ -3064,16 +3465,25 @@ func (c *checker) zeroTypeParamMask(fn *types.Func) uint64 {
 	return c.typeParamOps(fn).Mask
 }
 
-func (c *checker) checkTypeParamArg(pos token.Pos, orig *types.Func, arg types.Type, ops zeroTypeParamFact, bit uint64) {
+func (c *checker) checkTypeParamArg(pos token.Pos, orig *types.Func, arg types.Type, ops zeroTypeParamFact, bit uint64, safeAppendArgs map[int]bool) {
 	if arg == nil || isPtr(arg) {
 		return
 	}
-	if ops.ReadsPtr&bit != 0 || ops.WritesPtr&bit != 0 {
+	writesPtr := ops.WritesPtr&bit != 0
+	if !writesPtr {
+		for _, ap := range ops.AppendParams {
+			if ap.TpMask&bit != 0 && !safeAppendArgs[ap.Param] {
+				writesPtr = true
+				break
+			}
+		}
+	}
+	if ops.ReadsPtr&bit != 0 || writesPtr {
 		if at := c.hasAccessType(arg); at != nil {
 			c.errorf(pos, "using %s as a type argument to %s would access *%s without its access rules", c.str(arg), orig.Name(), c.str(at))
 		}
 	}
-	if ops.WritesPtr&bit != 0 {
+	if writesPtr {
 		if ct := c.hasConst(arg); ct != nil {
 			c.errorf(pos, "using %s as a type argument to %s could overwrite a whole %s and change its const fields", c.str(arg), orig.Name(), c.str(ct))
 		}
@@ -3095,6 +3505,11 @@ func (c *checker) checkTypeParamArg(pos token.Pos, orig *types.Func, arg types.T
 		}
 		if ot := c.hasOwnedType(arg); ot != nil {
 			c.errorf(pos, "using %s as a type argument to %s could take a pointer into owned %s", c.str(arg), orig.Name(), c.str(ot))
+		}
+	}
+	if ops.Asserts&bit != 0 {
+		if _, isIface := arg.Underlying().(*types.Interface); isIface {
+			c.assertInterface(pos, types.Universe.Lookup("any").Type(), arg)
 		}
 	}
 }
@@ -3135,11 +3550,15 @@ func (c *checker) instTypeArgs(fn *types.Func, instIdent *ast.Ident) []types.Typ
 
 func (c *checker) inferZeroTypeParams() {
 	type edge struct {
-		callee *types.Func
-		args   []types.Type
+		callee         *types.Func
+		args           []types.Type
+		safeAppendArgs map[int]bool
+		argParamOf     map[int]int
 	}
 	type genInfo struct {
 		fn    *types.Func
+		fd    *ast.FuncDecl
+		sig   *types.Signature
 		tpBit map[*types.TypeParam]uint
 		edges []edge
 	}
@@ -3174,398 +3593,583 @@ func (c *checker) inferZeroTypeParams() {
 					idx++
 				}
 			}
-			g := &genInfo{fn: fn, tpBit: tpBit}
+			g := &genInfo{fn: fn, fd: fd, sig: sig, tpBit: tpBit}
 			gens = append(gens, g)
 			byOrig[fn] = g
+		}
+	}
 
-			var tpValMask func(t types.Type, seen map[*types.Named]bool) uint64
-			tpValMask = func(t types.Type, seen map[*types.Named]bool) uint64 {
-				if t == nil {
-					return 0
-				}
-				t = types.Unalias(t)
-				if tp, ok := t.(*types.TypeParam); ok {
-					if bit, ok := tpBit[tp]; ok {
-						return 1 << bit
-					}
-					return 0
-				}
-				if n, ok := t.(*types.Named); ok {
-					if seen[n] {
-						return 0
-					}
-					seen[n] = true
-				}
-				switch u := t.Underlying().(type) {
-				case *types.Struct:
-					var m uint64
-					for field := range u.Fields() {
-						m |= tpValMask(field.Type(), seen)
-					}
-					return m
-				case *types.Array:
-					if u.Len() > 0 {
-						return tpValMask(u.Elem(), seen)
-					}
+	// Pre-pass: compute FreshRet / FreshIfNil (and initial sliceSafety) to a
+	// fixed point so intra-package callers like slices.Concat -> slices.Grow(nil, ...)
+	// see freshly allocated results.
+	sliceInfo := map[*types.Func]sliceSafety{}
+	for range 4 {
+		changed := false
+		for _, g := range gens {
+			ss := c.analyzeSliceSafety(g.fd, g.fd.Body, g.sig, c.typeParamOps)
+			sliceInfo[g.fn] = ss
+			cur := c.zeroTypeParams[g.fn]
+			next := cur
+			next.FreshRet = ss.freshRet
+			next.FreshIfNil = ss.freshIfNil
+			if !zeroOpsEqual(next, cur) {
+				c.zeroTypeParams[g.fn] = next
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	for _, g := range gens {
+		fn := g.fn
+		fd := g.fd
+		sig := g.sig
+		tpBit := g.tpBit
+		ss := sliceInfo[fn]
+
+		var tpValMask func(t types.Type, seen map[*types.Named]bool) uint64
+		tpValMask = func(t types.Type, seen map[*types.Named]bool) uint64 {
+			if t == nil {
+				return 0
+			}
+			t = types.Unalias(t)
+			if tp, ok := t.(*types.TypeParam); ok {
+				if bit, ok := tpBit[tp]; ok {
+					return 1 << bit
 				}
 				return 0
 			}
-			valMask := func(t types.Type) uint64 {
-				return tpValMask(t, map[*types.Named]bool{})
+			if n, ok := t.(*types.Named); ok {
+				if seen[n] {
+					return 0
+				}
+				seen[n] = true
 			}
-
-			var ops zeroTypeParamFact
-			for v := range sig.Results().Variables() {
-				if v.Name() != "" && v.Name() != "_" {
-					ops.Mask |= valMask(v.Type())
+			switch u := t.Underlying().(type) {
+			case *types.Struct:
+				var m uint64
+				for field := range u.Fields() {
+					m |= tpValMask(field.Type(), seen)
+				}
+				return m
+			case *types.Array:
+				if u.Len() > 0 {
+					return tpValMask(u.Elem(), seen)
 				}
 			}
+			return 0
+		}
+		valMask := func(t types.Type) uint64 {
+			return tpValMask(t, map[*types.Named]bool{})
+		}
 
-			discardExpr := map[ast.Expr]bool{}
-			lhsIndex := map[*ast.IndexExpr]bool{}
-			lhsStar := map[*ast.StarExpr]bool{}
-			lhsCompoundStar := map[*ast.StarExpr]bool{}
-			addrOperand := map[ast.Expr]bool{}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.ExprStmt:
-					if u, ok := ast.Unparen(n.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
-						discardExpr[u] = true
-					}
-				case *ast.UnaryExpr:
-					if n.Op == token.AND {
-						addrOperand[ast.Unparen(n.X)] = true
-					}
-				case *ast.AssignStmt:
-					isCompound := n.Tok != token.ASSIGN && n.Tok != token.DEFINE
-					for _, l := range n.Lhs {
-						ul := ast.Unparen(l)
-						if ix, ok := ul.(*ast.IndexExpr); ok {
-							lhsIndex[ix] = true
-						}
-						if st, ok := ul.(*ast.StarExpr); ok {
-							lhsStar[st] = true
-							if isCompound {
-								lhsCompoundStar[st] = true
-							}
-						}
-					}
-					if len(n.Rhs) == 1 && len(n.Lhs) == 2 && isBlank(n.Lhs[0]) {
-						discardExpr[ast.Unparen(n.Rhs[0])] = true
-					} else if len(n.Rhs) == len(n.Lhs) {
-						for i, l := range n.Lhs {
-							if isBlank(l) {
-								discardExpr[ast.Unparen(n.Rhs[i])] = true
-							}
-						}
-					}
-				}
-				return true
-			})
+		ops := zeroTypeParamFact{
+			FreshRet:   ss.freshRet,
+			FreshIfNil: ss.freshIfNil,
+		}
+		recovering := c.deferMayRecover(fd.Body)
+		for v := range sig.Results().Variables() {
+			if recovering || (v.Name() != "" && v.Name() != "_") {
+				ops.Mask |= valMask(v.Type())
+			}
+		}
 
-			recordCallee := func(callee *types.Func, instIdent *ast.Ident) {
-				if callee == nil {
-					return
+		discardExpr := map[ast.Expr]bool{}
+		lhsSel := map[*ast.SelectorExpr]bool{}
+		lhsIndex := map[*ast.IndexExpr]bool{}
+		lhsStar := map[*ast.StarExpr]bool{}
+		lhsCompoundStar := map[*ast.StarExpr]bool{}
+		addrOperand := map[ast.Expr]bool{}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.ExprStmt:
+				if u, ok := ast.Unparen(n.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+					discardExpr[u] = true
 				}
-				orig := callee.Origin()
-				if orig == nil {
-					orig = callee
+			case *ast.UnaryExpr:
+				if n.Op == token.AND {
+					addrOperand[ast.Unparen(n.X)] = true
 				}
-				if orig.Signature().RecvTypeParams().Len() == 0 && orig.Signature().TypeParams().Len() == 0 {
-					return
+			case *ast.IncDecStmt:
+				ul := ast.Unparen(n.X)
+				if ix, ok := ul.(*ast.IndexExpr); ok {
+					lhsIndex[ix] = true
 				}
-				args := c.instTypeArgs(callee, instIdent)
-				if len(args) == 0 {
-					return
+				if sel, ok := ul.(*ast.SelectorExpr); ok {
+					lhsSel[sel] = true
 				}
-				if orig.Pkg() == c.pkg {
-					g.edges = append(g.edges, edge{callee: orig, args: args})
-				} else if cm := c.typeParamOps(orig); cm != (zeroTypeParamFact{}) {
-					for i, a := range args {
-						if i >= 64 {
-							break
+				if st, ok := ul.(*ast.StarExpr); ok {
+					lhsStar[st] = true
+					lhsCompoundStar[st] = true
+				}
+			case *ast.AssignStmt:
+				isCompound := n.Tok != token.ASSIGN && n.Tok != token.DEFINE
+				for _, l := range n.Lhs {
+					ul := ast.Unparen(l)
+					if ix, ok := ul.(*ast.IndexExpr); ok {
+						lhsIndex[ix] = true
+					}
+					if sel, ok := ul.(*ast.SelectorExpr); ok {
+						lhsSel[sel] = true
+					}
+					if st, ok := ul.(*ast.StarExpr); ok {
+						lhsStar[st] = true
+						if isCompound {
+							lhsCompoundStar[st] = true
 						}
-						bit := uint64(1) << i
-						if cm.Mask&bit != 0 {
-							ops.Mask |= valMask(a)
-						}
-						if cm.ReadsPtr&bit != 0 {
-							ops.ReadsPtr |= valMask(a)
-						}
-						if cm.WritesPtr&bit != 0 {
-							ops.WritesPtr |= valMask(a)
-						}
-						if cm.Copies&bit != 0 {
-							ops.Copies |= valMask(a)
-						}
-						if cm.Addrs&bit != 0 {
-							ops.Addrs |= valMask(a)
+					}
+				}
+				if len(n.Rhs) == 1 && len(n.Lhs) == 2 && isBlank(n.Lhs[0]) {
+					discardExpr[ast.Unparen(n.Rhs[0])] = true
+				} else if len(n.Rhs) == len(n.Lhs) {
+					for i, l := range n.Lhs {
+						if isBlank(l) {
+							discardExpr[ast.Unparen(n.Rhs[i])] = true
 						}
 					}
 				}
 			}
+			return true
+		})
 
-			isCopyableExpr := func(e ast.Expr) bool {
-				switch ast.Unparen(e).(type) {
-				case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.StarExpr:
+		// indirect reports whether e names memory reached through a pointer,
+		// a slice or a package variable, as opposed to a local variable held by value.
+		var indirect func(e ast.Expr) bool
+		indirect = func(e ast.Expr) bool {
+			switch x := ast.Unparen(e).(type) {
+			case *ast.Ident:
+				v, ok := c.info.ObjectOf(x).(*types.Var)
+				return ok && v.Parent() == c.pkg.Scope()
+			case *ast.SelectorExpr:
+				sel := c.info.Selections[x]
+				if sel == nil || sel.Kind() != types.FieldVal {
 					return true
 				}
-				return false
+				return sel.Indirect() || indirect(x.X)
+			case *ast.IndexExpr:
+				switch under(c.info.TypeOf(x.X)).(type) {
+				case *types.Array:
+					return indirect(x.X)
+				case *types.Map:
+					return false
+				}
+				return true
 			}
+			return true
+		}
 
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.FuncLit:
-					if lsig, ok := c.info.TypeOf(n).(*types.Signature); ok {
-						for v := range lsig.Results().Variables() {
-							if v.Name() != "" && v.Name() != "_" {
-								ops.Mask |= valMask(v.Type())
+		recordCallee := func(call *ast.CallExpr, callee *types.Func, instIdent *ast.Ident) {
+			if callee == nil {
+				return
+			}
+			orig := callee.Origin()
+			if orig == nil {
+				orig = callee
+			}
+			if orig.Signature().RecvTypeParams().Len() == 0 && orig.Signature().TypeParams().Len() == 0 {
+				return
+			}
+			args := c.instTypeArgs(callee, instIdent)
+			if len(args) == 0 {
+				return
+			}
+			var callSafeArgs map[int]bool
+			var callArgParams map[int]int
+			if call != nil {
+				callSafeArgs = ss.safeAppendArgs[call]
+				callArgParams = ss.argParamOf[call]
+				// Also recognize literal/nil/clipped args directly even if callee's AppendParams wasn't known during pre-pass.
+				if len(call.Args) != 1 || !isTuple(c.info, call.Args[0]) {
+					for i, a := range call.Args {
+						if c.isSafeAppendBaseExpr(a, c.typeParamOps) {
+							if callSafeArgs == nil {
+								callSafeArgs = map[int]bool{}
 							}
+							callSafeArgs[i] = true
 						}
 					}
-				case *ast.AssignStmt:
-					for _, r := range n.Rhs {
-						if isCopyableExpr(r) {
-							ops.Copies |= valMask(c.info.TypeOf(r))
+				}
+			}
+			if orig.Pkg() == c.pkg {
+				g.edges = append(g.edges, edge{callee: orig, args: args, safeAppendArgs: callSafeArgs, argParamOf: callArgParams})
+			} else if cm := c.typeParamOps(orig); !cm.isZero() {
+				for i, a := range args {
+					if i >= 64 {
+						break
+					}
+					bit := uint64(1) << i
+					if cm.Mask&bit != 0 {
+						ops.Mask |= valMask(a)
+					}
+					if cm.ReadsPtr&bit != 0 {
+						ops.ReadsPtr |= valMask(a)
+					}
+					if cm.WritesPtr&bit != 0 {
+						ops.WritesPtr |= valMask(a)
+					}
+					if cm.Copies&bit != 0 {
+						ops.Copies |= valMask(a)
+					}
+					if cm.Addrs&bit != 0 {
+						ops.Addrs |= valMask(a)
+					}
+					if cm.Asserts&bit != 0 {
+						ops.Asserts |= valMask(a)
+					}
+					for _, ap := range cm.AppendParams {
+						if ap.TpMask&bit == 0 {
+							continue
 						}
-					}
-					for _, l := range n.Lhs {
-						if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
-							if sl, ok := under(c.info.TypeOf(ix.X)).(*types.Slice); ok {
-								ops.WritesPtr |= valMask(sl.Elem())
-							}
+						if callSafeArgs[ap.Param] {
+							continue
 						}
-					}
-				case *ast.ReturnStmt:
-					for _, r := range n.Results {
-						if isCopyableExpr(r) {
-							ops.Copies |= valMask(c.info.TypeOf(r))
-						}
-					}
-				case *ast.RangeStmt:
-					if n.Value != nil && !isBlank(n.Value) {
-						ops.Copies |= valMask(c.info.TypeOf(n.Value))
-					}
-				case *ast.StarExpr:
-					if p, ok := under(c.info.TypeOf(n.X)).(*types.Pointer); ok {
-						m := valMask(p.Elem())
-						if lhsStar[n] {
-							ops.WritesPtr |= m
-							if lhsCompoundStar[n] {
-								ops.ReadsPtr |= m
-							}
+						if cp, ok := callArgParams[ap.Param]; ok {
+							addAppendParam(&ops.AppendParams, cp, valMask(a))
 						} else {
+							ops.WritesPtr |= valMask(a)
+						}
+					}
+				}
+			}
+		}
+
+		isCopyableExpr := func(e ast.Expr) bool {
+			switch ast.Unparen(e).(type) {
+			case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.StarExpr:
+				return true
+			}
+			return false
+		}
+
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncLit:
+				if lsig, ok := c.info.TypeOf(n).(*types.Signature); ok {
+					litRec := c.deferMayRecover(n.Body)
+					for v := range lsig.Results().Variables() {
+						if litRec || (v.Name() != "" && v.Name() != "_") {
+							ops.Mask |= valMask(v.Type())
+						}
+					}
+				}
+			case *ast.IncDecStmt:
+				ul := ast.Unparen(n.X)
+				switch ul.(type) {
+				case *ast.IndexExpr, *ast.SelectorExpr:
+					if indirect(ul) {
+						m := valMask(c.info.TypeOf(ul))
+						ops.WritesPtr |= m
+						ops.ReadsPtr |= m
+					}
+				}
+			case *ast.AssignStmt:
+				for _, r := range n.Rhs {
+					if isCopyableExpr(r) {
+						ops.Copies |= valMask(c.info.TypeOf(r))
+					}
+				}
+				for _, l := range n.Lhs {
+					switch ul := ast.Unparen(l).(type) {
+					case *ast.IndexExpr:
+						if sl, ok := under(c.info.TypeOf(ul.X)).(*types.Slice); ok {
+							ops.WritesPtr |= valMask(sl.Elem())
+						} else if indirect(ul) {
+							ops.WritesPtr |= valMask(c.info.TypeOf(ul))
+						}
+					case *ast.SelectorExpr:
+						if indirect(ul) {
+							ops.WritesPtr |= valMask(c.info.TypeOf(ul))
+						}
+					}
+				}
+			case *ast.ReturnStmt:
+				for _, r := range n.Results {
+					if isCopyableExpr(r) {
+						ops.Copies |= valMask(c.info.TypeOf(r))
+					}
+				}
+			case *ast.RangeStmt:
+				if n.Value != nil && !isBlank(n.Value) {
+					ops.Copies |= valMask(c.info.TypeOf(n.Value))
+				}
+			case *ast.SendStmt:
+				if isCopyableExpr(n.Value) {
+					ops.Copies |= valMask(c.info.TypeOf(n.Value))
+				}
+			case *ast.StarExpr:
+				if p, ok := under(c.info.TypeOf(n.X)).(*types.Pointer); ok {
+					m := valMask(p.Elem())
+					if lhsStar[n] {
+						ops.WritesPtr |= m
+						if lhsCompoundStar[n] {
 							ops.ReadsPtr |= m
-							if !addrOperand[n] {
+						}
+					} else {
+						ops.ReadsPtr |= m
+						if !addrOperand[n] {
+							ops.Copies |= m
+						}
+					}
+				}
+			case *ast.ValueSpec:
+				if len(n.Values) == 0 {
+					for _, id := range n.Names {
+						if id.Name == "_" {
+							continue
+						}
+						if v, ok := c.info.Defs[id].(*types.Var); ok {
+							ops.Mask |= valMask(v.Type())
+						}
+					}
+				} else {
+					for _, r := range n.Values {
+						if isCopyableExpr(r) {
+							ops.Copies |= valMask(c.info.TypeOf(r))
+						}
+					}
+				}
+			case *ast.CompositeLit:
+				typ := c.info.TypeOf(n)
+				if typ == nil {
+					return true
+				}
+				for _, el := range n.Elts {
+					if kv, ok := el.(*ast.KeyValueExpr); ok {
+						if isCopyableExpr(kv.Key) {
+							if _, isMap := under(typ).(*types.Map); isMap {
+								ops.Copies |= valMask(c.info.TypeOf(kv.Key))
+							}
+						}
+						el = kv.Value
+					}
+					if isCopyableExpr(el) {
+						ops.Copies |= valMask(c.info.TypeOf(el))
+					}
+				}
+				u := under(typ)
+				if p, ok := u.(*types.Pointer); ok {
+					u = under(p.Elem())
+				}
+				switch u := u.(type) {
+				case *types.Struct:
+					set := map[string]bool{}
+					for i, el := range n.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							if id, ok := kv.Key.(*ast.Ident); ok {
+								set[id.Name] = true
+							}
+						} else if i < u.NumFields() {
+							set[u.Field(i).Name()] = true
+						}
+					}
+					for i := range u.NumFields() {
+						field := u.Field(i)
+						if !set[field.Name()] {
+							ops.Mask |= valMask(field.Type())
+						}
+					}
+				case *types.Array:
+					if int64(len(n.Elts)) < u.Len() {
+						ops.Mask |= valMask(u.Elem())
+					}
+				case *types.Slice:
+					if maxLen, keyed := sliceLitLen(c.info, n); keyed && int64(len(n.Elts)) < maxLen {
+						ops.Mask |= valMask(u.Elem())
+					}
+				}
+			case *ast.CallExpr:
+				if tv := c.info.Types[n.Fun]; tv.IsType() && len(n.Args) == 1 {
+					to := tv.Type
+					from := c.info.TypeOf(n.Args[0])
+					if isCopyableExpr(n.Args[0]) {
+						ops.Copies |= valMask(from)
+					}
+					if tp, ok := types.Unalias(to).(*types.TypeParam); ok && from != to {
+						ops.Mask |= valMask(tp)
+					} else if p, ok := under(to).(*types.Pointer); ok {
+						if tp, ok := types.Unalias(p.Elem()).(*types.TypeParam); ok && !c.info.Types[n.Args[0]].IsNil() {
+							if pf, ok := under(from).(*types.Pointer); !ok || types.Unalias(pf.Elem()) != tp {
+								ops.Mask |= valMask(tp)
+							}
+						}
+					}
+					return true
+				}
+				switch callee := typeutil.Callee(c.info, n).(type) {
+				case *types.Builtin:
+					switch callee.Name() {
+					case "new":
+						if len(n.Args) == 1 {
+							if c.info.Types[n.Args[0]].IsType() {
+								ops.Mask |= valMask(c.info.TypeOf(n.Args[0]))
+							} else if isCopyableExpr(n.Args[0]) {
+								ops.Copies |= valMask(c.info.TypeOf(n.Args[0]))
+							}
+						}
+					case "panic":
+						if len(n.Args) == 1 && isCopyableExpr(n.Args[0]) {
+							ops.Copies |= valMask(c.info.TypeOf(n.Args[0]))
+						}
+					case "make":
+						if sl, ok := under(c.info.TypeOf(n)).(*types.Slice); ok {
+							capZero := false
+							if len(n.Args) == 2 {
+								capZero = isConstZero(c.info, n.Args[1])
+							} else if len(n.Args) == 3 {
+								capZero = isConstZero(c.info, n.Args[2])
+							}
+							if !capZero {
+								ops.Mask |= valMask(sl.Elem())
+							}
+						}
+					case "copy":
+						if len(n.Args) >= 1 {
+							if sl, ok := under(c.info.TypeOf(n.Args[0])).(*types.Slice); ok {
+								m := valMask(sl.Elem())
+								if !ss.safeCopyCalls[n] {
+									ops.WritesPtr |= m
+								}
 								ops.Copies |= m
 							}
 						}
-					}
-				case *ast.ValueSpec:
-					if len(n.Values) == 0 {
-						for _, id := range n.Names {
-							if id.Name == "_" {
-								continue
-							}
-							if v, ok := c.info.Defs[id].(*types.Var); ok {
-								ops.Mask |= valMask(v.Type())
+						if len(n.Args) >= 2 {
+							if sl, ok := under(c.info.TypeOf(n.Args[1])).(*types.Slice); ok {
+								ops.ReadsPtr |= valMask(sl.Elem())
 							}
 						}
-					} else {
-						for _, r := range n.Values {
-							if isCopyableExpr(r) {
-								ops.Copies |= valMask(c.info.TypeOf(r))
-							}
-						}
-					}
-				case *ast.CompositeLit:
-					typ := c.info.TypeOf(n)
-					if typ == nil {
-						return true
-					}
-					u := typ.Underlying()
-					if p, ok := u.(*types.Pointer); ok {
-						u = p.Elem().Underlying()
-					}
-					switch u := u.(type) {
-					case *types.Struct:
-						set := map[string]bool{}
-						for i, el := range n.Elts {
-							if kv, ok := el.(*ast.KeyValueExpr); ok {
-								if id, ok := kv.Key.(*ast.Ident); ok {
-									set[id.Name] = true
-								}
-							} else if i < u.NumFields() {
-								set[u.Field(i).Name()] = true
-							}
-						}
-						for i := range u.NumFields() {
-							field := u.Field(i)
-							if !set[field.Name()] {
-								ops.Mask |= valMask(field.Type())
-							}
-						}
-					case *types.Array:
-						if int64(len(n.Elts)) < u.Len() {
-							ops.Mask |= valMask(u.Elem())
-						}
-					case *types.Slice:
-						if maxLen, keyed := sliceLitLen(c.info, n); keyed && int64(len(n.Elts)) < maxLen {
-							ops.Mask |= valMask(u.Elem())
-						}
-					}
-				case *ast.CallExpr:
-					if tv := c.info.Types[n.Fun]; tv.IsType() && len(n.Args) == 1 {
-						to := tv.Type
-						from := c.info.TypeOf(n.Args[0])
-						if isCopyableExpr(n.Args[0]) {
-							ops.Copies |= valMask(from)
-						}
-						if tp, ok := types.Unalias(to).(*types.TypeParam); ok && from != to {
-							ops.Mask |= valMask(tp)
-						} else if p, ok := under(to).(*types.Pointer); ok {
-							if tp, ok := types.Unalias(p.Elem()).(*types.TypeParam); ok && !c.info.Types[n.Args[0]].IsNil() {
-								if pf, ok := under(from).(*types.Pointer); !ok || types.Unalias(pf.Elem()) != tp {
-									ops.Mask |= valMask(tp)
-								}
-							}
-						}
-						return true
-					}
-					switch callee := typeutil.Callee(c.info, n).(type) {
-					case *types.Builtin:
-						switch callee.Name() {
-						case "new":
-							if len(n.Args) == 1 && c.info.Types[n.Args[0]].IsType() {
-								ops.Mask |= valMask(c.info.TypeOf(n.Args[0]))
-							}
-						case "make":
-							if sl, ok := under(c.info.TypeOf(n)).(*types.Slice); ok {
-								capZero := false
-								if len(n.Args) == 2 {
-									capZero = isConstZero(c.info, n.Args[1])
-								} else if len(n.Args) == 3 {
-									capZero = isConstZero(c.info, n.Args[2])
-								}
-								if !capZero {
-									ops.Mask |= valMask(sl.Elem())
-								}
-							}
-						case "copy":
-							if len(n.Args) >= 1 {
-								if sl, ok := under(c.info.TypeOf(n.Args[0])).(*types.Slice); ok {
-									m := valMask(sl.Elem())
-									ops.WritesPtr |= m
-									ops.Copies |= m
-								}
-							}
-						case "append":
-							if len(n.Args) >= 2 {
-								if sl, ok := under(c.info.TypeOf(n.Args[0])).(*types.Slice); ok {
-									m := valMask(sl.Elem())
-									ops.Copies |= m
-									if !c.info.Types[n.Args[0]].IsNil() {
+					case "append":
+						if len(n.Args) >= 2 {
+							if sl, ok := under(c.info.TypeOf(n.Args[0])).(*types.Slice); ok {
+								m := valMask(sl.Elem())
+								ops.Copies |= m
+								if !ss.safeAppendCalls[n] {
+									if pi, ok := ss.appendParamOf[n]; ok {
+										addAppendParam(&ops.AppendParams, pi, m)
+									} else {
 										ops.WritesPtr |= m
 									}
 								}
 							}
-						case "clear":
-							if len(n.Args) >= 1 {
-								argT := c.info.TypeOf(n.Args[0])
-								if sl, ok := under(argT).(*types.Slice); ok {
-									m := valMask(sl.Elem())
-									ops.Mask |= m
-									ops.WritesPtr |= m
-								} else if tp, ok := types.Unalias(argT).(*types.TypeParam); ok {
-									if it, ok := tp.Constraint().Underlying().(*types.Interface); ok {
-										for et := range it.EmbeddedTypes() {
-											if un, ok := et.(*types.Union); ok {
-												for term := range un.Terms() {
-													if sl, ok := under(term.Type()).(*types.Slice); ok {
-														m := valMask(sl.Elem())
-														ops.Mask |= m
-														ops.WritesPtr |= m
-													}
+							if n.Ellipsis.IsValid() {
+								if sl, ok := under(c.info.TypeOf(n.Args[1])).(*types.Slice); ok {
+									ops.ReadsPtr |= valMask(sl.Elem())
+								}
+							}
+						}
+					case "clear":
+						if len(n.Args) >= 1 {
+							argT := c.info.TypeOf(n.Args[0])
+							if sl, ok := under(argT).(*types.Slice); ok {
+								m := valMask(sl.Elem())
+								ops.Mask |= m
+								ops.WritesPtr |= m
+							} else if tp, ok := types.Unalias(argT).(*types.TypeParam); ok {
+								if it, ok := tp.Constraint().Underlying().(*types.Interface); ok {
+									for et := range it.EmbeddedTypes() {
+										if un, ok := et.(*types.Union); ok {
+											for term := range un.Terms() {
+												if sl, ok := under(term.Type()).(*types.Slice); ok {
+													m := valMask(sl.Elem())
+													ops.Mask |= m
+													ops.WritesPtr |= m
 												}
-											} else if sl, ok := under(et).(*types.Slice); ok {
-												m := valMask(sl.Elem())
-												ops.Mask |= m
-												ops.WritesPtr |= m
 											}
+										} else if sl, ok := under(et).(*types.Slice); ok {
+											m := valMask(sl.Elem())
+											ops.Mask |= m
+											ops.WritesPtr |= m
 										}
 									}
 								}
 							}
 						}
-					case *types.Func:
-						recordCallee(calleeFunc(c.info, n), funcIdent(called(c.info, n)))
-						for _, a := range n.Args {
-							if isCopyableExpr(a) {
-								ops.Copies |= valMask(c.info.TypeOf(a))
-							}
-						}
-					default:
-						for _, a := range n.Args {
-							if isCopyableExpr(a) {
-								ops.Copies |= valMask(c.info.TypeOf(a))
-							}
+					}
+				case *types.Func:
+					recordCallee(n, calleeFunc(c.info, n), funcIdent(called(c.info, n)))
+					for _, a := range n.Args {
+						if isCopyableExpr(a) {
+							ops.Copies |= valMask(c.info.TypeOf(a))
 						}
 					}
-				case *ast.IndexExpr:
-					if !lhsIndex[n] && !discardExpr[n] {
-						if m, ok := under(c.info.TypeOf(n.X)).(*types.Map); ok {
-							ops.Mask |= valMask(m.Elem())
-						}
-					}
-					if !lhsIndex[n] && !addrOperand[n] {
-						ops.Copies |= valMask(c.info.TypeOf(n))
-					}
-					if fn := c.funcRefExpr(n.X); fn != nil {
-						recordCallee(fn, funcIdent(n.X))
-					}
-				case *ast.IndexListExpr:
-					if fn := c.funcRefExpr(n.X); fn != nil {
-						recordCallee(fn, funcIdent(n.X))
-					}
-				case *ast.SelectorExpr:
-					if s := c.info.Selections[n]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
-						if fn, ok := s.Obj().(*types.Func); ok {
-							recordCallee(fn, n.Sel)
-							if s.Kind() == types.MethodVal && fn.Signature().Recv() != nil {
-								ptrRecv := isPtr(fn.Signature().Recv().Type())
-								if ptrRecv && !isPtr(s.Recv()) {
-									ops.Addrs |= valMask(s.Recv())
-								} else if !ptrRecv && isPtr(s.Recv()) {
-									if p, ok := under(s.Recv()).(*types.Pointer); ok {
-										m := valMask(p.Elem())
-										ops.ReadsPtr |= m
-										ops.Copies |= m
-									}
-								} else if !ptrRecv && !isPtr(s.Recv()) {
-									ops.Copies |= valMask(s.Recv())
-								}
-							}
-						}
-					}
-				case *ast.UnaryExpr:
-					if n.Op == token.AND {
-						ops.Addrs |= valMask(c.info.TypeOf(n.X))
-					} else if n.Op == token.ARROW && !discardExpr[n] {
-						if ch, ok := under(c.info.TypeOf(n.X)).(*types.Chan); ok {
-							ops.Mask |= valMask(ch.Elem())
-						}
-					}
-				case *ast.TypeAssertExpr:
-					if n.Type != nil && !discardExpr[n] {
-						if _, isTup := c.info.TypeOf(n).(*types.Tuple); isTup {
-							ops.Mask |= valMask(c.info.TypeOf(n.Type))
+				default:
+					for _, a := range n.Args {
+						if isCopyableExpr(a) {
+							ops.Copies |= valMask(c.info.TypeOf(a))
 						}
 					}
 				}
-				return true
-			})
-			c.zeroTypeParams[fn] = ops
-		}
+			case *ast.IndexExpr:
+				if !lhsIndex[n] && !discardExpr[n] {
+					if m, ok := under(c.info.TypeOf(n.X)).(*types.Map); ok {
+						ops.Mask |= valMask(m.Elem())
+					}
+				}
+				if !lhsIndex[n] && !addrOperand[n] {
+					ops.Copies |= valMask(c.info.TypeOf(n))
+					if indirect(n) {
+						ops.ReadsPtr |= valMask(c.info.TypeOf(n))
+					}
+				}
+				if fn := c.funcRefExpr(n.X); fn != nil {
+					recordCallee(nil, fn, funcIdent(n.X))
+				}
+			case *ast.IndexListExpr:
+				if fn := c.funcRefExpr(n.X); fn != nil {
+					recordCallee(nil, fn, funcIdent(n.X))
+				}
+			case *ast.SelectorExpr:
+				if s := c.info.Selections[n]; s != nil && s.Kind() == types.FieldVal && !lhsSel[n] && !addrOperand[n] && indirect(n) {
+					ops.ReadsPtr |= valMask(c.info.TypeOf(n))
+				}
+				if s := c.info.Selections[n]; s != nil && (s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr) {
+					if fn, ok := s.Obj().(*types.Func); ok {
+						recordCallee(nil, fn, n.Sel)
+						if s.Kind() == types.MethodVal && fn.Signature().Recv() != nil {
+							ptrRecv := isPtr(fn.Signature().Recv().Type())
+							if ptrRecv && !isPtr(s.Recv()) {
+								ops.Addrs |= valMask(s.Recv())
+							} else if !ptrRecv && !types.IsInterface(recvType(fn)) && isPtr(s.Recv()) {
+								if p, ok := under(s.Recv()).(*types.Pointer); ok {
+									m := valMask(p.Elem())
+									ops.ReadsPtr |= m
+									ops.Copies |= m
+								}
+							} else if !ptrRecv && !isPtr(s.Recv()) {
+								ops.Copies |= valMask(s.Recv())
+							}
+						}
+					}
+				}
+			case *ast.UnaryExpr:
+				if n.Op == token.AND {
+					ops.Addrs |= valMask(c.info.TypeOf(n.X))
+				} else if n.Op == token.ARROW && !discardExpr[n] {
+					if ch, ok := under(c.info.TypeOf(n.X)).(*types.Chan); ok {
+						ops.Mask |= valMask(ch.Elem())
+					}
+				}
+			case *ast.TypeAssertExpr:
+				if n.Type != nil && !discardExpr[n] {
+					t := c.info.TypeOf(n.Type)
+					ops.Asserts |= valMask(t)
+					if _, isTup := c.info.TypeOf(n).(*types.Tuple); isTup {
+						ops.Mask |= valMask(t)
+					}
+				}
+			case *ast.TypeSwitchStmt:
+				for _, stmt := range n.Body.List {
+					if cc, ok := stmt.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							ops.Asserts |= valMask(c.info.TypeOf(e))
+						}
+					}
+				}
+			}
+			return true
+		})
+		c.zeroTypeParams[fn] = ops
 	}
 
 	changed := true
@@ -3574,6 +4178,7 @@ func (c *checker) inferZeroTypeParams() {
 		for _, g := range gens {
 			cur := c.zeroTypeParams[g.fn]
 			next := cur
+			next.AppendParams = slices.Clone(cur.AppendParams)
 			var tpValMask func(t types.Type, seen map[*types.Named]bool) uint64
 			tpValMask = func(t types.Type, seen map[*types.Named]bool) uint64 {
 				if t == nil {
@@ -3608,7 +4213,7 @@ func (c *checker) inferZeroTypeParams() {
 			}
 			for _, e := range g.edges {
 				cm := c.zeroTypeParams[e.callee]
-				if cm == (zeroTypeParamFact{}) {
+				if cm.isZero() {
 					continue
 				}
 				for i, a := range e.args {
@@ -3631,9 +4236,25 @@ func (c *checker) inferZeroTypeParams() {
 					if cm.Addrs&bit != 0 {
 						next.Addrs |= tpValMask(a, map[*types.Named]bool{})
 					}
+					if cm.Asserts&bit != 0 {
+						next.Asserts |= tpValMask(a, map[*types.Named]bool{})
+					}
+					for _, ap := range cm.AppendParams {
+						if ap.TpMask&bit == 0 {
+							continue
+						}
+						if e.safeAppendArgs[ap.Param] {
+							continue
+						}
+						if cp, ok := e.argParamOf[ap.Param]; ok {
+							addAppendParam(&next.AppendParams, cp, tpValMask(a, map[*types.Named]bool{}))
+						} else {
+							next.WritesPtr |= tpValMask(a, map[*types.Named]bool{})
+						}
+					}
 				}
 			}
-			if next != cur {
+			if !zeroOpsEqual(next, cur) {
 				c.zeroTypeParams[g.fn] = next
 				changed = true
 			}
@@ -3641,7 +4262,7 @@ func (c *checker) inferZeroTypeParams() {
 	}
 
 	for _, g := range gens {
-		if m := c.zeroTypeParams[g.fn]; m != (zeroTypeParamFact{}) && (g.fn.Exported() || g.fn.Signature().Recv() != nil) {
+		if m := c.zeroTypeParams[g.fn]; !m.isZero() && (g.fn.Exported() || g.fn.Signature().Recv() != nil) {
 			fact := m
 			c.pass.ExportObjectFact(g.fn, &fact)
 		}
@@ -3841,6 +4462,41 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 	return r, nil
 }
 
+// deferMayRecover reports whether body defers a call that may recover from a
+// panic. It mirrors fn.mayRecover.
+func (c *checker) deferMayRecover(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.DeferStmt:
+			if lit, ok := ast.Unparen(n.Call.Fun).(*ast.FuncLit); ok {
+				if recovers(c.info, lit.Body) {
+					found = true
+				}
+				return false
+			}
+			switch o := typeutil.Callee(c.info, n.Call).(type) {
+			case *types.Func:
+				if types.IsInterface(recvType(o)) || c.recovers[funcKey(o)] {
+					found = true
+				}
+			case *types.Builtin:
+				if o.Name() == "recover" {
+					found = true
+				}
+			default:
+				if !c.info.Types[n.Call.Fun].IsType() {
+					found = true
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
 // recovers reports whether body calls recover directly.
 func recovers(info *types.Info, body ast.Node) bool {
 	found := false
@@ -3905,7 +4561,7 @@ func (c *checker) audit() {
 // conversions checks that contracts survive conversion to an interface, and
 // use as a type argument whose constraint has methods.
 func (c *checker) conversions() {
-	needMethodRefines := c.hasAnyNewReq || len(c.defs) > 0
+	needMethodRefines := c.hasAnyNewReq || len(c.defs) > 0 || len(c.hiddenStrict) > 0
 	needAssertIface := false
 	for _, ct := range c.contracts {
 		if c.hasSpecObligation(ct) {
@@ -3954,16 +4610,26 @@ func (c *checker) conversions() {
 	}
 	if needInstances && len(c.info.Instances) > 0 {
 		directCallIdent := map[*ast.Ident]bool{}
+		directCallExpr := map[*ast.Ident]*ast.CallExpr{}
+		enclosingDecl := map[*ast.Ident]*ast.FuncDecl{}
 		for _, file := range c.pass.Files {
-			ast.Inspect(file, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok && !c.info.Types[call.Fun].IsType() {
-					if id := funcIdent(called(c.info, call)); id != nil {
-						directCallIdent[id] = true
+			for _, d := range file.Decls {
+				fd, _ := d.(*ast.FuncDecl)
+				ast.Inspect(d, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok && !c.info.Types[call.Fun].IsType() {
+						if id := funcIdent(called(c.info, call)); id != nil {
+							directCallIdent[id] = true
+							directCallExpr[id] = call
+							if fd != nil {
+								enclosingDecl[id] = fd
+							}
+						}
 					}
-				}
-				return true
-			})
+					return true
+				})
+			}
 		}
+		declSliceCache := map[*ast.FuncDecl]sliceSafety{}
 		instIDs := slices.SortedFunc(maps.Keys(c.info.Instances), func(a, b *ast.Ident) int {
 			return cmp.Compare(a.Pos(), b.Pos())
 		})
@@ -3976,11 +4642,35 @@ func (c *checker) conversions() {
 				orig := obj.Origin()
 				tps = orig.Signature().TypeParams()
 				instFK = funcKey(orig)
-				if ops := c.typeParamOps(orig); ops != (zeroTypeParamFact{}) {
+				if ops := c.typeParamOps(orig); !ops.isZero() {
+					var safeArgs map[int]bool
+					if len(ops.AppendParams) > 0 {
+						if call := directCallExpr[id]; call != nil {
+							if fd := enclosingDecl[id]; fd != nil && fd.Body != nil {
+								ss, ok := declSliceCache[fd]
+								if !ok {
+									if fobj, ok := c.info.Defs[fd.Name].(*types.Func); ok {
+										ss = c.analyzeSliceSafety(fd, fd.Body, fobj.Signature(), c.typeParamOps)
+									}
+									declSliceCache[fd] = ss
+								}
+								safeArgs = ss.safeAppendArgs[call]
+							} else if len(call.Args) != 1 || !isTuple(c.info, call.Args[0]) {
+								for i, a := range call.Args {
+									if c.isSafeAppendBaseExpr(a, c.typeParamOps) {
+										if safeArgs == nil {
+											safeArgs = map[int]bool{}
+										}
+										safeArgs[i] = true
+									}
+								}
+							}
+						}
+					}
 					off := orig.Signature().RecvTypeParams().Len()
 					for i := range inst.TypeArgs.Len() {
 						if off+i < 64 {
-							c.checkTypeParamArg(id.Pos(), orig, inst.TypeArgs.At(i), ops, uint64(1)<<(off+i))
+							c.checkTypeParamArg(id.Pos(), orig, inst.TypeArgs.At(i), ops, uint64(1)<<(off+i), safeArgs)
 						}
 					}
 				}
@@ -3998,88 +4688,12 @@ func (c *checker) conversions() {
 		}
 	}
 	if needAssertIface || needMethodRefines {
-		var strictTypes []types.Type
-		strictBuilt := false
-		getStrictTypes := func() []types.Type {
-			if strictBuilt {
-				return strictTypes
-			}
-			strictBuilt = true
-			if !needMethodRefines {
-				return nil
-			}
-			seenNamed := map[*types.Named]bool{}
-			var addType func(t types.Type)
-			addType = func(t types.Type) {
-				if t == nil {
-					return
-				}
-				t = types.Unalias(t)
-				if p, ok := t.(*types.Pointer); ok {
-					t = types.Unalias(p.Elem())
-				}
-				n, ok := t.(*types.Named)
-				if !ok || seenNamed[n] {
-					return
-				}
-				if _, isIface := n.Underlying().(*types.Interface); isIface {
-					return
-				}
-				seenNamed[n] = true
-				for _, cand := range []types.Type{n, types.NewPointer(n)} {
-					ms := types.NewMethodSet(cand)
-					strict := false
-					for sel := range ms.Methods() {
-						cm, ok := sel.Obj().(*types.Func)
-						if !ok {
-							continue
-						}
-						if c.refines(c.effectiveMethodContract(cm), nil) != "" {
-							strict = true
-							break
-						}
-						idx := sel.Index()
-						for k := 1; k < len(idx); k++ {
-							if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
-								strict = true
-								break
-							}
-						}
-						if strict {
-							break
-						}
-					}
-					if strict {
-						strictTypes = append(strictTypes, cand)
-					}
-				}
-			}
-			for _, obj := range c.info.Defs {
-				if tn, ok := obj.(*types.TypeName); ok {
-					addType(tn.Type())
-				}
-			}
-			for _, tv := range c.info.Types {
-				addType(tv.Type)
-			}
-			for _, inst := range c.info.Instances {
-				if inst.TypeArgs != nil {
-					for i := range inst.TypeArgs.Len() {
-						addType(inst.TypeArgs.At(i))
-					}
-				}
-			}
-			slices.SortFunc(strictTypes, func(a, b types.Type) int {
-				return strings.Compare(canonType(a), canonType(b))
-			})
-			return strictTypes
-		}
 		for _, file := range c.pass.Files {
 			ast.Inspect(file, func(n ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.TypeAssertExpr:
 					if n.Type != nil {
-						c.assertInterface(n.Pos(), c.info.TypeOf(n.X), c.info.TypeOf(n.Type), getStrictTypes)
+						c.assertInterface(n.Pos(), c.info.TypeOf(n.X), c.info.TypeOf(n.Type))
 					}
 				case *ast.TypeSwitchStmt:
 					var srcType types.Type
@@ -4099,7 +4713,7 @@ func (c *checker) conversions() {
 						for _, stmt := range n.Body.List {
 							cc := stmt.(*ast.CaseClause)
 							for _, e := range cc.List {
-								c.assertInterface(e.Pos(), srcType, c.info.TypeOf(e), getStrictTypes)
+								c.assertInterface(e.Pos(), srcType, c.info.TypeOf(e))
 							}
 						}
 					}
@@ -4110,7 +4724,114 @@ func (c *checker) conversions() {
 	}
 }
 
-func (c *checker) assertInterface(pos token.Pos, from, to types.Type, getStrictTypes func() []types.Type) {
+func (c *checker) getStrictTypes() []types.Type {
+	if c.strictTypesDone {
+		return c.strictTypes
+	}
+	c.strictTypesDone = true
+	seenNamed := map[*types.Named]bool{}
+	var addType func(t types.Type)
+	addType = func(t types.Type) {
+		if t == nil {
+			return
+		}
+		t = types.Unalias(t)
+		if p, ok := t.(*types.Pointer); ok {
+			t = types.Unalias(p.Elem())
+		}
+		n, ok := t.(*types.Named)
+		if !ok || seenNamed[n] {
+			return
+		}
+		if _, isIface := n.Underlying().(*types.Interface); isIface {
+			return
+		}
+		seenNamed[n] = true
+		for _, cand := range []types.Type{n, types.NewPointer(n)} {
+			ms := types.NewMethodSet(cand)
+			strict := false
+			for sel := range ms.Methods() {
+				cm, ok := sel.Obj().(*types.Func)
+				if !ok {
+					continue
+				}
+				if c.refines(c.effectiveMethodContract(cm), nil) != "" {
+					strict = true
+					break
+				}
+				idx := sel.Index()
+				for k := 1; k < len(idx); k++ {
+					if field := embedded(cand, idx[:k]); len(c.defsOf(field)) > 0 {
+						strict = true
+						break
+					}
+				}
+				if strict {
+					break
+				}
+			}
+			if strict {
+				c.strictTypes = append(c.strictTypes, cand)
+			}
+		}
+	}
+	for _, obj := range c.info.Defs {
+		if tn, ok := obj.(*types.TypeName); ok {
+			addType(tn.Type())
+		}
+	}
+	for _, tv := range c.info.Types {
+		addType(tv.Type)
+	}
+	for _, inst := range c.info.Instances {
+		if inst.TypeArgs != nil {
+			for i := range inst.TypeArgs.Len() {
+				addType(inst.TypeArgs.At(i))
+			}
+		}
+	}
+	// Include concrete types from visible imported packages that have method
+	// contracts or defs, even if this package never names them directly.
+	pkgs := map[string]*types.Package{}
+	var walkPkgs func(p *types.Package)
+	walkPkgs = func(p *types.Package) {
+		if p == nil || pkgs[p.Path()] != nil {
+			return
+		}
+		pkgs[p.Path()] = p
+		for _, q := range p.Imports() {
+			walkPkgs(q)
+		}
+	}
+	walkPkgs(c.pkg)
+	addFromKey := func(k string) {
+		i := strings.LastIndex(k, ".")
+		if i < 0 || pkgs[k[:i]] != nil {
+			return
+		}
+		j := strings.LastIndex(k[:i], ".")
+		if j < 0 {
+			return
+		}
+		if p := pkgs[k[:j]]; p != nil {
+			if tn, ok := p.Scope().Lookup(k[j+1 : i]).(*types.TypeName); ok {
+				addType(tn.Type())
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.contracts)) {
+		addFromKey(k)
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.defs)) {
+		addFromKey(c.defs[k].Field)
+	}
+	slices.SortFunc(c.strictTypes, func(a, b types.Type) int {
+		return strings.Compare(canonType(a), canonType(b))
+	})
+	return c.strictTypes
+}
+
+func (c *checker) assertInterface(pos token.Pos, from, to types.Type) {
 	if from == nil || to == nil {
 		return
 	}
@@ -4139,7 +4860,8 @@ func (c *checker) assertInterface(pos token.Pos, from, to types.Type, getStrictT
 		if fromIface == nil {
 			continue
 		}
-		for _, ct := range getStrictTypes() {
+		reported := false
+		for _, ct := range c.getStrictTypes() {
 			if !types.Implements(ct, fromIface) || !types.Implements(ct, it) {
 				continue
 			}
@@ -4153,6 +4875,7 @@ func (c *checker) assertInterface(pos token.Pos, from, to types.Type, getStrictT
 				if field := embedded(ct, idx[:k]); len(c.defsOf(field)) > 0 {
 					c.errorf(pos, "asserting %s to %s could reach %s.%s and hide who uses what its field %s stands for", c.str(from), c.str(to), c.str(ct), im.Name(), field[strings.LastIndex(field, ".")+1:])
 					hidden = true
+					reported = true
 					break
 				}
 			}
@@ -4161,6 +4884,30 @@ func (c *checker) assertInterface(pos token.Pos, from, to types.Type, getStrictT
 			}
 			if why := c.refines(c.effectiveMethodContract(cm), spec); why != "" {
 				c.errorf(pos, "asserting %s to %s could reach %s.%s, which %s", c.str(from), c.str(to), c.str(ct), im.Name(), why)
+				reported = true
+				break
+			}
+		}
+		if reported || len(c.hiddenStrict) == 0 {
+			continue
+		}
+		imSig := methodSigKey(im.Signature())
+		for _, hs := range c.hiddenStrict {
+			if hs.Method != im.Name() || hs.Sig != imSig {
+				continue
+			}
+			if hs.HiddenField != "" {
+				c.errorf(pos, "asserting %s to %s could reach %s.%s and hide who uses what its field %s stands for", c.str(from), c.str(to), hs.Type, im.Name(), hs.HiddenField)
+				break
+			}
+			why := hs.Why
+			if ct := c.contracts[hs.FuncKey]; ct != nil {
+				why = c.refines(ct, spec)
+			} else if spec != nil {
+				why = ""
+			}
+			if why != "" {
+				c.errorf(pos, "asserting %s to %s could reach %s.%s, which %s", c.str(from), c.str(to), hs.Type, im.Name(), why)
 				break
 			}
 		}
