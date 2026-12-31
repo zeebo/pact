@@ -505,9 +505,9 @@ func (f *fn) evCallLabel(bs *evBlockState, ef *events.Func, ev events.Event, fun
 		}
 		rLabel := ""
 		if bs != nil {
-			if m, ok := bs.addrMeta[recvID]; ok && m.label != "" {
+			if m, ok := f.evAddrMetaOf(bs, recvID); ok && m.label != "" {
 				rLabel = m.label
-			} else if m, ok := bs.fieldOf[recvID]; ok && m.label != "" {
+			} else if m, ok := f.evFieldOf(bs, recvID); ok && m.label != "" {
 				rLabel = m.label
 			} else {
 				rLabel = f.evValLabel(bs, recvID)
@@ -634,7 +634,7 @@ func (f *fn) evPlaces(bs *evBlockState, ef *events.Func, ev events.Event, pre st
 					baseID := def.OpByRole(events.RoleBase)
 					fk := ""
 					if bs != nil {
-						if m, ok := bs.addrMeta[cur]; ok && m.fieldKey != "" {
+						if m, ok := f.evAddrMetaOf(bs, cur); ok && m.fieldKey != "" {
 							fk = m.fieldKey
 						}
 					}
@@ -1309,7 +1309,7 @@ func (f *fn) evCheckAddrCallAccess(bs *evBlockState, ev events.Event, fun *types
 		if op.Role != events.RoleRecv && op.Role != events.RoleArg {
 			continue
 		}
-		meta, ok := bs.addrMeta[op.Val]
+		meta, ok := f.evAddrMetaOf(bs, op.Val)
 		if !ok || meta.isCompLit {
 			continue
 		}
@@ -1387,7 +1387,7 @@ func (f *fn) evCheckAddrCallAccess(bs *evBlockState, ev events.Event, fun *types
 func (f *fn) evIsDefFieldChain(bs *evBlockState, id events.ValID) bool {
 	cur := id
 	for depth := 0; depth < 8 && cur != 0; depth++ {
-		m, ok := bs.addrMeta[cur]
+		m, ok := f.evAddrMetaOf(bs, cur)
 		if !ok || m.kind != evAddrField {
 			return false
 		}
@@ -1588,7 +1588,7 @@ func (f *fn) evCheckConfinedCall(bs *evBlockState, ef *events.Func, ev events.Ev
 				if !skipRecv {
 					if f.evIsDefFieldChain(bs, rid) {
 						skipRecv = true
-					} else if m, ok := bs.addrMeta[rid]; ok && (m.kind == evAddrField || m.kind == evAddrIndex) {
+					} else if m, ok := f.evAddrMetaOf(bs, rid); ok && (m.kind == evAddrField || m.kind == evAddrIndex) {
 						isAddrFieldRecv = true
 					}
 				}

@@ -303,12 +303,15 @@ var _ = binary.AppendByteOrder.AppendUint64
 var _ = (*atomic.Bool).Load
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Bool).Store
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Bool).Swap
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Bool).CompareAndSwap
 
 //pact:assume nopanic
@@ -317,16 +320,28 @@ var _ = (*atomic.Bool).CompareAndSwap
 var _ = (*atomic.Int32).Load
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int32).Store
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int32).Add
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int32).Swap
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int32).CompareAndSwap
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Int32).And
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Int32).Or
 
 //pact:assume nopanic
 //pact:assume noescape x
@@ -334,16 +349,28 @@ var _ = (*atomic.Int32).CompareAndSwap
 var _ = (*atomic.Int64).Load
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int64).Store
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int64).Add
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int64).Swap
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Int64).CompareAndSwap
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Int64).And
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Int64).Or
 
 //pact:assume nopanic
 //pact:assume noescape x
@@ -351,16 +378,28 @@ var _ = (*atomic.Int64).CompareAndSwap
 var _ = (*atomic.Uint32).Load
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint32).Store
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint32).Add
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint32).Swap
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint32).CompareAndSwap
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Uint32).And
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Uint32).Or
 
 //pact:assume nopanic
 //pact:assume noescape x
@@ -368,16 +407,28 @@ var _ = (*atomic.Uint32).CompareAndSwap
 var _ = (*atomic.Uint64).Load
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint64).Store
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint64).Add
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint64).Swap
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uint64).CompareAndSwap
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Uint64).And
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Uint64).Or
 
 //pact:assume nopanic
 //pact:assume noescape x
@@ -385,28 +436,101 @@ var _ = (*atomic.Uint64).CompareAndSwap
 var _ = (*atomic.Uintptr).Load
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uintptr).Store
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uintptr).Add
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uintptr).Swap
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Uintptr).CompareAndSwap
 
 //pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Uintptr).And
+
+//pact:assume nopanic
+//pact:assume noescape x
+var _ = (*atomic.Uintptr).Or
+
+//pact:assume nopanic
+//pact:assume noescape x
+//pact:assume never write(x)
 var _ = (*atomic.Pointer[int]).Load
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Pointer[int]).Store
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Pointer[int]).Swap
 
 //pact:assume nopanic
+//pact:assume noescape x
 var _ = (*atomic.Pointer[int]).CompareAndSwap
+
+// ---- sync & timers ----
+
+//pact:assume noescape wg
+var _ = (*sync.WaitGroup).Add
+
+//pact:assume noescape wg
+var _ = (*sync.WaitGroup).Done
+
+//pact:assume noescape wg
+var _ = (*sync.WaitGroup).Wait
+
+//pact:assume noescape o
+var _ = (*sync.Once).Do
+
+//pact:assume noescape c
+var _ = (*sync.Cond).Signal
+
+//pact:assume noescape c
+var _ = (*sync.Cond).Broadcast
+
+//pact:assume noescape c
+var _ = (*sync.Cond).Wait
+
+//pact:assume noescape m
+var _ = (*sync.Map).Load
+
+//pact:assume noescape m
+var _ = (*sync.Map).Store
+
+//pact:assume noescape m
+var _ = (*sync.Map).Clear
+
+//pact:assume noescape m
+var _ = (*sync.Map).LoadOrStore
+
+//pact:assume noescape m
+var _ = (*sync.Map).LoadAndDelete
+
+//pact:assume noescape m
+var _ = (*sync.Map).Delete
+
+//pact:assume noescape m
+var _ = (*sync.Map).Swap
+
+//pact:assume noescape m
+var _ = (*sync.Map).CompareAndSwap
+
+//pact:assume noescape m
+var _ = (*sync.Map).CompareAndDelete
+
+//pact:assume noescape m
+var _ = (*sync.Map).Range
+
+//pact:assume noescape t
+var _ = (*time.Timer).Stop
 
 // ---- buffers ----
 

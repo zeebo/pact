@@ -47,7 +47,11 @@ func (c *checker) eventsPkg() *events.Package {
 	}
 	epkg, err := lower.Package(c.pass.Fset, c.pkg, c.files, c.info, ghosts)
 	if err != nil {
-		// Lowering error is an internal invariant failure; keep nil gracefully.
+		pos := token.NoPos
+		if len(c.files) > 0 {
+			pos = c.files[0].Package
+		}
+		c.errorf(pos, "internal lowering error: %v", err)
 		return nil
 	}
 	c.evPkg = epkg

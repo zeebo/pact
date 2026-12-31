@@ -51,6 +51,7 @@ type fn struct {
 	reporting       bool
 	tooBig          bool
 	quiet           bool // evaluating something whose value is unreachable
+	mayPanicCount   int  // incremented whenever mayPanicKind runs on a live state
 	probe           bool            // inferring nopanic; suppress reports and record panics
 	panicked        bool            // set during probe when a panic or error is possible
 	probeNonNil     uint64          // receiver/parameter non-nil assumptions during probe
@@ -945,11 +946,11 @@ func (f *fn) equivTerms(t term) []term {
 	}
 	add(t)
 	add(want)
-	for _, s := range th.sub {
-		if th.norm(s[1]) == want {
-			add(s[0])
-		} else if !isConst(s[1]) {
-			if r := replaceTerm(want, s[1], s[0]); r != want && th.norm(r) == want {
+	for k, v := range th.sub {
+		if th.norm(v) == want {
+			add(k)
+		} else if !isConst(v) {
+			if r := replaceTerm(want, v, k); r != want && th.norm(r) == want {
 				add(r)
 			}
 		}
@@ -1271,6 +1272,9 @@ func (c *checker) function(node ast.Node, body *ast.BlockStmt, sig *types.Signat
 	}
 	ef := c.evFuncForNode(node)
 	if ef == nil {
+		if c.evPkg != nil && name != "_" {
+			c.errorf(node.Pos(), "internal error: no lowered events for %s", name)
+		}
 		return
 	}
 	f := newFn(c, node, body, sig, ct, name)
@@ -1786,6 +1790,7 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 	if f.st.dead() {
 		return
 	}
+	f.mayPanicCount++
 	if !exits && f.inNoPanicSpan(pos) {
 		return
 	}
@@ -1804,7 +1809,7 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 	defer func() { f.st, f.frames = st, frames }()
 	f.st = st.clone()
 	for lvl := len(f.frames) - 1; lvl >= 0; lvl-- {
-		f.frames = frames[:lvl+1]
+		f.frames = frames[:lvl+1:lvl+1]
 		mayRec := recoverable && slices.ContainsFunc(f.st.defers[lvl], func(d deferred) bool {
 			if d.noRec {
 				return false

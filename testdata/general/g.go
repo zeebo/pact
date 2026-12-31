@@ -3967,3 +3967,49 @@ func (tokIfReaderImpl) ReadFrom(r *tokIfR) int { return r.Remaining() }
 func checkTokIfRefines() tokIfReaderIface {
 	return tokIfReaderImpl{}
 }
+
+// ---- stdlib receiver noescape & cross-block guarded/confined operations ----
+
+type stdRecvGuarded struct {
+	//pact:guarded
+	mu struct {
+		sync.Mutex
+		wg    sync.WaitGroup
+		once  sync.Once
+		cnt   atomic.Int64
+		flag  atomic.Bool
+		ptr   atomic.Pointer[int]
+		cond  sync.Cond
+		m     sync.Map
+		timer time.Timer
+		dirty bool
+		//pact:confined
+		items []int
+	}
+}
+
+func (s *stdRecvGuarded) useStdlibRecvUnderLock(f func(), p *int, k, v any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.wg.Add(1)
+	s.mu.wg.Done()
+	s.mu.once.Do(f)
+	s.mu.cnt.Add(1)
+	s.mu.flag.Store(true)
+	s.mu.ptr.Store(p)
+	s.mu.cond.Signal()
+	s.mu.cond.Broadcast()
+	s.mu.m.Store(k, v)
+	s.mu.timer.Stop()
+}
+
+func (s *stdRecvGuarded) useCrossBlockLocked(a, b bool, v int, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.dirty = a || b
+	s.mu.items, _ = append(s.mu.items, v), a && b
+	for range n {
+		s.mu.dirty = a && b
+	}
+}
+

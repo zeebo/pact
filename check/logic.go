@@ -112,7 +112,7 @@ type diffEdge struct {
 // A theory is a set of known atoms, in a form that answers questions quickly.
 type theory struct {
 	ids   map[string]term // rewrite an id to a term
-	sub   [][2]term       // rewrite a field, where no id could be rewritten
+	sub   map[term]term   // rewrite a compound term x -> y, where no id could be rewritten
 	ne    []Atom
 	le    []Atom
 	dead  bool // the atoms contradict each other, so this path can't happen
@@ -141,6 +141,40 @@ func newTheory(atoms map[Atom]bool) *theory {
 		list = append(list, a)
 	}
 	slices.SortFunc(list, cmpAtom)
+	var byID map[string]map[term]struct{}
+	addSub := func(x, y term) {
+		if th.sub == nil {
+			th.sub = map[term]term{}
+			byID = map[string]map[term]struct{}{}
+		}
+		th.sub[x] = y
+		for _, id := range ids(x) {
+			b := byID[id]
+			if b == nil {
+				b = map[term]struct{}{}
+				byID[id] = b
+			}
+			b[x] = struct{}{}
+		}
+		for _, id := range ids(y) {
+			b := byID[id]
+			if b == nil {
+				b = map[term]struct{}{}
+				byID[id] = b
+			}
+			b[x] = struct{}{}
+		}
+	}
+	delSub := func(x term) {
+		y := th.sub[x]
+		delete(th.sub, x)
+		for _, id := range ids(x) {
+			delete(byID[id], x)
+		}
+		for _, id := range ids(y) {
+			delete(byID[id], x)
+		}
+	}
 	var queue []Atom
 	addEq := func(a Atom) {
 		x, y := th.norm(a.A), th.norm(a.B)
@@ -153,15 +187,21 @@ func newTheory(atoms map[Atom]bool) *theory {
 			}
 			if atomicID(x) && !strings.Contains(y, x) {
 				th.ids[x] = y // neither has a rewritable id left, so there is no cycle
-				kept := th.sub[:0]
-				for _, s := range th.sub {
-					if strings.Contains(s[0], x) || strings.Contains(s[1], x) {
-						queue = append(queue, eq(s[0], s[1]))
-					} else {
-						kept = append(kept, s)
+				if bucket := byID[x]; len(bucket) > 0 {
+					keys := make([]term, 0, len(bucket))
+					for k := range bucket {
+						keys = append(keys, k)
+					}
+					slices.Sort(keys)
+					for _, k := range keys {
+						v, ok := th.sub[k]
+						if !ok {
+							continue
+						}
+						delSub(k)
+						queue = append(queue, eq(k, v))
 					}
 				}
-				th.sub = kept
 				return
 			}
 		}
@@ -175,16 +215,37 @@ func newTheory(atoms map[Atom]bool) *theory {
 		if strings.Contains(y, x) {
 			return
 		}
-		kept := th.sub[:0]
-		for _, s := range th.sub {
-			s0, s1 := replaceTerm(s[0], x, y), replaceTerm(s[1], x, y)
-			if s0 != s[0] || s1 != s[1] {
-				queue = append(queue, eq(s0, s1))
+		if len(th.sub) > 0 {
+			var cands []term
+			if xIDs := ids(x); len(xIDs) > 0 {
+				if bucket := byID[xIDs[0]]; len(bucket) > 0 {
+					cands = make([]term, 0, len(bucket))
+					for k := range bucket {
+						cands = append(cands, k)
+					}
+				}
 			} else {
-				kept = append(kept, s)
+				cands = make([]term, 0, len(th.sub))
+				for k := range th.sub {
+					cands = append(cands, k)
+				}
+			}
+			if len(cands) > 1 {
+				slices.Sort(cands)
+			}
+			for _, k := range cands {
+				v, ok := th.sub[k]
+				if !ok {
+					continue
+				}
+				s0, s1 := replaceTerm(k, x, y), replaceTerm(v, x, y)
+				if s0 != k || s1 != v {
+					delSub(k)
+					queue = append(queue, eq(s0, s1))
+				}
 			}
 		}
-		th.sub = append(kept, [2]term{x, y})
+		addSub(x, y)
 	}
 	var compound []Atom
 	for _, a := range list {
@@ -387,10 +448,8 @@ func (th *theory) norm(t term) term {
 				}
 			}
 		}
-		if u == t {
-			for _, s := range th.sub {
-				u = replaceTerm(u, s[0], s[1])
-			}
+		if u == t && len(th.sub) > 0 {
+			u = th.rewriteSub(u)
 		}
 		if u == t || isConst(u) {
 			t = u
@@ -401,6 +460,44 @@ func (th *theory) norm(t term) term {
 	if inner, ok := strings.CutPrefix(t, "len(c:String\""); ok && strings.HasSuffix(inner, "\")") {
 		if unq, err := strconv.Unquote("\"" + inner[:len(inner)-1]); err == nil {
 			return intTerm(int64(len(unq)))
+		}
+	}
+	return t
+}
+
+func (th *theory) rewriteSub(t term) term {
+	if isConst(t) || len(th.sub) == 0 {
+		return t
+	}
+	if r, ok := th.sub[t]; ok {
+		return r
+	}
+	if inner, ok := strings.CutPrefix(t, "len("); ok && strings.HasSuffix(inner, ")") {
+		in := inner[:len(inner)-1]
+		if ni := th.rewriteSub(in); ni != in {
+			return "len(" + ni + ")"
+		}
+		return t
+	}
+	inID := false
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if c == idOpen[0] {
+			if !inID && strings.HasPrefix(t[i:], idOpen) {
+				inID = true
+				i += len(idOpen) - 1
+				continue
+			}
+			if inID && strings.HasPrefix(t[i:], idClose) {
+				inID = false
+				i += len(idClose) - 1
+				continue
+			}
+		}
+		if !inID && c == '.' {
+			if r, ok := th.sub[t[:i]]; ok {
+				return r + t[i:]
+			}
 		}
 	}
 	return t

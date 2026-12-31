@@ -235,15 +235,71 @@ func (s *state) all(as []Atom) bool {
 	return !slices.ContainsFunc(as, func(a Atom) bool { return !s.entails(a) })
 }
 
+func (s *state) knownDead() bool {
+	if s.th != nil && s.th.dead {
+		return true
+	}
+	return s.atoms[eq("true", "false")]
+}
+
+func isSimpleBoolOrNil(a Atom) bool {
+	if a.Op == "le" {
+		return false
+	}
+	isBN := func(t term) bool { return t == "true" || t == "false" || t == "nil" }
+	return (isBN(a.A) && atomicID(a.B)) || (isBN(a.B) && atomicID(a.A))
+}
+
+func (s *state) toksMention(a Atom) bool {
+	if len(s.toks) == 0 {
+		return false
+	}
+	aIDs := ids(a.A)
+	aIDs = append(aIDs, ids(a.B)...)
+	if len(aIDs) == 0 {
+		return false
+	}
+	for t, h := range s.toks {
+		for _, id := range aIDs {
+			if strings.Contains(t.args, id) {
+				return true
+			}
+			for _, g := range h.guard {
+				if g != (Atom{}) && g.mentions(id) {
+					return true
+				}
+			}
+			for _, g := range h.and {
+				if g != (Atom{}) && g.mentions(id) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // learn adds a and settles what depended on it. The path is dead if it can't
 // be true.
 func (s *state) learn(a Atom) {
-	if s.entails(a) {
+	if s.atoms[a] {
 		return
 	}
-	if len(s.atoms) < 200 || atomicBool(a) { // forgetting a comparison is always safe
+	if s.th != nil && s.th.entails(a) {
+		return
+	}
+	keep := len(s.atoms) < 200 || a == eq("true", "false") || (len(s.atoms) < 400 && isSimpleBoolOrNil(a)) || s.toksMention(a)
+	if keep { // forgetting a comparison is always safe
+		if len(s.atoms) >= 180 && len(s.atoms) < 200 && s.entails(a) {
+			return
+		}
 		s.atoms[a] = true
 		s.th = nil
+	} else if len(s.toks) == 0 || s.entails(a) {
+		return
+	}
+	if len(s.toks) == 0 {
+		return
 	}
 	for t, h := range s.toks {
 		if h.unknown {
@@ -589,6 +645,17 @@ func (j *joiner) join(in []*state) *state {
 	var phis []phiInfo
 	phiSeen := map[string]bool{}
 	intPhiSeen := map[string]bool{}
+	groupIDs := make([]string, 0, len(groups))
+	phiOthers := make([]map[string][]string, len(pre))
+	phiConsts := make([]map[string][]string, len(pre))
+	for i := range pre {
+		phiOthers[i] = map[string][]string{}
+		phiConsts[i] = map[string][]string{}
+	}
+	preIdx := make(map[*state]int, len(pre))
+	for i, s := range pre {
+		preIdx[s] = i
+	}
 	for _, v := range slices.SortedFunc(maps.Keys(pre[0].env), byPos) {
 		same, missing := true, false
 		tuple := ""
@@ -609,9 +676,18 @@ func (j *joiner) join(in []*state) *state {
 		if !ok {
 			id = fmt.Sprintf("%s%s%s", prefix, varKey(v), idClose)
 			groups[tuple] = id
-			for _, s := range pre {
-				s.atoms[eq(id, s.env[v])] = true
+			groupIDs = append(groupIDs, id)
+			for i, s := range pre {
+				val := s.env[v]
+				s.atoms[eq(id, val)] = true
 				s.th = nil
+				if val != "" {
+					if isConst(val) {
+						phiConsts[i][id] = append(phiConsts[i][id], val)
+					} else {
+						phiOthers[i][id] = append(phiOthers[i][id], val)
+					}
+				}
 			}
 		}
 		if !phiSeen[id] {
@@ -624,42 +700,37 @@ func (j *joiner) join(in []*state) *state {
 		}
 		out.env[v] = id
 	}
+	slices.Sort(groupIDs)
 
 	// alias rewrites a term of one input into names that survive the join.
 	alias := func(s *state, t string) []string {
 		res := []string{t}
-		for _, id := range sortedKeys(invert(groups), func(s string) string { return s }) {
-			var others []string
-			for a := range s.atoms {
-				other := ""
-				if a.Op == "==" && a.A == id {
-					other = a.B
-				} else if a.Op == "==" && a.B == id {
-					other = a.A
-				}
-				if other != "" && !isConst(other) {
-					others = append(others, other)
-				}
-			}
-			if len(others) == 0 {
-				continue
-			}
-			curLen := len(res)
-			for i := 0; i < curLen && len(res) < 32; i++ {
-				for _, other := range others {
-					if !strings.Contains(res[i], other) {
+		if len(groupIDs) > 0 {
+			si, ok := preIdx[s]
+			if ok {
+				for _, id := range groupIDs {
+					others := phiOthers[si][id]
+					if len(others) == 0 {
 						continue
 					}
-					parts := strings.Split(res[i], "\x00")
-					changed := false
-					for j, p := range parts {
-						if r := replaceTerm(p, other, id); r != p {
-							parts[j] = r
-							changed = true
+					curLen := len(res)
+					for i := 0; i < curLen && len(res) < 32; i++ {
+						for _, other := range others {
+							if !strings.Contains(res[i], other) {
+								continue
+							}
+							parts := strings.Split(res[i], "\x00")
+							changed := false
+							for j, p := range parts {
+								if r := replaceTerm(p, other, id); r != p {
+									parts[j] = r
+									changed = true
+								}
+							}
+							if changed {
+								res = append(res, strings.Join(parts, "\x00"))
+							}
 						}
-					}
-					if changed {
-						res = append(res, strings.Join(parts, "\x00"))
 					}
 				}
 			}
@@ -676,7 +747,7 @@ func (j *joiner) join(in []*state) *state {
 
 	// Atoms true in every input.
 	cand := map[Atom]bool{}
-	for _, s := range pre {
+	for si, s := range pre {
 		for a := range s.atoms {
 			for _, x := range alias(s, a.A) {
 				for _, y := range alias(s, a.B) {
@@ -694,16 +765,10 @@ func (j *joiner) join(in []*state) *state {
 				}
 			}
 		}
-		for _, id := range groups {
-			for a := range s.atoms {
-				if a.Op == "==" && (a.A == id && isConst(a.B) || a.B == id && isConst(a.A)) {
-					c := a.B
-					if c == id {
-						c = a.A
-					}
-					if _, ok := intConst(c); ok {
-						cand[le(id, c, 0)], cand[le(c, id, 0)] = true, true
-					}
+		for _, id := range groupIDs {
+			for _, c := range phiConsts[si][id] {
+				if _, ok := intConst(c); ok {
+					cand[le(id, c, 0)], cand[le(c, id, 0)] = true, true
 				}
 			}
 			cand[ne(id, "nil")] = true

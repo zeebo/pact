@@ -19,6 +19,8 @@ type evGraph struct {
 	reach      [][]bool
 	site       map[string]int
 	synthVar   map[events.ValID]*types.Var   // synthetic *types.Var for cross-block SSA vals & Phis
+	ownerVar   map[events.ValID]*types.Var   // synthetic *types.Var for cross-block evAddrMeta.owner
+	idxVar     map[events.ValID]*types.Var   // synthetic *types.Var for cross-block evAddrMeta.idxTerm
 	tupleVars  map[events.ValID][]*types.Var // synthetic *types.Var per tuple elem for cross-block tuples
 	resVars    []*types.Var                  // synthetic *types.Var per result for inlined literal exits
 	slotVar    map[events.ValID]*types.Var // Alloc/FreeVar ValID -> *types.Var
@@ -38,6 +40,13 @@ type evGraph struct {
 	fnArgVals     map[events.ValID]bool       // ValIDs passed solely as //pact:fn arguments
 	litBySlot     map[events.ValID]*events.Func
 	selectEvents  map[events.ValID]events.Event // Select ValID -> Select event
+	// Per-ValID provenance populated during execution so values defined in a
+	// dominating block keep their metadata when used in later basic blocks.
+	addrMeta map[events.ValID]evAddrMeta
+	fieldOf  map[events.ValID]evAddrMeta
+	selects  map[events.ValID]evSelectMeta
+	mapLoads map[events.ValID]evMapMeta
+	asserts  map[events.ValID]evAssertMeta
 }
 
 // evAddrMeta records the memory provenance of an address ValID (Alloc, AddrField,
@@ -86,6 +95,7 @@ type evSelectMeta struct {
 
 type evMapMeta struct {
 	mapVal  events.ValID
+	keyVal  events.ValID
 	mapTerm term
 	mapKey  string
 	keyTerm term
@@ -99,23 +109,15 @@ type evAssertMeta struct {
 	valTerm  term
 }
 
-// evBlockState holds ephemeral per-block SSA value terms and metadata while
-// stepping through a basic block's events.
+// evBlockState holds ephemeral per-block SSA value caches while stepping
+// through a basic block's events. Cross-block metadata lives on evGraph
+// (and cross-block terms live in f.st.env via evGraph.synthVar/ownerVar/tupleVars).
 type evBlockState struct {
-	eg       *evGraph
-	blk      *events.Block
-	terms    map[events.ValID]term
-	atoms    map[events.ValID]Atom
-	addrMeta map[events.ValID]evAddrMeta
-	fieldOf  map[events.ValID]evAddrMeta // LoadMem of AddrField preserves field metadata for evPlaces
-	closures map[events.ValID]*events.FuncRef
-	tuples   map[events.ValID][]term
-	selects  map[events.ValID]evSelectMeta
-	mapLoads map[events.ValID]evMapMeta
-	asserts  map[events.ValID]evAssertMeta
-	// Track composite-literal initialized fields so we know which fields were
-	// omitted (zero-initialized) when the literal finishes.
-	compInit map[events.ValID]map[int]bool
+	eg     *evGraph
+	blk    *events.Block
+	terms  map[events.ValID]term
+	atoms  map[events.ValID]Atom
+	tuples map[events.ValID][]term
 	// Track call-induced mutations of local variables within a block so stale
 	// pre-call loads aren't reused in the same expression (Go eval-order rule).
 	mutGen  map[*types.Var]int
@@ -129,20 +131,13 @@ type evLoadRec struct {
 
 func newEvBlockState(eg *evGraph, b *events.Block) *evBlockState {
 	return &evBlockState{
-		eg:       eg,
-		blk:      b,
-		terms:    map[events.ValID]term{},
-		atoms:    map[events.ValID]Atom{},
-		addrMeta: map[events.ValID]evAddrMeta{},
-		fieldOf:  map[events.ValID]evAddrMeta{},
-		closures: map[events.ValID]*events.FuncRef{},
-		tuples:   map[events.ValID][]term{},
-		selects:  map[events.ValID]evSelectMeta{},
-		mapLoads: map[events.ValID]evMapMeta{},
-		asserts:  map[events.ValID]evAssertMeta{},
-		compInit: map[events.ValID]map[int]bool{},
-		mutGen:   map[*types.Var]int{},
-		loadVar:  map[events.ValID]evLoadRec{},
+		eg:      eg,
+		blk:     b,
+		terms:   map[events.ValID]term{},
+		atoms:   map[events.ValID]Atom{},
+		tuples:  map[events.ValID][]term{},
+		mutGen:  map[*types.Var]int{},
+		loadVar: map[events.ValID]evLoadRec{},
 	}
 }
 
@@ -167,20 +162,22 @@ func (f *fn) evGraph(ef *events.Func) *evGraph {
 	}
 
 	eg := &evGraph{
-		fn:         ef,
-		reach:      reach,
-		site:       map[string]int{},
-		synthVar:   map[events.ValID]*types.Var{},
-		tupleVars:  map[events.ValID][]*types.Var{},
-		slotVar:    map[events.ValID]*types.Var{},
-		varSlot:    map[*types.Var]events.ValID{},
-		paramSlot:  map[events.ValID]int{},
-		retSlots:   map[events.ValID]int{},
-		isNamedRes: map[events.ValID]bool{},
-		synthSlots: map[events.ValID]bool{},
-		uses:       make([][]evLoc, len(ef.Vals)),
-		loopInvs:   map[int][]*events.GhostData{},
-		phiTargets: map[int][]events.Event{},
+		fn:            ef,
+		reach:         reach,
+		site:          map[string]int{},
+		synthVar:      map[events.ValID]*types.Var{},
+		ownerVar:      map[events.ValID]*types.Var{},
+		idxVar:        map[events.ValID]*types.Var{},
+		tupleVars:     map[events.ValID][]*types.Var{},
+		slotVar:       map[events.ValID]*types.Var{},
+		varSlot:       map[*types.Var]events.ValID{},
+		paramSlot:     map[events.ValID]int{},
+		retSlots:      map[events.ValID]int{},
+		isNamedRes:    map[events.ValID]bool{},
+		synthSlots:    map[events.ValID]bool{},
+		uses:          make([][]evLoc, len(ef.Vals)),
+		loopInvs:      map[int][]*events.GhostData{},
+		phiTargets:    map[int][]events.Event{},
 		compLits:      map[events.ValID]bool{},
 		lastInitStore: map[evLoc]events.ValID{},
 		compHasInit:   map[events.ValID]bool{},
@@ -189,6 +186,11 @@ func (f *fn) evGraph(ef *events.Func) *evGraph {
 		fnArgVals:     map[events.ValID]bool{},
 		litBySlot:     map[events.ValID]*events.Func{},
 		selectEvents:  map[events.ValID]events.Event{},
+		addrMeta:      map[events.ValID]evAddrMeta{},
+		fieldOf:       map[events.ValID]evAddrMeta{},
+		selects:       map[events.ValID]evSelectMeta{},
+		mapLoads:      map[events.ValID]evMapMeta{},
+		asserts:       map[events.ValID]evAssertMeta{},
 	}
 
 	if ef.Sig != nil {
@@ -381,7 +383,8 @@ func (f *fn) evGraph(ef *events.Func) *evGraph {
 			}
 		}
 		_, isRet := eg.retSlots[id]
-		needSynth := def.Kind == events.Phi || eg.synthSlots[id] || isRet || (usedCrossBlock && def.Kind != events.Alloc)
+		_, isSlot := eg.slotVar[id]
+		needSynth := def.Kind == events.Phi || eg.synthSlots[id] || isRet || (usedCrossBlock && !(def.Kind == events.Alloc && isSlot))
 		if needSynth {
 			ty := v.Type
 			if (eg.synthSlots[id] || isRet) && ty != nil {
@@ -393,6 +396,12 @@ func (f *fn) evGraph(ef *events.Func) *evGraph {
 				ty = types.Typ[types.Int]
 			}
 			eg.synthVar[id] = types.NewVar(def.Pos, f.pkg, fmt.Sprintf("‹%d_v%d", ef.Pos, id), ty)
+		}
+		if usedCrossBlock && (def.Kind == events.Addr || (def.Kind == events.Alloc && !isSlot)) {
+			eg.ownerVar[id] = types.NewVar(def.Pos, f.pkg, fmt.Sprintf("‹%d_o%d", ef.Pos, id), types.Universe.Lookup("any").Type())
+			if def.Kind == events.Addr && def.Sub == events.AddrIndex {
+				eg.idxVar[id] = types.NewVar(def.Pos, f.pkg, fmt.Sprintf("‹%d_i%d", ef.Pos, id), types.Typ[types.Int])
+			}
 		}
 	}
 
@@ -591,7 +600,17 @@ func (f *fn) evScan(root *events.Func) {
 				continue
 			}
 			sv := ef.ValOf(slot)
-			if sv == nil || sv.Kind != events.ValLocal {
+			if sv == nil {
+				continue
+			}
+			switch sv.Kind {
+			case events.ValLocal:
+			case events.ValFreeVar:
+				p, ok := under(sv.Type).(*types.Pointer)
+				if !ok || !types.Identical(p.Elem(), tv.Type()) {
+					continue
+				}
+			default:
 				continue
 			}
 			if _, isParam := g.paramSlot[slot]; !isParam && sv.DefBlock >= 0 && g.reach[sv.DefBlock][sv.DefBlock] {
@@ -1042,6 +1061,11 @@ func (f *fn) evStart(ef *events.Func, given []Assert, args []term) {
 
 // evRun executes eg from entry to a fixed point, then once more to report.
 func (f *fn) evRun(eg *evGraph, entry *state) {
+	clear(eg.addrMeta)
+	clear(eg.fieldOf)
+	clear(eg.selects)
+	clear(eg.mapLoads)
+	clear(eg.asserts)
 	type edge struct{ from, to int }
 	outs := map[edge]*state{}
 	n := len(eg.fn.Blocks)
@@ -1313,10 +1337,13 @@ func (f *fn) evBlock(eg *evGraph, b *events.Block) []*state {
 		}
 	}
 
+	if f.st == nil || f.st.dead() || f.panicked {
+		return nil
+	}
 	var out []*state
 	isPkgInit := eg.fn.Kind == events.FuncInit && eg.fn.Name == "init"
 	for ei, ev := range b.Events {
-		if f.st == nil || f.st.dead() || f.panicked {
+		if f.st == nil || f.panicked || f.st.knownDead() {
 			return nil
 		}
 		if isPkgInit && f.checker.inExtern(ev.Pos) {
@@ -1328,19 +1355,35 @@ func (f *fn) evBlock(eg *evGraph, b *events.Block) []*state {
 		case events.Ghost:
 			if ev.Ghost != nil && !ev.Ghost.IsLoop {
 				f.evGhost(ev.Ghost)
+				if f.st.dead() {
+					return nil
+				}
 			}
 		case events.If:
+			if f.st.dead() {
+				return nil
+			}
 			out = f.evIf(bs, ev)
 		case events.Jump:
 			out = []*state{f.st}
 		case events.Return:
+			if f.st.dead() {
+				return nil
+			}
 			f.evReturn(bs, ev)
 			return nil
 		case events.Panic:
+			if f.st.dead() {
+				return nil
+			}
 			f.evPanic(bs, ev)
 			return nil
 		default:
+			mp := f.mayPanicCount
 			f.evStep(bs, ei, ev)
+			if f.st != nil && (f.mayPanicCount != mp || ev.Kind == events.Call || ev.Kind == events.Assert) && f.st.dead() {
+				return nil
+			}
 		}
 	}
 
@@ -1561,7 +1604,7 @@ func (f *fn) evInline(anon *events.Func, args []term, pos token.Pos) []term {
 	}
 	ag := f.evGraph(anon)
 	fr := &frame{eg: ag, evLit: anon, sig: anon.Sig}
-	f.frames = append(f.frames, fr)
+	f.frames = append(slices.Clone(f.frames), fr)
 	f.st.defers = append(f.st.defers, nil)
 
 	if anon.Sig != nil {

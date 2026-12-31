@@ -46,6 +46,89 @@ func (f *fn) evSetTuple(bs *evBlockState, id events.ValID, vals []term) {
 	}
 }
 
+func (f *fn) evTupleOf(bs *evBlockState, id events.ValID) []term {
+	if tup, ok := bs.tuples[id]; ok {
+		return tup
+	}
+	if tvs := bs.eg.tupleVars[id]; len(tvs) > 0 {
+		out := make([]term, len(tvs))
+		for i, tv := range tvs {
+			out[i] = f.st.env[tv]
+		}
+		return out
+	}
+	return nil
+}
+
+func replaceTetherTerm(ths []tether, old, cur term) []tether {
+	if len(ths) == 0 || old == "" || old == cur {
+		return ths
+	}
+	out := make([]tether, len(ths))
+	for i, th := range ths {
+		th.owner = replaceInTerm(th.owner, old, cur)
+		th.tok.args = replaceJoined(th.tok.args, old, cur)
+		out[i] = th
+	}
+	return out
+}
+
+func (f *fn) evSetAddrMeta(bs *evBlockState, id events.ValID, m evAddrMeta) {
+	if id == 0 {
+		return
+	}
+	bs.eg.addrMeta[id] = m
+	if ov := bs.eg.ownerVar[id]; ov != nil && m.owner != "" {
+		f.st.env[ov] = m.owner
+	}
+	if iv := bs.eg.idxVar[id]; iv != nil && m.idxTerm != "" {
+		f.st.env[iv] = m.idxTerm
+	}
+}
+
+func (f *fn) evAddrMetaOf(bs *evBlockState, id events.ValID) (evAddrMeta, bool) {
+	if bs == nil || id == 0 {
+		return evAddrMeta{}, false
+	}
+	m, ok := bs.eg.addrMeta[id]
+	if !ok {
+		return evAddrMeta{}, false
+	}
+	if m.kind == evAddrLocalSlot {
+		if tv := bs.eg.slotVar[id]; tv != nil {
+			if av := f.addrs[tv]; av != nil {
+				if cur := f.st.env[av]; cur != "" {
+					m.owner = cur
+				}
+			}
+		}
+	}
+	if ov := bs.eg.ownerVar[id]; ov != nil {
+		if cur := f.st.env[ov]; cur != "" && cur != m.owner {
+			old := m.owner
+			m.owner = cur
+			if old != "" && (len(m.tethers) > 0 || len(m.addrTethers) > 0) {
+				m.tethers = replaceTetherTerm(m.tethers, old, cur)
+				m.addrTethers = replaceTetherTerm(m.addrTethers, old, cur)
+			}
+		}
+	}
+	if iv := bs.eg.idxVar[id]; iv != nil {
+		if cur := f.st.env[iv]; cur != "" {
+			m.idxTerm = cur
+		}
+	}
+	return m, true
+}
+
+func (f *fn) evFieldOf(bs *evBlockState, id events.ValID) (evAddrMeta, bool) {
+	if bs == nil || id == 0 {
+		return evAddrMeta{}, false
+	}
+	m, ok := bs.eg.fieldOf[id]
+	return m, ok
+}
+
 // evValTerm returns the abstract term for ValID id in the current block/state.
 func (f *fn) evValTerm(bs *evBlockState, id events.ValID) term {
 	return f.evValTermIn(bs, f.st, id)
@@ -169,10 +252,10 @@ func (f *fn) evValLabel(bs *evBlockState, id events.ValID) string {
 	if id == 0 {
 		return "this value"
 	}
-	if m, ok := bs.fieldOf[id]; ok && m.label != "" {
+	if m, ok := f.evFieldOf(bs, id); ok && m.label != "" {
 		return m.label
 	}
-	if m, ok := bs.addrMeta[id]; ok && m.label != "" {
+	if m, ok := f.evAddrMetaOf(bs, id); ok && m.label != "" {
 		return m.label
 	}
 	v := bs.eg.fn.ValOf(id)
@@ -195,10 +278,22 @@ func (f *fn) evValLabel(bs *evBlockState, id events.ValID) string {
 			return s
 		}
 	}
-	if v.Name != "" {
+	if v.Name != "" && !(v.Kind == events.ValLocal && isSSATempName(v.Name)) {
 		return v.Name
 	}
 	return "this value"
+}
+
+func isSSATempName(s string) bool {
+	if len(s) < 2 || s[0] != 't' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *fn) evValType(bs *evBlockState, id events.ValID) types.Type {
@@ -364,29 +459,29 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 			// Skip entry-block parameter slots and named results (already initialized in evStart).
 			if _, isParam := bs.eg.paramSlot[ev.Result]; isParam {
 				addrTerm := f.evSlotAddrTerm(bs, ev.Result, tv)
-				bs.addrMeta[ev.Result] = evAddrMeta{
+				f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 					kind:      evAddrLocalSlot,
 					owner:     addrTerm,
 					structKey: typeKey(tv.Type()),
-				}
+				})
 				return
 			}
 			if bs.eg.isNamedRes[ev.Result] {
 				addrTerm := f.evSlotAddrTerm(bs, ev.Result, tv)
-				bs.addrMeta[ev.Result] = evAddrMeta{
+				f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 					kind:      evAddrLocalSlot,
 					owner:     addrTerm,
 					structKey: typeKey(tv.Type()),
-				}
+				})
 				return
 			}
 			if _, isRet := bs.eg.retSlots[ev.Result]; isRet {
 				addrTerm := f.evSlotAddrTerm(bs, ev.Result, tv)
-				bs.addrMeta[ev.Result] = evAddrMeta{
+				f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 					kind:      evAddrLocalSlot,
 					owner:     addrTerm,
 					structKey: typeKey(tv.Type()),
-				}
+				})
 				return
 			}
 			// Determine whether var is initialized immediately (`x := expr` or `x := T{...}`).
@@ -429,14 +524,14 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 			if len(f.varInvariants[tv]) > 0 {
 				invKind, invName = "invariant", tv.Name()
 			}
-			bs.addrMeta[ev.Result] = evAddrMeta{
+			f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 				kind:      evAddrLocalSlot,
 				owner:     addrTerm,
 				label:     tv.Name(),
 				structKey: typeKey(tv.Type()),
 				invKind:   invKind,
 				invName:   invName,
-			}
+			})
 			if st, ok := under(tv.Type()).(*types.Struct); ok && needAddrDecl {
 				if !hasInitStore {
 					f.zeroConstFields(tv.Type(), st, addrTerm, pos)
@@ -480,11 +575,11 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 		} else if bs.eg.synthSlots[ev.Result] {
 			id := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
 			f.learn(ne(id, "nil"))
-			bs.addrMeta[ev.Result] = evAddrMeta{
+			f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 				kind:  evAddrSynthetic,
 				owner: id,
 				label: ev.Source,
-			}
+			})
 			if sv := bs.eg.synthVar[ev.Result]; sv != nil && elemTy != nil {
 				f.st.env[sv] = f.zeroTypeValue(elemTy, pos, 0, ev.Source)
 			}
@@ -530,7 +625,7 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 		// annotated anonymous struct field (e.g. `s := &T{mu: struct{...}{m: fresh}}`),
 		// inherit the field's special struct key and owner term so confined/const/invariant
 		// rules on its fields fire during initialization.
-		if targetMeta, ok := evCompLitTargetFieldMeta(bs, ev.Result); ok {
+		if targetMeta, ok := f.evCompLitTargetFieldMeta(bs, ev.Result); ok {
 			if targetMeta.structKey != "" && f.special[targetMeta.structKey] {
 				tk = targetMeta.structKey
 				if targetMeta.owner != "" && targetMeta.field != nil {
@@ -541,20 +636,18 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 				}
 			}
 		}
-		bs.addrMeta[ev.Result] = evAddrMeta{
+		f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 			kind:      evAddrCompLit,
 			owner:     compOwner,
 			label:     compLabel,
 			structKey: tk,
 			isCompLit: true,
-		}
-		bs.compInit[ev.Result] = map[int]bool{}
+		})
 		if elemTy != nil {
 			f.made(elemTy, id, pos)
 			if st, ok := under(elemTy).(*types.Struct); ok {
 				// Record which fields have direct or nested FlagInit stores.
-				inited := f.evInitCompStruct(bs, ev.Result, tk, elemTy, st, id, pos)
-				bs.compInit[ev.Result] = inited
+				f.evInitCompStruct(bs, ev.Result, tk, elemTy, st, id, pos)
 				if !bs.eg.compHasInit[ev.Result] {
 					f.learnPureDefs(elemTy, id, pos)
 					f.checkStructInvariants(tk, id, pos, f.checker.str(elemTy))
@@ -584,13 +677,13 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 		if ev.Sub == events.AllocSliceLit {
 			namedSliceTy = evSliceLitTargetType(bs.eg, ev.Result)
 		}
-		bs.addrMeta[ev.Result] = evAddrMeta{
+		f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 			kind:      evAddrCompLit,
 			owner:     id,
 			label:     ev.Source,
 			isCompLit: true,
 			sliceLitT: namedSliceTy,
-		}
+		})
 		if elemTy != nil {
 			if arr, ok := under(elemTy).(*types.Array); ok {
 				n := constTerm(constant.MakeInt64(arr.Len()))
@@ -700,11 +793,11 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 	case events.AllocSynthetic:
 		id := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
 		f.learn(ne(id, "nil"))
-		bs.addrMeta[ev.Result] = evAddrMeta{
+		f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 			kind:  evAddrSynthetic,
 			owner: id,
 			label: ev.Source,
-		}
+		})
 		f.evSetVal(bs, ev.Result, id)
 	}
 }
@@ -837,7 +930,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 	baseID := ev.OpByRole(events.RoleBase)
 	baseTerm := f.evValTerm(bs, baseID)
 	baseType := f.evValType(bs, baseID)
-	baseMeta, hasBaseMeta := bs.addrMeta[baseID]
+	baseMeta, hasBaseMeta := f.evAddrMetaOf(bs, baseID)
 
 	switch ev.Sub {
 	case events.AddrLocal:
@@ -939,13 +1032,18 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 			}
 		}
 
+		onlyLoadStore := evAddrOnlyLoadOrStore(bs.eg.fn, bs.eg.uses, ev.Result)
 		resTerm := ""
 		if owner != "" && ev.Field != nil && !evIsNillableType(ev.Field.Type()) {
 			resTerm = owner + "." + ev.Field.Name()
-			f.learn(ne(resTerm, "nil"))
+			if !onlyLoadStore {
+				f.learn(ne(resTerm, "nil"))
+			}
 		} else {
 			resTerm = f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
-			f.learn(ne(resTerm, "nil"))
+			if !onlyLoadStore {
+				f.learn(ne(resTerm, "nil"))
+			}
 		}
 		ownerLabel := ""
 		if baseSlotVar != nil {
@@ -1029,7 +1127,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				f.report(pos, "a pointer to %s could break the %s on %s", fieldLabel, invKind, invName)
 			}
 		}
-		bs.addrMeta[ev.Result] = evAddrMeta{
+		f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 			kind:        evAddrField,
 			baseVal:     baseID,
 			owner:       owner,
@@ -1046,7 +1144,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 			invName:     invName,
 			invDepth:    invDepth,
 			ownedElem:   ownedElem,
-		}
+		})
 		f.evSetVal(bs, ev.Result, resTerm)
 
 	case events.AddrIndex:
@@ -1123,7 +1221,9 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 		}
 
 		resTerm := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
-		f.learn(ne(resTerm, "nil"))
+		if !evAddrOnlyLoadOrStore(bs.eg.fn, bs.eg.uses, ev.Result) {
+			f.learn(ne(resTerm, "nil"))
+		}
 		var tethers []tether
 		if baseTerm != "" && !hasBaseMeta {
 			tethers = append(tethers, f.st.tethersOf(baseTerm)...)
@@ -1175,7 +1275,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				f.report(pos, "a pointer to %s could break the %s on %s", idxLabel, invKind, invName)
 			}
 		}
-		bs.addrMeta[ev.Result] = evAddrMeta{
+		f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
 			kind:        evAddrIndex,
 			baseVal:     baseID,
 			owner:       baseTerm,
@@ -1192,7 +1292,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 			invDepth:    invDepth,
 			sliceLitT:   baseMeta.sliceLitT,
 			ownedElem:   ownedElem,
-		}
+		})
 		f.evSetVal(bs, ev.Result, resTerm)
 
 	case events.AddrSlice:
@@ -1452,8 +1552,9 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 				if mapTy := f.evValType(bs, mapID); mapTy != nil {
 					f.giveMapInvariants(typeKey(mapTy), keyTerm, valT, []Atom{eq(okT, "true")}, pos)
 				}
-				bs.mapLoads[ev.Result] = evMapMeta{
+				bs.eg.mapLoads[ev.Result] = evMapMeta{
 					mapVal:  mapID,
+					keyVal:  keyID,
 					mapTerm: mapTerm,
 					mapKey:  typeKey(f.evValType(bs, mapID)),
 					keyTerm: keyTerm,
@@ -1487,7 +1588,7 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 
 	// LoadMem
 	addrID := ev.OpByRole(events.RoleAddr)
-	meta, hasMeta := bs.addrMeta[addrID]
+	meta, hasMeta := f.evAddrMetaOf(bs, addrID)
 	addrTerm := f.evValTerm(bs, addrID)
 
 	// Case 1: local variable or freevar slot.
@@ -1554,7 +1655,7 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 			var idxAnc *evAddrMeta
 			cur := meta.baseVal
 			for depth := 0; depth < 8 && cur != 0; depth++ {
-				pm, ok := bs.addrMeta[cur]
+				pm, ok := f.evAddrMetaOf(bs, cur)
 				if !ok || pm.isCompLit {
 					break
 				}
@@ -1643,7 +1744,7 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 				valTerm = f.evFresh(bs.eg.fn, ev.Result, 0, label)
 			}
 		}
-		bs.fieldOf[ev.Result] = meta
+		bs.eg.fieldOf[ev.Result] = meta
 		f.recordKind(valTerm, resType)
 		f.learnTypeBounds(valTerm, resType)
 		f.learnPureDefs(resType, valTerm, pos)
@@ -1823,7 +1924,7 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 	valID := ev.OpByRole(events.RoleValue)
 	valTerm := f.evValTerm(bs, valID)
 	valType := f.evValType(bs, valID)
-	meta, hasMeta := bs.addrMeta[addrID]
+	meta, hasMeta := f.evAddrMetaOf(bs, addrID)
 	addrTerm := f.evValTerm(bs, addrID)
 
 	// Skip entry-block parameter-to-slot copy store.
@@ -1913,7 +2014,7 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 				f.learn(eq(meta.owner+"."+meta.field.Name(), valTerm))
 			}
 			if compID := bs.eg.lastInitStore[evLoc{bs.blk.Index, ei}]; compID != 0 {
-				if cm, ok := bs.addrMeta[compID]; ok {
+				if cm, ok := f.evAddrMetaOf(bs, compID); ok {
 					if ct := f.evValType(bs, compID); ct != nil {
 						if p, ok := under(ct).(*types.Pointer); ok {
 							ct = p.Elem()
@@ -2045,7 +2146,7 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 				f.propagateFresh(meta.owner, valTerm)
 			}
 			meta.owner = valTerm
-			bs.addrMeta[addrID] = meta
+			f.evSetAddrMeta(bs, addrID, meta)
 		}
 		return
 	}
@@ -2149,7 +2250,7 @@ func (f *fn) evAssert(bs *evBlockState, ev events.Event) {
 		f.learnTypeBounds(valT, ev.Type)
 		f.learnPureDefs(ev.Type, valT, pos)
 		f.evSetTuple(bs, ev.Result, []term{valT, okT})
-		bs.asserts[ev.Result] = evAssertMeta{
+		bs.eg.asserts[ev.Result] = evAssertMeta{
 			baseVal:  baseID,
 			baseTerm: baseTerm,
 			toType:   ev.Type,
@@ -2390,7 +2491,6 @@ func (f *fn) evClosure(bs *evBlockState, ev events.Event) {
 	id := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
 	f.learn(ne(id, "nil"))
 	if ev.Func != nil {
-		bs.closures[ev.Result] = ev.Func
 		switch ev.Func.Kind {
 		case events.FuncDeclared, events.FuncInstance:
 			fn := evCallFunc(ev)
@@ -2443,7 +2543,7 @@ func (f *fn) evClosure(bs *evBlockState, ev events.Event) {
 						}
 					}
 					// Check lock field method value (`s.mu.Lock` / `s.mu.Unlock`).
-					if meta, ok := bs.addrMeta[recvID]; ok && meta.fieldKey != "" && len(f.defsOf(meta.fieldKey)) > 0 {
+					if meta, ok := f.evAddrMetaOf(bs, recvID); ok && meta.fieldKey != "" && len(f.defsOf(meta.fieldKey)) > 0 {
 						var ct *Contract
 						if target != nil {
 							ct = f.checker.contract(target)
@@ -2855,15 +2955,19 @@ func (f *fn) evExtract(bs *evBlockState, ev events.Event) {
 	if tup, ok := bs.tuples[baseID]; ok && ev.FieldIndex >= 0 && ev.FieldIndex < len(tup) {
 		t := tup[ev.FieldIndex]
 		f.evSetVal(bs, ev.Result, t)
-		if sm, ok := bs.selects[baseID]; ok && ev.FieldIndex == 0 {
+		if sm, ok := bs.eg.selects[baseID]; ok && ev.FieldIndex == 0 {
 			sm.idxVal = ev.Result
-			bs.selects[baseID] = sm
+			bs.eg.selects[baseID] = sm
 		}
 		return
 	}
 	if tvs := bs.eg.tupleVars[baseID]; ev.FieldIndex >= 0 && ev.FieldIndex < len(tvs) {
 		if t := f.st.env[tvs[ev.FieldIndex]]; t != "" {
 			f.evSetVal(bs, ev.Result, t)
+			if sm, ok := bs.eg.selects[baseID]; ok && ev.FieldIndex == 0 {
+				sm.idxVal = ev.Result
+				bs.eg.selects[baseID] = sm
+			}
 			return
 		}
 	}
@@ -3019,7 +3123,7 @@ func (f *fn) evSelect(bs *evBlockState, ev events.Event) {
 		}
 	}
 	f.evSetTuple(bs, ev.Result, tup)
-	bs.selects[ev.Result] = sm
+	bs.eg.selects[ev.Result] = sm
 }
 
 func (f *fn) evRange(bs *evBlockState, ev events.Event) {
@@ -3099,25 +3203,29 @@ func (f *fn) evIf(bs *evBlockState, ev events.Event) []*state {
 			idxValTerm, idx, okIdx = a.B, n, true
 		}
 		if okIdx {
-			for selID, sm := range bs.selects {
+			for selID, sm := range bs.eg.selects {
 				if sm.idxVal != 0 && f.evValTerm(bs, sm.idxVal) == idxValTerm && int(idx) >= 0 && int(idx) < len(sm.cases) {
 					sc := sm.cases[idx]
 					if sc.Dir == events.SelectRecv {
 						saved := f.st
 						f.st = yes
-						f.learnContextDone(sm.chans[idx])
+						chT := sm.chans[idx]
+						if t := f.evValTerm(bs, sc.Chan); t != "" {
+							chT = t
+						}
+						f.learnContextDone(chT)
 						recvIdx := 2
 						for k := 0; k < int(idx); k++ {
 							if sm.cases[k].Dir == events.SelectRecv {
 								recvIdx++
 							}
 						}
-						if tup := bs.tuples[selID]; recvIdx < len(tup) {
+						if tup := f.evTupleOf(bs, selID); recvIdx < len(tup) {
 							if chTy := f.evValType(bs, sc.Chan); chTy != nil {
 								if !f.evChanNeverClosed(bs, sc.Chan, chTy) && evTupleElemUsed(bs.eg, selID, recvIdx) {
 									f.madeZero(elemOf(chTy), sc.Pos)
 								}
-								f.receive(chTy, sm.chans[idx], tup[recvIdx], tup[1], sc.Pos)
+								f.receive(chTy, chT, tup[recvIdx], tup[1], sc.Pos)
 							}
 						}
 						f.st = saved
@@ -3129,32 +3237,35 @@ func (f *fn) evIf(bs *evBlockState, ev events.Event) []*state {
 
 	// If this branch tests a map-lookup `ok` or type-assert `ok`, learn invariants on `yes`.
 	if yes != nil && !yes.dead() {
-		ct := f.evValTerm(bs, condID)
-		if ct != "" {
-			for _, ml := range bs.mapLoads {
-				if tup := bs.tuples[ev.OpByRole(events.RoleCond)]; len(tup) == 0 {
-					// Check if condID extracted #1 of this map load.
-					if cv := bs.eg.fn.ValOf(condID); cv != nil && cv.Kind == events.ValLocal && cv.DefBlock == bs.blk.Index {
-						cdef := bs.blk.Events[cv.DefEvent]
-						if cdef.Kind == events.Extract && cdef.FieldIndex == 1 {
-							if m, ok := bs.mapLoads[cdef.OpByRole(events.RoleBase)]; ok && m.mapKey != "" {
-								saved := f.st
-								f.st = yes
-								f.giveMapInvariants(m.mapKey, m.keyTerm, m.valTerm, nil, ev.Pos)
-								f.st = saved
-								break
-							}
-							if as, ok := bs.asserts[cdef.OpByRole(events.RoleBase)]; ok && as.baseTerm != "" {
-								saved := f.st
-								f.st = yes
-								f.learn(ne(as.baseTerm, "nil"))
-								f.st = saved
-								break
-							}
-						}
+		if cv := bs.eg.fn.ValOf(condID); cv != nil && cv.Kind == events.ValLocal && cv.DefBlock >= 0 {
+			cdef := bs.eg.fn.Blocks[cv.DefBlock].Events[cv.DefEvent]
+			if cdef.Kind == events.Extract && cdef.FieldIndex == 1 {
+				baseID := cdef.OpByRole(events.RoleBase)
+				if m, ok := bs.eg.mapLoads[baseID]; ok && m.mapKey != "" {
+					keyT := m.keyTerm
+					if t := f.evValTerm(bs, m.keyVal); t != "" {
+						keyT = t
+					}
+					valT := m.valTerm
+					if tup := f.evTupleOf(bs, baseID); len(tup) > 0 && tup[0] != "" {
+						valT = tup[0]
+					}
+					saved := f.st
+					f.st = yes
+					f.giveMapInvariants(m.mapKey, keyT, valT, nil, ev.Pos)
+					f.st = saved
+				} else if as, ok := bs.eg.asserts[baseID]; ok {
+					bt := as.baseTerm
+					if t := f.evValTerm(bs, as.baseVal); t != "" {
+						bt = t
+					}
+					if bt != "" {
+						saved := f.st
+						f.st = yes
+						f.learn(ne(bt, "nil"))
+						f.st = saved
 					}
 				}
-				_ = ml
 			}
 		}
 	}
@@ -3213,7 +3324,7 @@ func (f *fn) evChanNeverClosed(bs *evBlockState, chID events.ValID, chTy types.T
 				if tv := bs.eg.slotVar[slot]; tv != nil && f.neverClosed[tv] {
 					return true
 				}
-				if meta, ok := bs.addrMeta[slot]; ok && meta.field != nil && f.neverClosed[meta.field] {
+				if meta, ok := f.evAddrMetaOf(bs, slot); ok && meta.field != nil && f.neverClosed[meta.field] {
 					return true
 				}
 				if av := bs.eg.fn.ValOf(slot); av != nil {
@@ -3507,14 +3618,14 @@ func evUsedOnlyAsCallOrFnArg(eg *evGraph, id events.ValID) bool {
 	return true
 }
 
-func evCompLitTargetFieldMeta(bs *evBlockState, compID events.ValID) (evAddrMeta, bool) {
+func (f *fn) evCompLitTargetFieldMeta(bs *evBlockState, compID events.ValID) (evAddrMeta, bool) {
 	for _, u := range bs.eg.uses[compID] {
 		uev := bs.eg.fn.Blocks[u.blk].Events[u.idx]
 		if uev.Kind == events.Load && uev.Sub == events.LoadMem && uev.Flags&events.FlagWhole != 0 && uev.OpByRole(events.RoleAddr) == compID {
 			for _, su := range bs.eg.uses[uev.Result] {
 				sev := bs.eg.fn.Blocks[su.blk].Events[su.idx]
 				if sev.Kind == events.Store && sev.Sub == events.StoreMem && sev.Flags&events.FlagInit != 0 && sev.OpByRole(events.RoleValue) == uev.Result {
-					if m, ok := bs.addrMeta[sev.OpByRole(events.RoleAddr)]; ok && m.kind == evAddrField {
+					if m, ok := f.evAddrMetaOf(bs, sev.OpByRole(events.RoleAddr)); ok && m.kind == evAddrField {
 						return m, true
 					}
 				}
@@ -3562,7 +3673,7 @@ func evIsNillableType(t types.Type) bool {
 func (f *fn) evCheckAncestorAccess(bs *evBlockState, id events.ValID, pos token.Pos, write bool) {
 	cur := id
 	for depth := 0; depth < 8 && cur != 0; depth++ {
-		m, ok := bs.addrMeta[cur]
+		m, ok := f.evAddrMetaOf(bs, cur)
 		if !ok || m.isCompLit {
 			return
 		}
@@ -3591,7 +3702,7 @@ func (f *fn) evCheckAncestorAccess(bs *evBlockState, id events.ValID, pos token.
 		}
 		if m.kind == evAddrIndex {
 			if m.owner != "" {
-				if _, hasGuarded := evGuardedArrayAncestor(bs, m.baseVal); !hasGuarded {
+				if _, hasGuarded := f.evGuardedArrayAncestor(bs, m.baseVal); !hasGuarded {
 					f.evCheckTetherAccess(m.label, m.owner, pos, write)
 				}
 			}
@@ -3611,7 +3722,7 @@ func (f *fn) evRootCleanLocalVar(bs *evBlockState, id events.ValID) *types.Var {
 			}
 			return nil
 		}
-		m, ok := bs.addrMeta[cur]
+		m, ok := f.evAddrMetaOf(bs, cur)
 		if !ok || m.isCompLit {
 			return nil
 		}
@@ -3624,10 +3735,10 @@ func (f *fn) evRootCleanLocalVar(bs *evBlockState, id events.ValID) *types.Var {
 	return nil
 }
 
-func evGuardedArrayAncestor(bs *evBlockState, id events.ValID) (evAddrMeta, bool) {
+func (f *fn) evGuardedArrayAncestor(bs *evBlockState, id events.ValID) (evAddrMeta, bool) {
 	cur := id
 	for depth := 0; depth < 6 && cur != 0; depth++ {
-		m, ok := bs.addrMeta[cur]
+		m, ok := f.evAddrMetaOf(bs, cur)
 		if !ok || m.isCompLit {
 			return evAddrMeta{}, false
 		}

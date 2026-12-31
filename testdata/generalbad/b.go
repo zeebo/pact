@@ -4057,3 +4057,77 @@ func badGuardTokNilInit() {
 	h := &badGuardTokHolder{} // want "building this puts something inside mu, which needs BadGuardTok"
 	_ = h
 }
+
+// ---- audit5 regression tests (cross-block metadata, defer-lit frame, lit-addr) ----
+
+type badAudit5Stats struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		n     int
+		dirty bool
+		//pact:confined
+		items []int
+	}
+}
+
+func (s *badAudit5Stats) badSplitWriteNoLock(a, b bool) {
+	s.mu.dirty = a || b // want "writing s.mu.dirty needs Own"
+}
+
+func (s *badAudit5Stats) badSplitConfinedStore(ext []int, a, b bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ok bool
+	s.mu.items, ok = ext, a && b // want "storing ext into confined field s.mu.items"
+	_ = ok
+}
+
+//pact:owned
+type badAudit5Owned struct{ ok bool }
+
+type badAudit5Node struct {
+	//pact:guards Own(st)
+	mu sync.Mutex
+	//pact:const
+	st   *badAudit5Owned
+	flag bool
+}
+
+//pact:requires Own(st)
+func badSplitCompLitTwoLocks(st *badAudit5Owned, a, b bool) (*badAudit5Node, *badAudit5Node) {
+	return &badAudit5Node{st: st, flag: a && b}, &badAudit5Node{st: st, flag: a || b} // want "building this puts something inside mu, which needs Own"
+}
+
+type badAudit5Pos struct {
+	//pact:invariant v > 0
+	v int
+	w int
+}
+
+func badAudit5NoSSATempName(v int) badAudit5Pos {
+	return badAudit5Pos{w: v} // want "invariant on badAudit5Pos.v requires 0 < ….v, which isn't proven here"
+}
+
+//pact:nopanic
+func badAudit5AddrInLit(v int) int {
+	d := 1
+	var p *int
+	func() { p = &d }()
+	*p = 0
+	return v / d // want "badAudit5AddrInLit is nopanic, but dividing by d may panic"
+}
+
+func (s *badAudit5Stats) badAudit5DeferLit(t *badAudit5Stats) {
+	defer func() {
+		_ = recover()
+	}()
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.mu.n++
+	}()
+	s.mu.n++ // want "reading s.mu.n needs read Own"
+	t.mu.n++ // want "reading t.mu.n needs read Own"
+}
+
