@@ -325,6 +325,7 @@ type checker struct {
 	sideElemInvariants   map[string]bool
 	sideZeroUnsafeElem   map[string]bool
 	sideMapInvariants    map[string]bool
+	sideRules            map[string]bool
 	distrust             map[string]bool
 	workspace            string
 	reading              string // the side package being read, or ""
@@ -406,7 +407,7 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 		consts: map[string]bool{}, assumedConsts: map[string]bool{}, confined: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
 		side: map[string]*types.Package{}, sidePaths: map[string]bool{},
 		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideConfined: map[string]bool{}, sideOwned: map[string]bool{},
-		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{},
+		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{}, sideRules: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
 		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, inferredNever: map[*types.Func]neverFact{}, inferredShallow: map[*types.Func]shallowEscapeFact{}, neverClosed: map[*types.Var]bool{},
@@ -885,6 +886,16 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 					changed = true
 				}
 			}
+			for _, a := range td.Def {
+				if addAssertPkgs(a) {
+					changed = true
+				}
+			}
+			for _, a := range td.If {
+				if addAssertPkgs(a) {
+					changed = true
+				}
+			}
 		}
 		for k, d := range c.defs {
 			if c.sideDefs[k] || !keyInReach(d.Field, reach, 2) {
@@ -945,7 +956,7 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 			}
 		}
 		for _, r := range *c.rules {
-			if !ruleInReach(r) {
+			if c.sideRules[ruleKey(r)] || !ruleInReach(r) {
 				continue
 			}
 			if addAssertPkgs(r.Then) {
@@ -1127,7 +1138,7 @@ func (c *checker) export() {
 		return false
 	}
 	for _, r := range *c.rules {
-		if !fromSide(strings.TrimPrefix(r.Then.Token, readPrefix)) && ruleInReach(r) {
+		if !c.sideRules[ruleKey(r)] && !fromSide(strings.TrimPrefix(r.Then.Token, readPrefix)) && ruleInReach(r) {
 			e.Rules = append(e.Rules, r)
 		}
 	}
@@ -1239,6 +1250,9 @@ func (c *checker) isPure(fn *types.Func) bool {
 }
 
 func (c *checker) addRule(r Rule) {
+	if c.reading != "" {
+		c.sideRules[ruleKey(r)] = true
+	}
 	if !slices.ContainsFunc(*c.rules, func(o Rule) bool { return ruleEqual(o, r) }) {
 		*c.rules = append(*c.rules, r)
 	}
@@ -2349,6 +2363,20 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 			kind, text = k, rest
 		}
 		head, def, hasDef := strings.Cut(text, " = ")
+		var condText string
+		var hasCond bool
+		if hasDef {
+			if _, _, dup := splitKeyword(head, "if", true); dup {
+				c.errorf(d.pos, "a token can't have both = and if")
+				continue
+			}
+			if _, _, dup := splitKeyword(def, "if", true); dup {
+				c.errorf(d.pos, "a token can't have both = and if")
+				continue
+			}
+		} else if h, cond, ok := splitKeyword(text, "if", true); ok {
+			head, condText, hasCond = h, cond, true
+		}
 		name, params, ok := strings.Cut(head, "(")
 		e, err := parser.ParseExpr("func(" + params)
 		if !ok || err != nil || !token.IsIdentifier(name) {
@@ -2381,7 +2409,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 		if c.tokens[td.Key] != nil {
 			c.errorf(d.pos, "%s is declared twice", name)
 		}
-		if kind == Abstract && (hasDef || len(td.Params) == 0) {
+		if kind == Abstract && (hasDef || hasCond || len(td.Params) == 0) {
 			c.errorf(d.pos, "an abstract token needs a parameter, and gets its definition from a field")
 		}
 		c.tokens[td.Key] = td
@@ -2414,6 +2442,37 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 				}
 				if !bad {
 					td.Def = as
+				}
+			}
+		} else if hasCond {
+			in := sigLookup(sig, "p", "")
+			defs[td] = func() {
+				k := &compiler{c: c, pos: d.pos, lookup: func(n string) (symbol, error) {
+					if m, ok, err := in(n); err != nil {
+						return symbol{}, err
+					} else if ok {
+						return m.sym, nil
+					}
+					return noNames(n)
+				}}
+				as, err := k.asserts(condText)
+				if err != nil {
+					c.errorf(d.pos, "%s: %v", name, err)
+					return
+				}
+				bad := false
+				for _, a := range as {
+					if len(a.Or) > 0 {
+						c.errorf(d.pos, "a token's if condition can't offer a choice")
+						bad = true
+					}
+					if a.Token != "" && c.kind(a.Token) != Fact {
+						c.errorf(d.pos, "a token's if condition can only mention facts and comparisons")
+						bad = true
+					}
+				}
+				if !bad {
+					td.If = as
 				}
 			}
 		}
@@ -3337,12 +3396,26 @@ func (c *checker) rule(d directive, last bool) (Rule, error) {
 			}
 		}
 		if !owned {
+			for _, a := range as {
+				if a.Token != "" {
+					base := strings.TrimPrefix(a.Token, readPrefix)
+					if stripDots(base, 1) == c.pkg.Path() {
+						owned = true
+						break
+					}
+				}
+			}
+		}
+		if !owned {
 			return r, fmt.Errorf("a comparison rule must conclude about a type declared in this package")
 		}
 	}
 	for _, a := range as {
-		if len(a.Or) > 0 || a.Token != "" && c.kind(a.Token) != Fact {
-			return r, fmt.Errorf("a rule can only start from facts and comparisons")
+		if len(a.Or) > 0 {
+			return r, fmt.Errorf("a rule premise can't offer a choice")
+		}
+		if a.Token != "" && c.abstract(a.Token) {
+			return r, fmt.Errorf("a rule can't start from the abstract token %s", c.show(a))
 		}
 	}
 	return r, nil
@@ -4128,6 +4201,7 @@ func (c *checker) packageVars(d *ast.GenDecl) {
 				f.st = newState()
 				if isStruct {
 					t := f.fresh(id.Pos(), addrIndex, "&"+v.Name())
+					f.recordKind(t, types.NewPointer(v.Type()))
 					f.learn(ne(t, "nil"))
 					f.zeroConstFields(v.Type(), st, t, id.Pos())
 					f.made(v.Type(), t, id.Pos())

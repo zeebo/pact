@@ -148,7 +148,8 @@ type Log struct{}
 //pact:fact Durable(l *Log, n int)
 //pact:rule Durable(l, n) && m <= n gives Durable(l, m)
 //pact:rule Durable(l, n) gives Turn(n) // want "can't give the affine token"
-//pact:rule Turn(n) gives Durable(l, n) // want "only start from facts"
+//pact:rule Inside(m) gives Durable(l, n) // want "can't start from the abstract token"
+//pact:rule Durable(l, n) || Durable(l, m) gives Durable(l, n) // want "premise can't offer a choice"
 
 //pact:assume provides Durable(l, n) if err == nil
 func (l *Log) Sync(n int) (err error) { return nil }
@@ -3999,4 +4000,60 @@ func (g *badManualGuarded) BadWriteUnderRLock() {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	g.count++ // want "writing g.count needs Own.g."
+}
+
+// ---- token `if` negative tests ----
+
+//pact:token abstract BadAbsIf(x any) if x != nil // want "an abstract token needs a parameter"
+
+//pact:token affine BadSubPerm(x int)
+//pact:token linear BadBothDefIf(x int) = BadSubPerm(x) if x > 0 // want "can't have both = and if"
+//pact:token linear BadOrIf(x int) if x == 1 || x == 2 // want "can't offer a choice"
+//pact:token linear BadAffIf(x int) if BadSubPerm(x) // want "only mention facts and comparisons"
+
+//pact:token linear BadTokIfR(r *int) if r != nil
+
+func badAssumeTokIfNil(r *int) {
+	//pact:assume BadTokIfR(r) // want "BadTokIfR.r. requires r != nil, which isn't proven here"
+	//pact:use BadTokIfR(r)
+}
+
+//pact:assume provides BadTokIfR(r)
+func badAssumeProvidesTokIfNil(r *int) {
+} // want "BadTokIfR.r. requires r != nil, which isn't proven here"
+
+//pact:token affine BadTokIfPos(s *badTokIfPosS) if s.n > 0
+//pact:on new provides BadTokIfPos(v)
+type badTokIfPosS struct {
+	//pact:const
+	n int
+}
+
+func badOnNewTokIf() {
+	var s badTokIfPosS // want "BadTokIfPos.&s. requires 0 < &s.n, which isn't proven here"
+	_ = &s
+}
+
+//pact:token affine BadTurnFrom(p *int)
+//pact:token affine BadTurnTo(p *int) if p != nil
+//pact:rule BadTurnFrom(p) becomes BadTurnTo(p)
+
+//pact:requires BadTurnFrom(p)
+func badTurnIntoTokIf(p *int) {
+	//pact:turn BadTurnFrom(p) into BadTurnTo(p) // want "BadTurnTo.p. requires p != nil, which isn't proven here"
+	//pact:use BadTurnTo(p)
+}
+
+//pact:token affine BadGuardTok(p *int) if p != nil
+
+type badGuardTokHolder struct {
+	//pact:guards BadGuardTok(p)
+	mu sync.Mutex
+	//pact:const
+	p *int
+}
+
+func badGuardTokNilInit() {
+	h := &badGuardTokHolder{} // want "building this puts something inside mu, which needs BadGuardTok"
+	_ = h
 }

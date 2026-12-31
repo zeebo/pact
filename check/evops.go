@@ -112,16 +112,19 @@ func (f *fn) evValTermIn(bs *evBlockState, st *state, id events.ValID) term {
 
 func (f *fn) evSlotAddrTerm(bs *evBlockState, id events.ValID, tv *types.Var) term {
 	if t, ok := bs.terms[id]; ok && t != "" {
+		f.recordKind(t, types.NewPointer(tv.Type()))
 		f.learn(ne(t, "nil"))
 		return t
 	}
 	if t := f.addrOf(tv); t != "" {
+		f.recordKind(t, types.NewPointer(tv.Type()))
 		f.learn(ne(t, "nil"))
 		bs.terms[id] = t
 		return t
 	}
 	t := fmt.Sprintf("%s&%d%s", idOpen, tv.Pos(), idClose)
 	f.names[t] = "&" + tv.Name()
+	f.recordKind(t, types.NewPointer(tv.Type()))
 	f.learn(ne(t, "nil"))
 	bs.terms[id] = t
 	return t
@@ -129,11 +132,13 @@ func (f *fn) evSlotAddrTerm(bs *evBlockState, id events.ValID, tv *types.Var) te
 
 func (f *fn) evGlobalAddrTerm(tv *types.Var) term {
 	if t := f.addrOf(tv); t != "" {
+		f.recordKind(t, types.NewPointer(tv.Type()))
 		f.learn(ne(t, "nil"))
 		return t
 	}
 	t := fmt.Sprintf("%s&%d%s", idOpen, tv.Pos(), idClose)
 	f.names[t] = "&" + tv.Name()
+	f.recordKind(t, types.NewPointer(tv.Type()))
 	f.learn(ne(t, "nil"))
 	return t
 }
@@ -414,6 +419,7 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 			if needAddrDecl {
 				addrTerm = f.fresh(tv.Pos(), addrIndex, "&"+tv.Name())
 				f.st.env[f.addrs[tv]] = addrTerm
+				f.recordKind(addrTerm, types.NewPointer(tv.Type()))
 				f.learn(ne(addrTerm, "nil"))
 				bs.terms[ev.Result] = addrTerm
 			} else {

@@ -3775,3 +3775,195 @@ func goodAssumeConstInitAndUse(b *goodAssumeConstBox) {
 	goodAssumeConstMark(b.id)
 	goodAssumeConstUse(b)
 }
+
+// ---- token `if` conditions and affine/linear `rule` premises ----
+
+//pact:token linear tokIfReading(r *tokIfR) if r != nil
+type tokIfR struct {
+	buf []byte
+	pos int
+	err error
+}
+
+//pact:assume provides tokIfReading(r)
+func (r *tokIfR) Init(buf []byte) {
+	*r = tokIfR{buf: buf}
+}
+
+func (r *tokIfR) Remaining() int { return len(r.buf) - r.pos }
+
+//pact:borrows tokIfReading(r)
+func (r *tokIfR) Invalidate(err error) {
+	if r.err == nil {
+		*r = tokIfR{err: err}
+	}
+}
+
+//pact:nopanic
+//pact:requires tokIfReading(r)
+func (r *tokIfR) Done() error {
+	if r.Remaining() != 0 {
+		r.Invalidate(nil)
+	}
+	//pact:use tokIfReading(r)
+	return r.err
+}
+
+//pact:provides tokIfReading(r) if err == nil
+func openTokIfR(ok bool) (r *tokIfR, err error) {
+	if !ok {
+		return nil, errors.New("fail")
+	}
+	r = &tokIfR{}
+	r.Init(nil)
+	return r, nil
+}
+
+func useCondTokIfR(ok bool) error {
+	r, err := openTokIfR(ok)
+	if err != nil {
+		return err
+	}
+	// r != nil is known from conditional tokIfReading(r) once err == nil.
+	_ = r.Remaining()
+	return r.Done()
+}
+
+//pact:token affine tokIfWriting(w *tokIfW) if w != nil
+//pact:on new provides tokIfWriting(v)
+type tokIfW struct {
+	buf []byte
+}
+
+func (w *tokIfW) Len() int { return len(w.buf) }
+
+//pact:nopanic
+//pact:borrows read tokIfWriting(w)
+func useReadTokIfWriting(w *tokIfW) int {
+	return w.Len()
+}
+
+type tokIfHeldKey struct {
+	a *int
+	b *int
+}
+
+//pact:token linear tokIfHeld(h tokIfHeldKey) if h.a != nil && h.b != nil
+
+func makeTokIfHeld(a, b *int) (h tokIfHeldKey, ok bool) {
+	if a == nil || b == nil {
+		return h, false
+	}
+	h = tokIfHeldKey{a: a, b: b}
+	//pact:assume tokIfHeld(h)
+	//pact:use tokIfHeld(h)
+	return h, true
+}
+
+//pact:nopanic
+//pact:requires tokIfHeld(h)
+func unlockTokIfHeld(h tokIfHeldKey) int {
+	v := *h.a + *h.b
+	//pact:use tokIfHeld(h)
+	return v
+}
+
+//pact:fact tokIfPosFact(n int)
+//pact:token affine tokIfWithFact(n int) if tokIfPosFact(n)
+
+//pact:requires tokIfPosFact(n)
+func needTokIfPosFact(n int) {}
+
+//pact:requires tokIfWithFact(n)
+func useTokIfWithFact(n int) {
+	needTokIfPosFact(n)
+	//pact:use tokIfWithFact(n)
+}
+
+//pact:token affine tokIfFrom(p *int)
+//pact:token affine tokIfTo(p *int) if p != nil
+//pact:rule tokIfFrom(p) becomes tokIfTo(p)
+
+//pact:requires tokIfFrom(p)
+func turnIntoTokIf(p *int) {
+	if p == nil {
+		return
+	}
+	//pact:turn tokIfFrom(p) into tokIfTo(p)
+	//pact:assert p != nil
+	//pact:use tokIfTo(p)
+}
+
+//pact:token linear tokRuleReading(r *tokRuleR)
+//pact:rule (r *tokRuleR) tokRuleReading(r) gives r != nil
+//pact:fact tokRuleValid(r *tokRuleR)
+//pact:rule (r *tokRuleR) tokRuleReading(r) gives tokRuleValid(r)
+type tokRuleR struct {
+	n int
+}
+
+func (r *tokRuleR) Count() int { return r.n }
+
+//pact:nopanic
+//pact:requires tokRuleReading(r)
+func (r *tokRuleR) Finish() int {
+	n := r.Count()
+	//pact:assert tokRuleValid(r)
+	//pact:use tokRuleReading(r)
+	return n + r.n
+}
+
+//pact:token affine tokRuleAffine(r *tokRuleR)
+//pact:rule (r *tokRuleR) tokRuleAffine(r) gives r != nil
+//pact:rule (r *tokRuleR) tokRuleAffine(r) gives tokRuleValid(r)
+
+//pact:nopanic
+//pact:borrows read tokRuleAffine(r)
+func readShareTokRule(r *tokRuleR) int {
+	//pact:assert tokRuleValid(r)
+	return r.Count()
+}
+
+//pact:token affine tokRuleForeign(b *dep.DepMutBox)
+//pact:rule (b *dep.DepMutBox) tokRuleForeign(b) gives b != nil
+
+//pact:nopanic
+//pact:requires tokRuleForeign(b)
+func useTokRuleForeign(b *dep.DepMutBox) {
+	b.Inc()
+	//pact:use tokRuleForeign(b)
+}
+
+//pact:nopanic
+//pact:requires dep.DepReading(r)
+func useCrossPkgDepReading(r *dep.DepReader) error {
+	_ = r.Remaining()
+	return r.Done()
+}
+
+//pact:nopanic
+//pact:borrows read dep.DepWriting(w)
+func useCrossPkgDepWriting(w *dep.DepWriter) int {
+	return w.Len()
+}
+
+//pact:nopanic
+//pact:requires dep.DepHasVal(n)
+func useCrossPkgDepHasVal(n int) int {
+	return 100 / n
+}
+
+type tokIfReaderIface interface {
+	//pact:borrows tokIfReading(r)
+	ReadFrom(r *tokIfR) int
+}
+
+type tokIfReaderImpl struct{}
+
+//pact:borrows tokIfReading(r)
+//pact:requires r != nil
+func (tokIfReaderImpl) ReadFrom(r *tokIfR) int { return r.Remaining() }
+
+func checkTokIfRefines() tokIfReaderIface {
+	return tokIfReaderImpl{}
+}

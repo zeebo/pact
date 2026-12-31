@@ -344,3 +344,54 @@ func DepReadOnlySlice(p []byte) int { return len(p) }
 type DepMutBox struct{ n int }
 
 func (b *DepMutBox) Inc() { b.n++ }
+
+// ---- Cross-package token `if` and affine/linear rules ----
+
+//pact:token linear DepReading(r *DepReader) if r != nil
+type DepReader struct {
+	buf []byte
+	pos int
+	err error
+}
+
+//pact:assume provides DepReading(r)
+func (r *DepReader) Init(buf []byte) {
+	*r = DepReader{buf: buf}
+}
+
+func (r *DepReader) Remaining() int { return len(r.buf) - r.pos }
+
+//pact:borrows DepReading(r)
+func (r *DepReader) Fail(err error) {
+	if r.err == nil {
+		r.err = err
+	}
+}
+
+//pact:nopanic
+//pact:requires DepReading(r)
+func (r *DepReader) Done() error {
+	if r.Remaining() != 0 {
+		r.Fail(nil)
+	}
+	//pact:use DepReading(r)
+	return r.err
+}
+
+//pact:token affine DepWriting(w *DepWriter)
+//pact:rule (w *DepWriter) DepWriting(w) gives w != nil
+//pact:on new provides DepWriting(v)
+type DepWriter struct {
+	buf []byte
+}
+
+func (w *DepWriter) Len() int { return len(w.buf) }
+
+//pact:fact DepHasVal(n int) if n > 0
+
+//pact:assume provides DepHasVal(n)
+func DepMarkPos(n int) {
+	if n <= 0 {
+		panic("non-positive")
+	}
+}

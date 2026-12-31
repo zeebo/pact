@@ -40,6 +40,8 @@ import (
 //
 //pact:token linear Locked(m any)
 //pact:token linear RLocked(m any)
+//pact:rule (m any) Locked(m) gives m != nil
+//pact:rule (m any) RLocked(m) gives m != nil
 
 //pact:assume nopanic
 //pact:assume provides Locked(m) && Inside(m)

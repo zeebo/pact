@@ -1020,9 +1020,11 @@ func (f *fn) evStart(ef *events.Func, given []Assert, args []term) {
 			delete(eg.site, alt)
 			if a.Or[0].Token != "" {
 				f.st.toks[mkTok(a.Or[0].Token, a.Or[0].Args)] = when(eq(alt, "true"))
+				f.propagateToken(a.Or[0], []Atom{eq(alt, "true")}, ef.Pos, 1)
 			}
 			if a.Or[1].Token != "" {
 				f.st.toks[mkTok(a.Or[1].Token, a.Or[1].Args)] = when(eq(alt, "false"))
+				f.propagateToken(a.Or[1], []Atom{eq(alt, "false")}, ef.Pos, 1)
 			}
 		}
 	}

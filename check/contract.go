@@ -82,6 +82,7 @@ type TokenDecl struct {
 	Loose  []bool   // the parameter has interface type, so accept anything
 	Masks  []uint8
 	Def    []Assert // for a predicate, what it stands for, over ‹p0›, ‹p1›...
+	If     []Assert // facts and comparisons checked on creation and given whenever held, over ‹p0›, ‹p1›...
 }
 
 // An Assert is a token, a comparison, or a choice between asserts. Its terms
@@ -213,7 +214,8 @@ func tokenDeclEqual(a, b TokenDecl) bool {
 		slices.Equal(a.Params, b.Params) &&
 		slices.Equal(a.Loose, b.Loose) &&
 		slices.Equal(a.Masks, b.Masks) &&
-		slices.EqualFunc(a.Def, b.Def, assertEqual)
+		slices.EqualFunc(a.Def, b.Def, assertEqual) &&
+		slices.EqualFunc(a.If, b.If, assertEqual)
 }
 
 func defEqual(a, b Def) bool {
@@ -226,6 +228,31 @@ func typeOpEqual(a, b TypeOp) bool {
 
 func ruleEqual(a, b Rule) bool {
 	return a.Becomes == b.Becomes && slices.Equal(a.Vars, b.Vars) && assertEqual(a.Then, b.Then) && slices.EqualFunc(a.If, b.If, assertEqual)
+}
+
+func ruleKey(r Rule) string {
+	var b strings.Builder
+	if r.Becomes {
+		b.WriteString("B|")
+	} else {
+		b.WriteString("G|")
+	}
+	for _, v := range r.Vars {
+		b.WriteString(v[0])
+		b.WriteByte(':')
+		b.WriteString(v[1])
+		b.WriteByte(',')
+	}
+	b.WriteString("|[")
+	for i, a := range r.If {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeAssertKey(&b, a)
+	}
+	b.WriteString("]|")
+	writeAssertKey(&b, r.Then)
+	return b.String()
 }
 
 func invariantEqual(a, b Invariant) bool {
@@ -1949,6 +1976,99 @@ func (c *checker) refines(impl, spec *Contract) string {
 		if st.dead() {
 			return st
 		}
+		var addImplied func(st *state, a Assert, depth int) bool
+		addImplied = func(st *state, a Assert, depth int) bool {
+			changed := false
+			if len(a.Cmp) == 1 {
+				if !st.entails(a.Cmp[0]) {
+					st.learn(a.Cmp[0])
+					changed = true
+				}
+				return changed
+			}
+			if a.Token == "" || c.abstract(a.Token) {
+				return false
+			}
+			if c.kind(a.Token) == Fact {
+				t := mkTok(a.Token, a.Args)
+				if _, have := st.find(t); !have {
+					st.toks[t] = hold{}
+					changed = true
+				}
+			}
+			if depth >= 4 {
+				return changed
+			}
+			td := c.tokens[strings.TrimPrefix(a.Token, readPrefix)]
+			if td != nil && len(td.If) > 0 {
+				var b binding
+				for i, arg := range a.Args {
+					b = append(b, [2]string{ph("p", i), arg})
+				}
+				for _, x := range td.If {
+					if addImplied(st, b.assert(x), depth+1) {
+						changed = true
+					}
+				}
+			}
+			for _, r := range *c.rules {
+				if r.Becomes || len(r.If) != 1 || r.If[0].Token == "" || !ruleTokMatches(r.If[0].Token, a.Token) {
+					continue
+				}
+				if len(r.Then.Cmp) != 1 && (r.Then.Token == "" || c.kind(r.Then.Token) != Fact) {
+					continue
+				}
+				if len(r.If[0].Args) != len(a.Args) {
+					continue
+				}
+				var sub binding
+				matched := true
+				varPos := map[string]int{}
+				for i, p := range r.If[0].Args {
+					if strings.HasPrefix(p, patVar) {
+						if prevIdx, seen := varPos[p]; seen {
+							if a.Args[prevIdx] != a.Args[i] {
+								matched = false
+								break
+							}
+						} else {
+							sub = append(sub, [2]string{p, a.Args[i]})
+							varPos[p] = i
+						}
+					} else if p != a.Args[i] {
+						matched = false
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+				for _, vt := range r.Vars {
+					if vt[1] == "" {
+						continue
+					}
+					idx, ok := varPos[vt[0]]
+					if !ok || td == nil || idx >= len(td.Params) || td.Loose[idx] || td.Params[idx] != vt[1] {
+						matched = false
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+				then := sub.assert(r.Then)
+				if len(then.Cmp) == 1 && !strings.Contains(then.Cmp[0].A+then.Cmp[0].B, patVar) {
+					if addImplied(st, then, depth+1) {
+						changed = true
+					}
+				} else if then.Token != "" && !strings.Contains(strings.Join(then.Args, ""), patVar) {
+					if addImplied(st, then, depth+1) {
+						changed = true
+					}
+				}
+			}
+			return changed
+		}
 		for {
 			changed := false
 			for _, cl := range clauses {
@@ -1966,17 +2086,8 @@ func (c *checker) refines(impl, spec *Contract) string {
 					continue
 				}
 				for _, a := range cl.A {
-					if len(a.Cmp) == 1 {
-						if !st.entails(a.Cmp[0]) {
-							st.learn(a.Cmp[0])
-							changed = true
-						}
-					} else if a.Token != "" && c.kind(a.Token) == Fact && !c.abstract(a.Token) {
-						t := mkTok(a.Token, a.Args)
-						if _, have := st.find(t); !have {
-							st.toks[t] = hold{}
-							changed = true
-						}
+					if addImplied(st, a, 0) {
+						changed = true
 					}
 				}
 			}

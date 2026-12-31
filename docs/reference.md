@@ -187,6 +187,39 @@ func joyride(car string) {
 `=`. See [`fold`](#fold-unfold). A fact can only stand for facts and
 comparisons, and an affine token can't stand for a linear token.
 
+**An `if` condition** can follow a `fact`, `token affine`, or `token linear`
+(instead of `=`):
+
+```go
+//pact:token linear Reading(r *Reader) if r != nil
+
+type Reader struct {
+	buf []byte
+	pos int
+}
+
+//pact:assume provides Reading(r)
+func (r *Reader) Init(buf []byte) {
+	*r = Reader{buf: buf}
+}
+
+func (r *Reader) Remaining() int { return len(r.buf) - r.pos }
+
+//pact:requires Reading(r)
+func (r *Reader) Done() int {
+	n := r.Remaining()
+	//pact:use Reading(r)
+	return n
+}
+```
+
+The condition may mention facts and comparisons over the parameters. Pact
+checks it whenever the token is minted in Go code (`assume`, `assume provides`
+on a function with a body, `on new`, or `turn`), and automatically learns it
+whenever the token (or a `read` share of it) is held. Because comparisons are
+learned into the path state, they also feed into nil-deref checks and `nopanic`
+inference.
+
 **`abstract`** — has no meaning until a field gives it one with
 [`where`](#where). It lets one contract, such as that of `Lock`, mean something
 different for every lock.
@@ -233,9 +266,13 @@ func (l *Library) Use() {
 
 `//pact:rule (x T, ...) A && B gives C`
 
-C follows from A and B. A and B are facts or comparisons. C is a fact, a `read`
-permit, or a comparison (for a typed binder whose type is declared in this
-package). Pact uses the rule on its own whenever it needs C.
+C follows from A and B. A and B are tokens (facts, `affine`, `linear`, or `read`
+shares, but not `abstract` tokens) or comparisons. C is a fact, a `read` token,
+or a comparison (either over a typed binder whose type is declared in this
+package, or starting from a token declared in this package). A `read` share of
+an `affine` token also satisfies a premise for the full token. Pact uses the
+rule whenever it needs C, and eagerly learns single-token comparison conclusions
+whenever the token is held.
 
 ```go
 //pact:fact Applied(n int)

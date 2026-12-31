@@ -577,6 +577,10 @@ func (f *fn) clearTok(a Assert) {
 }
 
 func (f *fn) give(a Assert, cond []Atom, pos token.Pos) {
+	f.giveProp(a, cond, pos, 0)
+}
+
+func (f *fn) giveProp(a Assert, cond []Atom, pos token.Pos, depth int) {
 	var open []Atom
 	for _, c := range cond {
 		if f.st.entails(c.not()) {
@@ -612,6 +616,105 @@ func (f *fn) give(a Assert, cond []Atom, pos token.Pos) {
 		return
 	}
 	f.add(mkTok(a.Token, a.Args), h, pos)
+	if h.unknown || depth >= 4 {
+		return
+	}
+	f.propagateToken(a, open, pos, depth+1)
+}
+
+func (f *fn) propagateToken(a Assert, open []Atom, pos token.Pos, depth int) {
+	if a.Token == "" {
+		return
+	}
+	base := strings.TrimPrefix(a.Token, readPrefix)
+	if td := f.tokens[base]; td != nil && len(td.If) > 0 {
+		var b binding
+		for i, t := range a.Args {
+			b = append(b, [2]string{ph("p", i), t})
+		}
+		for _, x := range td.If {
+			f.giveProp(b.assert(x), open, pos, depth)
+		}
+	}
+	for _, r := range *f.rules {
+		if r.Becomes || r.Then.Token != "" || len(r.Then.Cmp) != 1 {
+			continue
+		}
+		if len(r.If) != 1 || r.If[0].Token == "" || !ruleTokMatches(r.If[0].Token, a.Token) {
+			continue
+		}
+		for _, sub := range f.unifyAll(r.If[0].Args, a.Args, nil) {
+			if !f.ruleVarsMatch(r, sub, false) {
+				continue
+			}
+			then := sub.assert(r.Then)
+			if len(then.Cmp) == 1 && !strings.Contains(then.Cmp[0].A+then.Cmp[0].B, patVar) {
+				f.giveProp(then, open, pos, depth)
+			}
+		}
+	}
+}
+
+func (f *fn) tokenHasImpliedCmp(tokName string) bool {
+	if tokName == "" {
+		return false
+	}
+	base := strings.TrimPrefix(tokName, readPrefix)
+	if td := f.tokens[base]; td != nil && len(td.If) > 0 {
+		return true
+	}
+	for _, r := range *f.rules {
+		if r.Becomes || r.Then.Token != "" || len(r.Then.Cmp) != 1 {
+			continue
+		}
+		if len(r.If) == 1 && r.If[0].Token != "" && ruleTokMatches(r.If[0].Token, tokName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fn) checkTokenIf(a Assert, pos token.Pos) {
+	if a.Token == "" {
+		return
+	}
+	base := strings.TrimPrefix(a.Token, readPrefix)
+	td := f.tokens[base]
+	if td == nil || len(td.If) == 0 {
+		return
+	}
+	var b binding
+	for i, t := range a.Args {
+		b = append(b, [2]string{ph("p", i), t})
+	}
+	who := f.str(a) + " requires"
+	for _, x := range td.If {
+		f.take(b.assert(x), pos, who)
+	}
+}
+
+func (f *fn) checkTokenIfCond(a Assert, cond []Atom, pos token.Pos) {
+	if a.Token == "" {
+		return
+	}
+	base := strings.TrimPrefix(a.Token, readPrefix)
+	td := f.tokens[base]
+	if td == nil || len(td.If) == 0 {
+		return
+	}
+	if len(cond) == 0 {
+		f.checkTokenIf(a, pos)
+		return
+	}
+	saved := f.st
+	f.st = saved.clone()
+	for _, c := range cond {
+		f.learn(c)
+	}
+	if !f.st.dead() {
+		f.checkTokenIf(a, pos)
+	}
+	f.st = saved
 }
 
 // learn records a fact about values, and anything it implies.
@@ -917,8 +1020,33 @@ func (f *fn) unifyAll(pat, args []term, sub binding) []binding {
 	return subs
 }
 
+func ruleTokMatches(want, have string) bool {
+	if want == have {
+		return true
+	}
+	return strings.TrimPrefix(want, readPrefix) == strings.TrimPrefix(have, readPrefix)
+}
+
+func (f *fn) hasRuleTok(name string, args []term) bool {
+	if u, ok := f.st.find(mkTok(name, args)); ok && f.st.toks[u].certain() {
+		return true
+	}
+	var alt string
+	if full, isRead := strings.CutPrefix(name, readPrefix); isRead {
+		alt = full
+	} else if f.kind(name) != Fact {
+		alt = readPrefix + name
+	}
+	if alt != "" {
+		if u, ok := f.st.find(mkTok(alt, args)); ok && f.st.toks[u].certain() {
+			return true
+		}
+	}
+	return false
+}
+
 // hyps proves the premises of a rule, tokens before comparisons, trying each
-// held fact for variables that aren't settled yet.
+// held token for variables that aren't settled yet.
 func (f *fn) hyps(r Rule, as []Assert, sub binding, depth int, seen []tok) bool {
 	for i, a := range as {
 		if a.Token == "" {
@@ -927,11 +1055,10 @@ func (f *fn) hyps(r Rule, as []Assert, sub binding, depth int, seen []tok) bool 
 		rest := append(slices.Clone(as[:i]), as[i+1:]...)
 		b := sub.assert(a)
 		if !strings.Contains(strings.Join(b.Args, ""), patVar) {
-			u, ok := f.st.find(mkTok(b.Token, b.Args))
-			return (ok && f.st.toks[u].certain() || f.deriveRec(b, depth+1, seen)) && f.hyps(r, rest, sub, depth, seen)
+			return (f.hasRuleTok(b.Token, b.Args) || f.deriveRec(b, depth+1, seen)) && f.hyps(r, rest, sub, depth, seen)
 		}
 		for _, t := range sortedKeys(f.st.toks, func(t tok) string { return t.name + t.args }) {
-			if t.name != a.Token || !f.st.toks[t].certain() {
+			if !ruleTokMatches(a.Token, t.name) || !f.st.toks[t].certain() {
 				continue
 			}
 			for _, s2 := range f.unifyAll(b.Args, t.terms(), sub) {
@@ -983,7 +1110,7 @@ func (f *fn) groundDerived(tk string) []tok {
 			rest := append(slices.Clone(as[:i]), as[i+1:]...)
 			b := sub.assert(a)
 			for _, t := range sortedKeys(f.st.toks, func(t tok) string { return t.name + t.args }) {
-				if t.name != a.Token || !f.st.toks[t].certain() {
+				if !ruleTokMatches(a.Token, t.name) || !f.st.toks[t].certain() {
 					continue
 				}
 				for _, s2 := range f.unifyAll(b.Args, t.terms(), sub) {
@@ -1029,6 +1156,7 @@ func (f *fn) become(from, to Assert, pos token.Pos) {
 		for _, sub := range f.unifyAll(r.If[0].Args, from.Args, nil) {
 			if len(f.unifyAll(r.Then.Args, to.Args, sub)) > 0 {
 				if _, ok := f.take(from, pos, "this needs"); ok {
+					f.checkTokenIf(to, pos)
 					f.give(to, nil, pos)
 				}
 				return
@@ -1515,6 +1643,7 @@ func (f *fn) settle(todo []Clause, b binding, pos token.Pos, splits *int) {
 	}
 	for _, a := range as {
 		if cl.Assumed {
+			f.checkTokenIf(a, pos)
 			if a.Token != "" && f.kind(a.Token) != Fact {
 				if t, ok := f.st.find(mkTok(a.Token, a.Args)); ok {
 					delete(f.st.toks, t)

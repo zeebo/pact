@@ -601,7 +601,7 @@ func (f *fn) fillKey(tk string, st *types.Struct, id term, pos token.Pos, need b
 		for _, d := range f.defsOf(fieldKeyOf(tk, fd)) {
 			for _, a := range d.A {
 				a = a.replace(recvPH, id)
-				if len(a.Args) > 0 && f.st.entails(eq(a.Args[0], "nil")) {
+				if len(a.Args) > 0 && f.st.entails(eq(a.Args[0], "nil")) && !f.tokenHasImpliedCmp(a.Token) {
 					continue
 				}
 				if _, why := f.check(a); why != "" && !need {
@@ -660,6 +660,7 @@ func (f *fn) madeKey(tk string, t types.Type, id term, pos token.Pos) {
 	if op == nil {
 		return
 	}
+	f.learn(ne(id, "nil"))
 	b := binding{{valuePH, id}}
 	for _, cl := range op.Clauses {
 		for _, a := range cl.A {
@@ -671,7 +672,9 @@ func (f *fn) madeKey(tk string, t types.Type, id term, pos token.Pos) {
 	for _, cl := range op.Clauses {
 		for _, a := range cl.A {
 			if a = b.assert(a); cl.Verb == "provides" {
-				f.give(a, b.atoms(cl.If), pos)
+				cond := b.atoms(cl.If)
+				f.checkTokenIfCond(a, cond, pos)
+				f.give(a, cond, pos)
 			}
 		}
 	}
@@ -686,11 +689,14 @@ func (f *fn) madeProvidesKey(tk string, id term, pos token.Pos) {
 	if op == nil {
 		return
 	}
+	f.learn(ne(id, "nil"))
 	b := binding{{valuePH, id}}
 	for _, cl := range op.Clauses {
 		for _, a := range cl.A {
 			if a = b.assert(a); cl.Verb == "provides" {
-				f.give(a, b.atoms(cl.If), pos)
+				cond := b.atoms(cl.If)
+				f.checkTokenIfCond(a, cond, pos)
+				f.give(a, cond, pos)
 			}
 		}
 	}
@@ -1034,6 +1040,7 @@ func (f *fn) directive(d directive) {
 					f.report(d.pos, "assume can't offer a choice")
 					continue
 				}
+				f.checkTokenIf(a, d.pos)
 				f.give(a, nil, d.pos)
 			case "assert":
 				if len(a.Cmp) > 0 {
