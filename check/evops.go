@@ -627,19 +627,19 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 		if elemTy != nil {
 			compLabel = f.checker.str(elemTy)
 		}
-		// If this anonymous-struct composite literal directly initializes an
-		// annotated anonymous struct field (e.g. `s := &T{mu: struct{...}{m: fresh}}`),
-		// inherit the field's special struct key and owner term so confined/const/invariant
-		// rules on its fields fire during initialization.
+		// If this composite literal directly initializes a by-value struct field
+		// of an outer composite literal (e.g. `&Outer{mu: inner{m: fresh}}`),
+		// inherit the field's struct key and owner term so guarded/owned/confined/
+		// invariant/const rules run once under the outer field's owner term.
 		if targetMeta, ok := f.evCompLitTargetFieldMeta(bs, ev.Result); ok {
-			if targetMeta.structKey != "" && f.special[targetMeta.structKey] {
+			if targetMeta.structKey != "" {
 				tk = targetMeta.structKey
-				if targetMeta.owner != "" && targetMeta.field != nil {
-					compOwner = targetMeta.owner + "." + targetMeta.field.Name()
-				}
-				if targetMeta.label != "" {
-					compLabel = targetMeta.label
-				}
+			}
+			if targetMeta.owner != "" && targetMeta.field != nil {
+				compOwner = targetMeta.owner + "." + targetMeta.field.Name()
+			}
+			if targetMeta.label != "" {
+				compLabel = targetMeta.label
 			}
 		}
 		f.evSetAddrMeta(bs, ev.Result, evAddrMeta{
@@ -650,23 +650,23 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 			isCompLit: true,
 		})
 		if elemTy != nil {
-			f.made(elemTy, id, pos)
+			f.madeKey(tk, elemTy, compOwner, pos)
 			if st, ok := under(elemTy).(*types.Struct); ok {
 				// Record which fields have direct or nested FlagInit stores.
-				f.evInitCompStruct(bs, ev.Result, tk, elemTy, st, id, pos)
+				f.evInitCompStruct(bs, ev.Result, tk, elemTy, st, compOwner, pos)
 				if !bs.eg.compHasInit[ev.Result] {
-					f.learnPureDefs(elemTy, id, pos)
-					f.checkStructInvariants(tk, id, pos, f.checker.str(elemTy))
-					f.fillKey(tk, st, id, pos, true)
+					f.learnPureDefs(elemTy, compOwner, pos)
+					f.checkStructInvariants(tk, compOwner, pos, f.checker.str(elemTy))
+					f.fillKey(tk, st, compOwner, pos, true)
 				}
 			} else if arr, ok := under(elemTy).(*types.Array); ok && arr.Len() > 0 {
 				if evArrayLitMissingElems(bs.eg, ev.Result, arr.Len()) {
 					f.madeZero(arr.Elem(), pos)
 					f.checkZeroInvariants(arr.Elem(), pos)
 				}
-				f.learnPureDefs(elemTy, id, pos)
+				f.learnPureDefs(elemTy, compOwner, pos)
 			} else {
-				f.learnPureDefs(elemTy, id, pos)
+				f.learnPureDefs(elemTy, compOwner, pos)
 			}
 		}
 		f.evSetVal(bs, ev.Result, id)
@@ -816,6 +816,7 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 
 func (f *fn) evInitCompStruct(bs *evBlockState, baseID events.ValID, tk string, elemTy types.Type, st *types.Struct, owner term, pos token.Pos) map[int]bool {
 	inited := map[int]bool{}
+	initedByCompLit := map[int]bool{}
 	nestedAddr := map[int]events.ValID{}
 	var hasAnyInit func(id events.ValID) bool
 	hasAnyInit = func(id events.ValID) bool {
@@ -836,11 +837,15 @@ func (f *fn) evInitCompStruct(bs *evBlockState, baseID events.ValID, tk string, 
 		uev := bs.eg.fn.Blocks[u.blk].Events[u.idx]
 		if uev.Kind == events.Addr && uev.Sub == events.AddrField && uev.OpByRole(events.RoleBase) == baseID {
 			directInit := false
+			fromCompLit := false
 			subInit := false
 			for _, su := range bs.eg.uses[uev.Result] {
 				sev := bs.eg.fn.Blocks[su.blk].Events[su.idx]
 				if sev.Kind == events.Store && sev.Flags&events.FlagInit != 0 {
 					directInit = true
+					if evValFromCompLit(bs.eg, sev.OpByRole(events.RoleValue)) {
+						fromCompLit = true
+					}
 				} else if sev.Kind == events.Addr && sev.Sub == events.AddrField && sev.OpByRole(events.RoleBase) == uev.Result {
 					if hasAnyInit(sev.Result) {
 						subInit = true
@@ -849,6 +854,9 @@ func (f *fn) evInitCompStruct(bs *evBlockState, baseID events.ValID, tk string, 
 			}
 			if directInit {
 				inited[uev.FieldIndex] = true
+				if fromCompLit {
+					initedByCompLit[uev.FieldIndex] = true
+				}
 			} else if subInit {
 				inited[uev.FieldIndex] = true
 				nestedAddr[uev.FieldIndex] = uev.Result
@@ -870,11 +878,13 @@ func (f *fn) evInitCompStruct(bs *evBlockState, baseID events.ValID, tk string, 
 			continue
 		}
 		if inited[i] {
-			if subSt, ok := under(fd.Type()).(*types.Struct); ok {
-				subKey := fieldTypeKey(tk, fd)
-				f.madeProvidesKey(subKey, sub, pos)
-				f.fillKey(subKey, subSt, sub, pos, true)
-				f.fillNestedProvidesKey(subKey, subSt, sub, pos)
+			if !initedByCompLit[i] {
+				if subSt, ok := under(fd.Type()).(*types.Struct); ok {
+					subKey := fieldTypeKey(tk, fd)
+					f.madeProvidesKey(subKey, sub, pos)
+					f.fillKey(subKey, subSt, sub, pos, true)
+					f.fillNestedProvidesKey(subKey, subSt, sub, pos)
+				}
 			}
 			continue
 		}
@@ -2110,7 +2120,7 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 							ct = p.Elem()
 						}
 						f.learnPureDefs(ct, cm.owner, pos)
-						if st, ok := under(ct).(*types.Struct); ok && cm.structKey == typeKey(ct) {
+						if st, ok := under(ct).(*types.Struct); ok && cm.structKey != "" && (cm.structKey == typeKey(ct) || typeKey(ct) == "") {
 							for fd := range st.Fields() {
 								fk := fieldKeyOf(cm.structKey, fd)
 								if f.hasFieldCollInvariants(fk) {

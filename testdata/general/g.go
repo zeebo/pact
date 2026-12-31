@@ -4525,3 +4525,71 @@ func okUseMultiFact(has bool, a, b int) int {
 	}
 	return 10 / a
 }
+
+// ---- Nested named //pact:guarded / //pact:owned / invariant by-value struct fields in composite literals ----
+
+//pact:guarded
+type okNestedGuardedInner struct {
+	sync.Mutex
+	//pact:confined
+	m map[string]int
+}
+
+type okNestedGuardedOuter struct {
+	mu okNestedGuardedInner
+}
+
+func okNewNestedGuardedPtr() *okNestedGuardedOuter {
+	return &okNestedGuardedOuter{mu: okNestedGuardedInner{m: make(map[string]int)}}
+}
+
+func okNewNestedGuardedVal() okNestedGuardedOuter {
+	return okNestedGuardedOuter{mu: okNestedGuardedInner{m: make(map[string]int)}}
+}
+
+func okNewNestedGuardedEmpty() *okNestedGuardedOuter {
+	return &okNestedGuardedOuter{mu: okNestedGuardedInner{}}
+}
+
+func okUseNestedGuarded() {
+	o := okNewNestedGuardedPtr()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.mu.m["k"] = 1
+}
+
+//pact:owned
+type okNestedOwnedInner struct {
+	x int
+}
+
+type okNestedOwnedOuter struct {
+	//pact:guards Own(in)
+	mu sync.Mutex
+	in okNestedOwnedInner
+}
+
+func okNewNestedOwned() *okNestedOwnedOuter {
+	return &okNestedOwnedOuter{in: okNestedOwnedInner{x: 1}}
+}
+
+//pact:invariant Lo <= Hi
+type okNestedRange struct {
+	//pact:const
+	Lo int
+	//pact:const
+	Hi int
+}
+
+type okNestedInvOuter struct {
+	r  okNestedRange
+	tl okTxnLocks
+}
+
+//pact:requires okTxnLocked(txn, s1)
+func okNewNestedInvOuter(txn, s1 int) *okNestedInvOuter {
+	return &okNestedInvOuter{
+		r:  okNestedRange{Lo: 1, Hi: 2},
+		tl: okTxnLocks{txn: txn, shards: []int{s1}},
+	}
+}

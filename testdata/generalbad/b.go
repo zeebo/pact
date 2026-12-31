@@ -4594,3 +4594,53 @@ func (s *badConstServer) badWriteConstArrSlice() {
 func badContAloneOnFunc(b int) {
 	//pact:cont b > 0 // want "//pact:cont must immediately follow another //pact: directive"
 }
+
+// ---- Nested named //pact:guarded / invariant by-value struct fields in composite literals ----
+
+//pact:guarded
+type badNestedGuardedInner struct {
+	sync.Mutex
+	//pact:confined
+	m map[string]int
+}
+
+type badNestedGuardedOuter struct {
+	mu badNestedGuardedInner
+}
+
+func badNestedGuardedCopy(existing badNestedGuardedInner) *badNestedGuardedOuter {
+	return &badNestedGuardedOuter{mu: existing} // want "copy its field Mutex, and what that stands for" "copy its confined field m"
+}
+
+func badNestedGuardedAliasedMap(ext map[string]int) *badNestedGuardedOuter {
+	return &badNestedGuardedOuter{mu: badNestedGuardedInner{m: ext}} // want "storing ext into confined field"
+}
+
+func badNestedGuardedMutateAlias() {
+	m := make(map[string]int)
+	_ = &badNestedGuardedOuter{mu: badNestedGuardedInner{m: m}}
+	m["k"] = 1 // want "writing through m needs Own"
+}
+
+func badNestedGuardedUnlockedAfterNew() {
+	o := &badNestedGuardedOuter{mu: badNestedGuardedInner{m: make(map[string]int)}}
+	o.mu.m["k"] = 1 // want "reading o.mu.m needs read Own"
+}
+
+//pact:invariant Lo <= Hi
+type badNestedRange struct {
+	//pact:const
+	Lo int
+	//pact:const
+	Hi int
+}
+
+type badNestedInvOuter struct {
+	r  badNestedRange
+	tl badTxnLocks
+}
+
+func badNestedInvViolations(txn, badSlot int) {
+	_ = &badNestedInvOuter{r: badNestedRange{Lo: 5, Hi: 2}}                   // want "invariant on badNestedRange requires"
+	_ = &badNestedInvOuter{tl: badTxnLocks{txn: txn, shards: []int{badSlot}}} // want "element invariant on shards requires badTxnLocked"
+}
