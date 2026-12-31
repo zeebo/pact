@@ -378,25 +378,45 @@ type directive struct {
 var contractVerbs = []string{"requires", "provides", "borrows", "clears", "reads", "writes", "nopanic", "exits", "noescape", "never", "confined", "fn", "pure"}
 
 func parseDirectives(groups ...*ast.CommentGroup) (ds []directive) {
+	finish := func(d *directive) {
+		if d.assume && d.verb == "assume" {
+			if v, t := cutWord(d.text); slices.Contains(contractVerbs, v) {
+				d.verb, d.text = v, t
+			}
+		}
+	}
 	for _, g := range groups {
 		if g == nil {
 			continue
 		}
+		hasPrev := false
 		for _, c := range g.List {
 			rest, ok := strings.CutPrefix(c.Text, "//pact:")
 			if !ok {
+				hasPrev = false
 				continue
 			}
 			rest = stripLineComment(rest)
 			verb, text := cutWord(rest)
+			if verb == "cont" && hasPrev {
+				prev := &ds[len(ds)-1]
+				if text != "" {
+					if prev.text != "" {
+						prev.text += " " + text
+					} else {
+						prev.text = text
+					}
+				}
+				finish(prev)
+				continue
+			}
 			d := directive{pos: c.Pos(), verb: verb, text: text}
 			if verb == "assume" {
 				d.assume = true
-				if v, t := cutWord(d.text); slices.Contains(contractVerbs, v) {
-					d.verb, d.text = v, t
-				}
 			}
+			finish(&d)
 			ds = append(ds, d)
+			hasPrev = verb != "cont"
 		}
 	}
 	return ds
@@ -600,7 +620,11 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 		for _, g := range file.Comments {
 			for _, d := range parseDirectives(g) {
 				if !c.used[d.pos] {
-					c.errorf(d.pos, "misplaced //pact:%s", d.verb)
+					if d.verb == "cont" {
+						c.errorf(d.pos, "//pact:cont must immediately follow another //pact: directive")
+					} else {
+						c.errorf(d.pos, "misplaced //pact:%s", d.verb)
+					}
 				}
 			}
 		}

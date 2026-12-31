@@ -1143,6 +1143,8 @@ func (f *fn) directive(d directive) {
 				}
 			}
 		}
+	case "cont":
+		f.report(d.pos, "//pact:cont must immediately follow another //pact: directive")
 	default:
 		f.report(d.pos, "unknown directive //pact:%s in a function body", d.verb)
 	}

@@ -1,7 +1,9 @@
 # Reference
 
 Every directive is a comment that starts with `//pact:`, with no space after the
-slashes. New to pact? Read the [guide](guide.md) first.
+slashes. A long directive can be split across adjacent lines in the same comment
+group with `//pact:cont ...`, which appends its text to the preceding directive
+(and stays hidden from `go doc`). New to pact? Read the [guide](guide.md) first.
 
 - [Summary](#summary)
 - [How to write things](#how-to-write-things): tokens, comparisons, names, `read`, `if`, `or`

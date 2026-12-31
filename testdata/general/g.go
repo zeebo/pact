@@ -4493,3 +4493,35 @@ type okConstServer struct {
 
 func (s *okConstServer) okReadConstLeaf() string { return s.mu.cfg.name }
 func (s *okConstServer) okPeekConstStruct() int  { return s.mu.ccfg.peekLimit() }
+
+// ---- Multiline //pact:cont directives ----
+
+//pact:fact okMultiFact(has bool, a int, b int) if
+//pact:cont   a > 0 && // positive a
+//pact:cont   (b > 0 if has)
+
+//pact:assume
+//pact:cont provides okMultiFact(has, a, b)
+func okMintMultiFact(has bool, a, b int) {
+	if a <= 0 {
+		panic("bad a")
+	}
+	if has {
+		if b <= 0 {
+			panic("bad b")
+		}
+		return
+	}
+}
+
+//pact:nopanic
+//pact:requires okMultiFact(has, a, b) &&
+//pact:cont     a > 0
+func okUseMultiFact(has bool, a, b int) int {
+	if has {
+		//pact:assert a > 0 &&
+		//pact:cont   b > 0
+		return 10 / a / b
+	}
+	return 10 / a
+}

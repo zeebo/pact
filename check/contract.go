@@ -1950,6 +1950,8 @@ func (k *compiler) clause(ct *Contract, verb, text string, assume bool, sig *typ
 		ct.Clauses = append(ct.Clauses, Clause{Verb: "confined", Op: op, Param: resIdx, A: as, Assumed: assume, From: from})
 		return nil
 	case "requires", "provides", "borrows", "clears", "reads", "writes":
+	case "cont":
+		return fmt.Errorf("//pact:cont must immediately follow another //pact: directive")
 	default:
 		return fmt.Errorf("unknown directive %q", verb)
 	}

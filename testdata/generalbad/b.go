@@ -4585,3 +4585,12 @@ func (s *badConstServer) badWriteConstArrSlice() {
 	t := s.mu.carr[:] // want "a pointer to the const field s.mu.carr could change it"
 	t[0] = 1
 }
+
+// ---- Multiline //pact:cont misuse ----
+
+//pact:cont a > 0 // want "//pact:cont must immediately follow another //pact: directive"
+
+//pact:cont b > 0 // want "//pact:cont must immediately follow another //pact: directive"
+func badContAloneOnFunc(b int) {
+	//pact:cont b > 0 // want "//pact:cont must immediately follow another //pact: directive"
+}
