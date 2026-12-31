@@ -397,6 +397,9 @@ func (f *fn) checkFieldCollStore(targetDesc, fk string, owner, rhs term, fieldTy
 				}
 			case "makeSlice":
 				if isSlice {
+					for _, e := range fm.elems {
+						f.checkFieldElemInvariants(fk, owner, e, pos, targetDesc)
+					}
 					if rhs == "" || !f.st.entails(eq("len("+rhs+")", zero)) {
 						f.checkFieldZeroElemInvariants(fk, owner, elemTy, pos, targetDesc)
 					}
@@ -423,6 +426,8 @@ func (f *fn) checkFieldCollStore(targetDesc, fk string, owner, rhs term, fieldTy
 				}
 				if !matched {
 					f.report(pos, "storing %s into %s would bypass its element invariant", rhsLabel, targetDesc)
+				} else if isSlice && fm.hasZero {
+					f.checkFieldZeroElemInvariants(fk, owner, elemTy, pos, targetDesc)
 				}
 			default:
 				f.report(pos, "storing %s into %s may bypass its element invariant", rhsLabel, targetDesc)

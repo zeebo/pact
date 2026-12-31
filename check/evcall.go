@@ -328,7 +328,21 @@ func (f *fn) evBuiltin(bs *evBlockState, ev events.Event, argIDs []events.ValID,
 					}
 				}
 			}
-			f.learn(le("len("+args[0]+")", "len("+id+")", 0))
+			if len(argIDs) >= 2 {
+				if elems, ok := evVarArgsElems(bs, argIDs[1]); ok {
+					k := int64(len(elems))
+					if isNilBase {
+						f.learn(eq("len("+id+")", intTerm(k)))
+					} else {
+						f.learn(le("len("+args[0]+")", "len("+id+")", -k))
+						f.learn(le("len("+id+")", "len("+args[0]+")", k))
+					}
+				} else {
+					f.learn(le("len("+args[0]+")", "len("+id+")", 0))
+				}
+			} else {
+				f.learn(le("len("+args[0]+")", "len("+id+")", 0))
+			}
 		}
 		f.learn(le(zero, "len("+id+")", 0))
 		return id
@@ -1934,6 +1948,9 @@ func (f *fn) evConfinedCallPost(fun *types.Func, ct *Contract, b binding, ops, o
 	switch fk {
 	case "slices.Clip", "slices.Grow", "slices.Delete":
 		if len(ops) > 1 && ops[1] != "" {
+			if fk != "slices.Delete" {
+				f.learn(eq("len("+out[0]+")", "len("+ops[1]+")"))
+			}
 			if len(f.st.tethersOf(ops[1])) > 0 {
 				f.propagateTethers(out[0], ops[1])
 			} else if _, ok := f.st.freshOf(ops[1]); ok {

@@ -4644,3 +4644,29 @@ func badNestedInvViolations(txn, badSlot int) {
 	_ = &badNestedInvOuter{r: badNestedRange{Lo: 5, Hi: 2}}                   // want "invariant on badNestedRange requires"
 	_ = &badNestedInvOuter{tl: badTxnLocks{txn: txn, shards: []int{badSlot}}} // want "element invariant on shards requires badTxnLocked"
 }
+
+//pact:requires badTxnLocked(txn, s1)
+func badFreshSliceReslicePastLen(txn, s1, badSlot int) {
+	f1 := make([]int, 0, 4)
+	f1 = append(f1, s1)
+	_ = badTxnLocks{txn: txn, shards: f1[:2]} // want "element invariant on shards requires badTxnLocked"
+
+	f2 := make([]int, 0, 4)
+	f2 = append(f2, s1)
+	_ = badTxnLocks{txn: txn, shards: f2[:cap(f2)]} // want "element invariant on shards requires badTxnLocked"
+
+	f3 := make([]int, 0, 4)
+	f3 = append(f3, s1)
+	_ = badTxnLocks{txn: txn, shards: f3[0:2:3]} // want "element invariant on shards requires badTxnLocked"
+
+	f4 := []int{s1}
+	_ = badTxnLocks{txn: txn, shards: slices.Grow(f4, 4)[:4]} // want "element invariant on shards requires badTxnLocked"
+
+	f5 := []int{s1, s1}
+	f5[1] = badSlot
+	_ = badTxnLocks{txn: txn, shards: f5} // want "element invariant on shards requires badTxnLocked"
+
+	tl := badTxnLocks{txn: txn, shards: []int{s1}}
+	c := slices.Clone(tl.shards)
+	_ = badTxnLocks{txn: txn, shards: c[:cap(c)]} // want "element invariant on shards requires badTxnLocked"
+}

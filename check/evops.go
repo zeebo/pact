@@ -1403,6 +1403,9 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 					for _, th := range f.fieldElemTethers(baseTerm) {
 						f.checkFieldZeroElemInvariants(th.field, th.owner, sl.Elem(), pos, baseLabel)
 					}
+					if fm, _, ok := f.freshCollOf(baseTerm); ok {
+						fm.hasZero = true
+					}
 				}
 			}
 		}
@@ -2254,7 +2257,11 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 			f.checkFieldElemInvariants(th.field, th.owner, valTerm, pos, label)
 		}
 		if fm, _, ok := f.freshCollOf(meta.owner); ok {
-			fm.tainted = true
+			if fm.kind == "sliceLit" || fm.kind == "makeSlice" {
+				fm.elems = append(fm.elems, valTerm)
+			} else {
+				fm.tainted = true
+			}
 		}
 		cleanLocal := f.evRootCleanLocalVar(bs, meta.baseVal)
 		if cleanLocal != nil {

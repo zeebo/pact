@@ -4593,3 +4593,20 @@ func okNewNestedInvOuter(txn, s1 int) *okNestedInvOuter {
 		tl: okTxnLocks{txn: txn, shards: []int{s1}},
 	}
 }
+
+//pact:requires okTxnLocked(txn, s1) && okTxnLocked(txn, s2)
+func okFreshSliceResliceAndRewrite(txn, s1, s2 int) {
+	fresh := make([]int, 0, 4)
+	fresh = append(fresh, s1, s2)
+	tl := okTxnLocks{txn: txn, shards: fresh[:2]}
+	okUseTxnLock(tl.txn, tl.shards[1])
+
+	fresh2 := []int{s1, s2}
+	fresh2[1] = s1
+	tl2 := okTxnLocks{txn: txn, shards: fresh2}
+	okUseTxnLock(tl2.txn, tl2.shards[1])
+
+	fresh3 := []int{s1}
+	tl3 := okTxnLocks{txn: txn, shards: slices.Grow(fresh3, 4)[:1]}
+	okUseTxnLock(tl3.txn, tl3.shards[0])
+}
