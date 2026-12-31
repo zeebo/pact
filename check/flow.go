@@ -345,10 +345,33 @@ func (f *fn) typeOfTermDepth(t term, depth int) types.Type {
 	if typ := f.termTypes[t]; typ != nil {
 		return typ
 	}
-	if strings.HasSuffix(t, "()") {
-		if dot := strings.LastIndex(t, "."); dot > 0 {
-			base := t[:dot]
-			name := t[dot+1 : len(t)-2]
+	if head, _, ok := parseCallTerm(t); ok {
+		if head == "len" {
+			return types.Typ[types.Int]
+		}
+		if fk, isFn := strings.CutPrefix(head, "fn:"); isFn {
+			if dot := strings.LastIndex(fk, "."); dot > 0 {
+				pkgPath, name := fk[:dot], fk[dot+1:]
+				var pkg *types.Package
+				if f.pkg != nil && f.pkg.Path() == pkgPath {
+					pkg = f.pkg
+				} else if f.pkg != nil {
+					for _, imp := range f.pkg.Imports() {
+						if imp.Path() == pkgPath {
+							pkg = imp
+							break
+						}
+					}
+				}
+				if pkg != nil {
+					if fn, ok := pkg.Scope().Lookup(name).(*types.Func); ok && fn.Signature().Results().Len() == 1 {
+						return fn.Signature().Results().At(0).Type()
+					}
+				}
+			}
+			return nil
+		}
+		if base, name, ok2 := splitTopField(head); ok2 {
 			if bt := f.typeOfTermDepth(base, depth+1); bt != nil {
 				if obj, _, _ := types.LookupFieldOrMethod(bt, false, f.pkg, name); obj != nil {
 					if fn, ok := obj.(*types.Func); ok && fn.Signature().Results().Len() == 1 {
@@ -357,9 +380,7 @@ func (f *fn) typeOfTermDepth(t term, depth int) types.Type {
 				}
 			}
 		}
-	} else if dot := strings.LastIndex(t, "."); dot > 0 && !strings.HasSuffix(t, idClose) {
-		base := t[:dot]
-		name := t[dot+1:]
+	} else if base, name, ok := splitTopField(t); ok {
 		if bt := f.typeOfTermDepth(base, depth+1); bt != nil {
 			if obj, _, _ := types.LookupFieldOrMethod(bt, true, f.pkg, name); obj != nil {
 				if v, ok := obj.(*types.Var); ok && v.IsField() {
@@ -457,11 +478,23 @@ func (f *fn) describe(t term) string {
 			return v.Name()
 		}
 	}
-	if s, ok := strings.CutPrefix(t, "len("); ok {
-		return "len(" + f.describe(strings.TrimSuffix(s, ")")) + ")"
+	if head, args, ok := parseCallTerm(t); ok {
+		dargs := make([]string, len(args))
+		for i, a := range args {
+			dargs[i] = f.describe(a)
+		}
+		if head == "len" {
+			return "len(" + strings.Join(dargs, ", ") + ")"
+		}
+		if fk, isFn := strings.CutPrefix(head, "fn:"); isFn {
+			return f.short(fk) + "(" + strings.Join(dargs, ", ") + ")"
+		}
+		if recv, meth, ok2 := splitTopField(head); ok2 {
+			return f.describe(recv) + "." + meth + "(" + strings.Join(dargs, ", ") + ")"
+		}
 	}
-	if i := strings.LastIndex(t, "."); i > strings.LastIndex(t, idClose) && !isConst(t) {
-		return f.describe(t[:i]) + t[i:]
+	if base, field, ok := splitTopField(t); ok {
+		return f.describe(base) + "." + field
 	}
 	if s := f.names[t]; s != "" {
 		return s
@@ -600,17 +633,21 @@ func (f *fn) giveProp(a Assert, cond []Atom, pos token.Pos, depth int) {
 			x := a.Cmp[0]
 			op := fmt.Sprintf("c:%s:%d", x.Op, x.K)
 			base := mkTok(implied, []term{x.A, x.B, op})
-			if cur, ok := f.st.toks[base]; !ok || cur == h {
+			if cur, ok := f.st.toks[base]; !ok || cur.same(h) {
 				f.st.toks[base] = h
 			} else {
 				for i := 1; i <= 4; i++ {
 					k := mkTok(implied, []term{x.A, x.B, op, fmt.Sprintf("c:%d", i)})
-					if cur, ok := f.st.toks[k]; !ok || cur == h {
+					if cur, ok := f.st.toks[k]; !ok || cur.same(h) {
 						f.st.toks[k] = h
 						break
 					}
 				}
 			}
+		}
+		if depth == 0 && len(f.pureCallDefs) > 0 {
+			f.learnPureCallDefsInTerm(a.Cmp[0].A, pos, 1)
+			f.learnPureCallDefsInTerm(a.Cmp[0].B, pos, 1)
 		}
 		return
 	}
@@ -629,13 +666,17 @@ func (f *fn) propagateToken(a Assert, open []Atom, pos token.Pos, depth int) {
 		return
 	}
 	base := strings.TrimPrefix(a.Token, readPrefix)
-	if td := f.tokens[base]; td != nil && len(td.If) > 0 {
+	if td := f.tokens[base]; td != nil && (len(td.If) > 0 || len(td.When) > 0) {
 		var b binding
 		for i, t := range a.Args {
 			b = append(b, [2]string{ph("p", i), t})
 		}
 		for _, x := range td.If {
 			f.giveProp(b.assert(x), open, pos, depth)
+		}
+		for _, w := range td.When {
+			cond := append(slices.Clone(open), b.atoms(w.If)...)
+			f.giveProp(b.assert(w.A), cond, pos, depth)
 		}
 	}
 	for _, r := range *f.rules {
@@ -662,7 +703,7 @@ func (c *checker) tokenHasImpliedCmp(tokName string) bool {
 		return false
 	}
 	base := strings.TrimPrefix(tokName, readPrefix)
-	if td := c.tokens[base]; td != nil && len(td.If) > 0 {
+	if td := c.tokens[base]; td != nil && (len(td.If) > 0 || len(td.When) > 0) {
 		return true
 	}
 	for _, r := range *c.rules {
@@ -682,7 +723,7 @@ func (f *fn) checkTokenIf(a Assert, pos token.Pos) {
 	}
 	base := strings.TrimPrefix(a.Token, readPrefix)
 	td := f.tokens[base]
-	if td == nil || len(td.If) == 0 {
+	if td == nil || (len(td.If) == 0 && len(td.When) == 0) {
 		return
 	}
 	var b binding
@@ -693,6 +734,32 @@ func (f *fn) checkTokenIf(a Assert, pos token.Pos) {
 	for _, x := range td.If {
 		f.take(b.assert(x), pos, who)
 	}
+	for _, w := range td.When {
+		conds := b.atoms(w.If)
+		skip := false
+		for _, c := range conds {
+			if f.entails(c.not()) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		st := f.st
+		f.st = st.clone()
+		for _, c := range conds {
+			f.learn(c)
+		}
+		if !f.st.dead() {
+			var parts []string
+			for _, c := range conds {
+				parts = append(parts, showAtom(c, f.describe))
+			}
+			f.take(b.assert(w.A), pos, f.str(a)+" (when "+strings.Join(parts, " && ")+") requires")
+		}
+		f.st = st
+	}
 }
 
 func (f *fn) checkTokenIfCond(a Assert, cond []Atom, pos token.Pos) {
@@ -701,7 +768,7 @@ func (f *fn) checkTokenIfCond(a Assert, cond []Atom, pos token.Pos) {
 	}
 	base := strings.TrimPrefix(a.Token, readPrefix)
 	td := f.tokens[base]
-	if td == nil || len(td.If) == 0 {
+	if td == nil || (len(td.If) == 0 && len(td.When) == 0) {
 		return
 	}
 	if len(cond) == 0 {
@@ -895,7 +962,7 @@ func (f *fn) deriveCmp(want Atom, depth int) bool {
 				return true
 			}
 		}
-		if pat.Op != "le" {
+		if pat.symmetric() {
 			for _, sub := range f.unifyAll([]term{pat.A, pat.B}, []term{want.B, want.A}, nil) {
 				if f.ruleVarsMatch(r, sub, true) && f.hyps(r, r.If, sub, depth, nil) {
 					return true
@@ -1183,8 +1250,14 @@ func (f *fn) takeOpt(a Assert, pos token.Pos, who string, expire bool) (tok, boo
 		return tok{}, f.takeEither(a, pos, who)
 	case len(a.Cmp) > 0:
 		if !f.entails(a.Cmp[0]) {
-			f.report(pos, "%s %s, which isn't proven here", who, f.str(a))
-			return tok{}, false
+			if len(f.pureCallDefs) > 0 {
+				f.learnPureCallDefsInTerm(a.Cmp[0].A, pos, 1)
+				f.learnPureCallDefsInTerm(a.Cmp[0].B, pos, 1)
+			}
+			if !f.entails(a.Cmp[0]) {
+				f.report(pos, "%s %s, which isn't proven here", who, f.str(a))
+				return tok{}, false
+			}
 		}
 		return tok{}, true
 	}
@@ -1214,7 +1287,7 @@ func (f *fn) takeEither(a Assert, pos token.Pos, who string) bool {
 			return f.entails(x.Cmp[0]), Atom{}, tok{}
 		}
 		u, held := f.st.find(mkTok(x.Token, x.Args))
-		if !held || f.st.toks[u].unknown || f.st.toks[u].and[0] != (Atom{}) {
+		if !held || f.st.toks[u].unknown || len(f.st.toks[u].and) > 0 {
 			return false, Atom{}, u
 		}
 		return f.st.toks[u].certain(), f.st.toks[u].guard[0], u
@@ -1493,6 +1566,19 @@ func (c *checker) hasOwnedTypeWalk(t types.Type, seen map[*types.Named]bool) typ
 		}
 	}
 	return nil
+}
+
+// isImmutableConst reports whether fk is a user //pact:const field whose
+// by-value contents cannot be modified (excluding //pact:assume const,
+// anonymous //pact:guarded / //pact:owned containers, and lock/def fields).
+func (c *checker) isImmutableConst(fk string) bool {
+	if fk == "" || !c.consts[fk] || c.assumedConsts[fk] || len(c.defsOf(fk)) > 0 {
+		return false
+	}
+	if i := strings.LastIndex(fk, "."); i >= 0 && c.owned[fk[:i]+"$"+fk[i+1:]] {
+		return false
+	}
+	return true
 }
 
 func (c *checker) hasConst(t types.Type) types.Type {

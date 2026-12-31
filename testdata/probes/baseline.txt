@@ -1004,7 +1004,7 @@ v22/a.go String accepted
 v22/a.go Set accepted
 v22/a.go Val accepted
 v22/a.go c01 accepted
-v22/a.go c02 accepted
+v22/a.go c02 REPORTED
 v22/a.go c03 accepted
 v22/a.go r01 accepted
 v22/a.go r02 accepted
@@ -1025,13 +1025,13 @@ v23/a.go setName accepted
 v23/a.go reset REPORTED
 v23/a.go setLog REPORTED
 v23/a.go ack accepted
-v23/a.go d01 accepted
+v23/a.go d01 REPORTED
 v23/a.go d02 REPORTED
 v23/a.go d03 REPORTED
-v23/a.go d04 accepted
-v23/a.go d05 accepted
+v23/a.go d04 REPORTED
+v23/a.go d05 REPORTED
 v23/a.go d06 REPORTED
-v23/a.go d07 accepted
+v23/a.go d07 REPORTED
 v23/a.go d08 REPORTED
 v23/a.go d09 REPORTED
 v23/a.go d10 REPORTED

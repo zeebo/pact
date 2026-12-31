@@ -75,14 +75,20 @@ func canonType(t types.Type) string {
 	return types.TypeString(types.Unalias(t), (*types.Package).Path)
 }
 
+type GuardedAssert struct {
+	A  Assert
+	If []Atom
+}
+
 type TokenDecl struct {
 	Key    string // pkgpath.Name
 	Kind   string
 	Params []string // their types
 	Loose  []bool   // the parameter has interface type, so accept anything
 	Masks  []uint8
-	Def    []Assert // for a predicate, what it stands for, over ‹p0›, ‹p1›...
-	If     []Assert // facts and comparisons checked on creation and given whenever held, over ‹p0›, ‹p1›...
+	Def    []Assert        // for a predicate, what it stands for, over ‹p0›, ‹p1›...
+	If     []Assert        // unconditional facts and comparisons checked on creation and given whenever held, over ‹p0›, ‹p1›...
+	When   []GuardedAssert // guarded facts and comparisons (A if C) checked under C on creation and given guarded by C when held
 }
 
 // An Assert is a token, a comparison, or a choice between asserts. Its terms
@@ -209,13 +215,18 @@ func clauseEqual(a, b Clause) bool {
 	return a.same(b) && a.Assumed == b.Assumed && a.From == b.From
 }
 
+func guardedAssertEqual(a, b GuardedAssert) bool {
+	return assertEqual(a.A, b.A) && slices.Equal(a.If, b.If)
+}
+
 func tokenDeclEqual(a, b TokenDecl) bool {
 	return a.Key == b.Key && a.Kind == b.Kind &&
 		slices.Equal(a.Params, b.Params) &&
 		slices.Equal(a.Loose, b.Loose) &&
 		slices.Equal(a.Masks, b.Masks) &&
 		slices.EqualFunc(a.Def, b.Def, assertEqual) &&
-		slices.EqualFunc(a.If, b.If, assertEqual)
+		slices.EqualFunc(a.If, b.If, assertEqual) &&
+		slices.EqualFunc(a.When, b.When, guardedAssertEqual)
 }
 
 func defEqual(a, b Def) bool {
@@ -280,24 +291,51 @@ func invariantKey(inv Invariant) string {
 	return b.String()
 }
 
+func isPureParamType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := under(t).(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature, *types.Interface:
+		return false
+	case *types.Basic:
+		return u.Kind() != types.UnsafePointer
+	}
+	return !isUnsafeType(t)
+}
+
 func validatePureSig(sig *types.Signature) error {
-	if sig == nil || sig.Recv() == nil {
-		return fmt.Errorf("pure can only be used on a method")
+	if sig == nil {
+		return fmt.Errorf("pure requires a function or method")
 	}
-	if isPtr(sig.Recv().Type()) {
-		return fmt.Errorf("pure requires a value receiver, not a pointer")
-	}
-	if types.IsInterface(sig.Recv().Type()) {
-		return fmt.Errorf("pure can't be used on an interface method")
+	kind := "functions"
+	if recv := sig.Recv(); recv != nil {
+		kind = "methods"
+		if isPtr(recv.Type()) {
+			return fmt.Errorf("pure requires a value receiver, not a pointer")
+		}
+		if types.IsInterface(recv.Type()) {
+			return fmt.Errorf("pure can't be used on an interface method")
+		}
 	}
 	if sig.TypeParams().Len() > 0 {
-		return fmt.Errorf("pure methods can't have method type parameters")
+		return fmt.Errorf("pure %s can't have type parameters", kind)
 	}
-	if sig.Params().Len() != 0 {
-		return fmt.Errorf("pure methods must take no arguments")
+	if sig.Variadic() {
+		return fmt.Errorf("pure %s can't be variadic", kind)
+	}
+	for i := range sig.Params().Len() {
+		p := sig.Params().At(i)
+		if !isPureParamType(p.Type()) {
+			name := p.Name()
+			if name == "" {
+				name = fmt.Sprintf("arg%d", i)
+			}
+			return fmt.Errorf("pure parameter %s must be a value type, not %s", name, p.Type())
+		}
 	}
 	if sig.Results().Len() != 1 {
-		return fmt.Errorf("pure methods must return exactly one value")
+		return fmt.Errorf("pure %s must return exactly one value", kind)
 	}
 	return nil
 }
@@ -467,7 +505,7 @@ func (b binding) applyAtom(a Atom, r *strings.Replacer) Atom {
 		return a
 	}
 	a.A, a.B = b.term(a.A, r), b.term(a.B, r)
-	if a.Op != "le" && a.B < a.A {
+	if a.symmetric() && a.B < a.A {
 		a.A, a.B = a.B, a.A
 	}
 	return a
@@ -744,7 +782,17 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 			}
 			return symbol{t: "len(" + s.t + ")", typ: types.Typ[types.Int]}, err
 		}
-		if sel, ok := e.Fun.(*ast.SelectorExpr); ok && len(e.Args) == 0 {
+		if fn, found := k.resolveFuncExpr(e.Fun); found {
+			if !k.c.isPure(fn) {
+				return symbol{}, fmt.Errorf("%s isn't marked //pact:pure", types.ExprString(e))
+			}
+			argTerms, err := k.compileCallArgs(e, fn.Signature())
+			if err != nil {
+				return symbol{}, err
+			}
+			return symbol{t: "fn:" + funcKey(fn) + "(" + strings.Join(argTerms, ",") + ")", typ: fn.Signature().Results().At(0).Type()}, nil
+		}
+		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
 			s, err := k.term(sel.X)
 			if err != nil {
 				return symbol{}, err
@@ -774,7 +822,11 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 					return symbol{}, fmt.Errorf("can't call %s through a pointer; only value receivers can be pure", types.ExprString(e))
 				}
 			}
-			return symbol{t: t + "." + fn.Name() + "()", typ: fn.Signature().Results().At(0).Type()}, nil
+			argTerms, err := k.compileCallArgs(e, fn.Signature())
+			if err != nil {
+				return symbol{}, err
+			}
+			return symbol{t: t + "." + fn.Name() + "(" + strings.Join(argTerms, ",") + ")", typ: fn.Signature().Results().At(0).Type()}, nil
 		}
 	case *ast.SelectorExpr:
 		if id, ok := e.X.(*ast.Ident); ok {
@@ -814,6 +866,59 @@ func (k *compiler) term(e ast.Expr) (symbol, error) {
 		}, nil
 	}
 	return symbol{}, fmt.Errorf("%q isn't a value a contract can name", types.ExprString(e))
+}
+
+func (k *compiler) resolveFuncExpr(fun ast.Expr) (*types.Func, bool) {
+	switch f := fun.(type) {
+	case *ast.Ident:
+		if _, err := k.lookup(f.Name); err == nil {
+			return nil, false
+		} else if _, ambig := err.(ambiguousError); ambig {
+			return nil, false
+		}
+		if fn, ok := k.c.pkg.Scope().Lookup(f.Name).(*types.Func); ok {
+			return fn, true
+		}
+		for _, p := range k.dotImports() {
+			if fn, ok := p.Scope().Lookup(f.Name).(*types.Func); ok {
+				return fn, true
+			}
+		}
+	case *ast.SelectorExpr:
+		if pid, ok := f.X.(*ast.Ident); ok {
+			if _, err := k.lookup(pid.Name); err != nil {
+				if _, ambig := err.(ambiguousError); ambig {
+					return nil, false
+				}
+				if p := k.pkg(pid.Name); p != nil {
+					if fn, ok := p.Scope().Lookup(f.Sel.Name).(*types.Func); ok {
+						return fn, true
+					}
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func (k *compiler) compileCallArgs(e *ast.CallExpr, sig *types.Signature) ([]term, error) {
+	params := sig.Params()
+	if len(e.Args) != params.Len() {
+		return nil, fmt.Errorf("%s takes %d arguments", types.ExprString(e.Fun), params.Len())
+	}
+	var out []term
+	for i, arg := range e.Args {
+		s, err := k.term(arg)
+		if err != nil {
+			return nil, err
+		}
+		pt := params.At(i).Type()
+		if s.typ != nil && pt != nil && !types.AssignableTo(s.typ, pt) {
+			return nil, fmt.Errorf("%s: wrong type %s, want %s", types.ExprString(arg), k.c.str(s.typ), k.c.str(pt))
+		}
+		out = append(out, s.t)
+	}
+	return out, nil
 }
 
 // fieldPath follows field indexes from t. Every field read through a pointer
@@ -1058,11 +1163,31 @@ func (k *compiler) atom(e ast.Expr) (Atom, error) {
 				return Atom{}, fmt.Errorf("can't order different types")
 			}
 		}
+		isStr := false
 		for _, s := range []symbol{a, b} {
 			if s.typ != nil {
-				if bt, ok := s.typ.Underlying().(*types.Basic); !ok || bt.Info()&types.IsInteger == 0 {
-					return Atom{}, fmt.Errorf("only integers can be ordered")
+				bt, ok := s.typ.Underlying().(*types.Basic)
+				if !ok || (bt.Info()&types.IsInteger == 0 && bt.Info()&types.IsString == 0) {
+					return Atom{}, fmt.Errorf("only integers and strings can be ordered")
 				}
+				if bt.Info()&types.IsString != 0 {
+					isStr = true
+				}
+			}
+		}
+		if isStr {
+			if d != 0 {
+				return Atom{}, fmt.Errorf("only integers can be offset in comparisons")
+			}
+			switch e.Op {
+			case token.LSS:
+				return sle(a.t, b.t, -1), nil
+			case token.LEQ:
+				return sle(a.t, b.t, 0), nil
+			case token.GTR:
+				return sle(b.t, a.t, -1), nil
+			case token.GEQ:
+				return sle(b.t, a.t, 0), nil
 			}
 		}
 		switch e.Op {
@@ -1257,6 +1382,66 @@ func splitKeyword(s, kw string, last bool) (string, string, bool) {
 	return s, "", false
 }
 
+func splitTopAnd(s string) []string {
+	toks := lexDirective(s)
+	depth := 0
+	var out []string
+	start := 0
+	for _, t := range toks {
+		switch t.tok {
+		case token.LPAREN, token.LBRACK, token.LBRACE:
+			depth++
+		case token.RPAREN, token.RBRACK, token.RBRACE:
+			if depth > 0 {
+				depth--
+			}
+		case token.LAND:
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(s[start:t.off]))
+				start = t.end
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+func stripOuterParens(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+			return s
+		}
+		toks := lexDirective(s)
+		for len(toks) > 0 && toks[len(toks)-1].tok == token.SEMICOLON {
+			toks = toks[:len(toks)-1]
+		}
+		if len(toks) < 2 || toks[0].tok != token.LPAREN || toks[len(toks)-1].tok != token.RPAREN {
+			return s
+		}
+		depth := 0
+		wraps := true
+		for i, t := range toks {
+			switch t.tok {
+			case token.LPAREN, token.LBRACK, token.LBRACE:
+				depth++
+			case token.RPAREN, token.RBRACK, token.RBRACE:
+				depth--
+				if depth == 0 && i < len(toks)-1 {
+					wraps = false
+				}
+			}
+			if !wraps {
+				break
+			}
+		}
+		if !wraps || depth != 0 {
+			return s
+		}
+		s = s[1 : len(s)-1]
+	}
+}
+
 func splitTopCommas(s string) []string {
 	toks := lexDirective(s)
 	depth := 0
@@ -1372,7 +1557,11 @@ func (k *compiler) assert(e ast.Expr) (Assert, error) {
 	if call, ok := e.(*ast.CallExpr); ok {
 		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "len" {
 			fun, read := cutRead(call.Fun)
-			if !read && len(call.Args) == 0 && k.resolve(fun) == nil {
+			if !read && k.resolve(fun) == nil {
+				if fn, found := k.resolveFuncExpr(fun); found && k.c.isPure(fn) {
+					a, err := k.atom(e)
+					return Assert{Cmp: []Atom{a}}, err
+				}
 				if sel, ok := fun.(*ast.SelectorExpr); ok {
 					isPkg := false
 					if pid, ok := sel.X.(*ast.Ident); ok {
@@ -2000,7 +2189,7 @@ func (c *checker) refines(impl, spec *Contract) string {
 				return changed
 			}
 			td := c.tokens[strings.TrimPrefix(a.Token, readPrefix)]
-			if td != nil && len(td.If) > 0 {
+			if td != nil && (len(td.If) > 0 || len(td.When) > 0) {
 				var b binding
 				for i, arg := range a.Args {
 					b = append(b, [2]string{ph("p", i), arg})
@@ -2008,6 +2197,13 @@ func (c *checker) refines(impl, spec *Contract) string {
 				for _, x := range td.If {
 					if addImplied(st, b.assert(x), depth+1) {
 						changed = true
+					}
+				}
+				for _, w := range td.When {
+					if st.all(b.atoms(w.If)) {
+						if addImplied(st, b.assert(w.A), depth+1) {
+							changed = true
+						}
 					}
 				}
 			}
@@ -2253,16 +2449,43 @@ func plainTerm(t term) string {
 		}
 		return s
 	}
+	if head, args, ok := parseCallTerm(t); ok {
+		pargs := make([]string, len(args))
+		for i, a := range args {
+			pargs[i] = plainTerm(a)
+		}
+		if fk, isFn := strings.CutPrefix(head, "fn:"); isFn {
+			if dot := strings.LastIndex(fk, "."); dot >= 0 {
+				fk = fk[dot+1:]
+			}
+			return fk + "(" + strings.Join(pargs, ", ") + ")"
+		}
+		if head == "len" {
+			return "len(" + strings.Join(pargs, ", ") + ")"
+		}
+		if recv, meth, ok2 := splitTopField(head); ok2 {
+			return plainTerm(recv) + "." + meth + "(" + strings.Join(pargs, ", ") + ")"
+		}
+	}
+	if base, field, ok := splitTopField(t); ok {
+		return plainTerm(base) + "." + field
+	}
 	r := strings.NewReplacer(idOpen+"p", "arg", idOpen+"r", "result", idOpen+"a", "arg", idOpen+"b", "result", idClose, "")
 	return r.Replace(strings.ReplaceAll(t, recvPH, "recv"))
 }
 
 func showAtom(a Atom, name func(term) string) string {
-	if a.Op != "le" {
+	if a.symmetric() {
 		if isConst(a.A) {
 			a.A, a.B = a.B, a.A
 		}
 		return name(a.A) + " " + a.Op + " " + name(a.B)
+	}
+	if a.Op == "sle" {
+		if a.K < 0 {
+			return name(a.A) + " < " + name(a.B)
+		}
+		return name(a.A) + " <= " + name(a.B)
 	}
 	switch {
 	case a.K == 0:

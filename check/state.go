@@ -30,7 +30,7 @@ func mkTok(name string, args []term) tok { return tok{name, strings.Join(args, "
 // is true, or on some unknown set of paths.
 type hold struct {
 	guard   [4]Atom // conditions that all mean the same (or, if suff, each implies the fact); first is zero if unconditional
-	and     [4]Atom
+	and     []Atom
 	unknown bool
 	suff    bool
 }
@@ -44,24 +44,22 @@ func whenAll(as []Atom) hold {
 	case 1:
 		return when(as[0])
 	}
-	if len(as) > len(hold{}.and) {
-		return hold{unknown: true}
-	}
-	var h hold
-	copy(h.and[:], as)
-	return h
+	return hold{and: slices.Clone(as)}
 }
 
-func (h hold) certain() bool { return h == hold{} }
+func (h hold) certain() bool {
+	return h.guard[0] == (Atom{}) && len(h.and) == 0 && !h.unknown && !h.suff
+}
+
+func (h hold) same(o hold) bool {
+	return h.guard == o.guard && h.unknown == o.unknown && h.suff == o.suff && slices.Equal(h.and, o.and)
+}
 
 func (h hold) show(describe func(term) string) string {
-	if h.and[0] != (Atom{}) {
-		var parts []string
-		for _, g := range h.and {
-			if g == (Atom{}) {
-				break
-			}
-			parts = append(parts, showAtom(g, describe))
+	if len(h.and) > 0 {
+		parts := make([]string, len(h.and))
+		for i, g := range h.and {
+			parts[i] = showAtom(g, describe)
 		}
 		return strings.Join(parts, " && ")
 	}
@@ -96,7 +94,37 @@ func (d deferred) pos() token.Pos {
 	return d.evPos
 }
 
-const confinedLostTok = "‹confined›" // unmatchable sentinel when a tether's guard loses its identity
+const (
+	confinedLostTok = "‹confined›"  // unmatchable sentinel when a tether's guard loses its identity
+	fieldInvTok     = "‹field-inv›" // sentinel tether for a struct field's context-bound collection invariant
+)
+
+type freshCollMeta struct {
+	kind     string // "sliceLit", "makeSlice", "makeMap", "clone"
+	elems    []term
+	keys     []term
+	cloneSrc term
+	hasZero  bool
+	tainted  bool
+}
+
+func (m *freshCollMeta) clone() *freshCollMeta {
+	if m == nil {
+		return nil
+	}
+	c := *m
+	c.elems = slices.Clone(m.elems)
+	c.keys = slices.Clone(m.keys)
+	return &c
+}
+
+func (m *freshCollMeta) same(o *freshCollMeta) bool {
+	if m == nil || o == nil {
+		return m == o
+	}
+	return m.kind == o.kind && m.cloneSrc == o.cloneSrc && m.hasZero == o.hasZero && m.tainted == o.tainted &&
+		slices.Equal(m.elems, o.elems) && slices.Equal(m.keys, o.keys)
+}
 
 // A tether binds a value's backing storage (map, slice, or pointer target)
 // to a token that must be held while reading or writing through it.
@@ -147,13 +175,14 @@ func addTetherTo(m map[term][]tether, k term, th tether) {
 }
 
 type state struct {
-	env    map[*types.Var]term // variables only this function's own code can change
-	toks   map[tok]hold
-	atoms  map[Atom]bool
-	defers [][]deferred // innermost inlined function last
-	tied   map[term][]tether
-	fresh  map[term]term // locally allocated, unescaped term -> root allocation id
-	th     *theory       // cache for atoms
+	env        map[*types.Var]term // variables only this function's own code can change
+	toks       map[tok]hold
+	atoms      map[Atom]bool
+	defers     [][]deferred // innermost inlined function last
+	tied       map[term][]tether
+	fresh      map[term]term           // locally allocated, unescaped term -> root allocation id
+	freshColls map[term]*freshCollMeta // provenance for fresh slices/maps by root allocation id
+	th         *theory                 // cache for atoms
 }
 
 func newState() *state {
@@ -175,6 +204,12 @@ func (s *state) clone() *state {
 		tied:  maps.Clone(s.tied),
 		fresh: maps.Clone(s.fresh),
 		th:    s.th,
+	}
+	if len(s.freshColls) > 0 {
+		t.freshColls = make(map[term]*freshCollMeta, len(s.freshColls))
+		for k, v := range s.freshColls {
+			t.freshColls[k] = v.clone()
+		}
 	}
 	for _, d := range s.defers {
 		t.defers = append(t.defers, slices.Clone(d))
@@ -243,7 +278,7 @@ func (s *state) knownDead() bool {
 }
 
 func isSimpleBoolOrNil(a Atom) bool {
-	if a.Op == "le" {
+	if !a.symmetric() {
 		return false
 	}
 	isBN := func(t term) bool { return t == "true" || t == "false" || t == "nil" }
@@ -305,13 +340,10 @@ func (s *state) learn(a Atom) {
 		if h.unknown {
 			continue
 		}
-		if h.and[0] != (Atom{}) {
+		if len(h.and) > 0 {
 			var rem []Atom
 			dead := false
 			for _, g := range h.and {
-				if g == (Atom{}) {
-					break
-				}
 				if s.entails(g.not()) {
 					dead = true
 					break
@@ -470,8 +502,12 @@ func (s *state) rename(old, new string) {
 		for i := range h.guard {
 			h.guard[i] = h.guard[i].replace(old, new)
 		}
-		for i := range h.and {
-			h.and[i] = h.and[i].replace(old, new)
+		if len(h.and) > 0 {
+			and := make([]Atom, len(h.and))
+			for i, g := range h.and {
+				and[i] = g.replace(old, new)
+			}
+			h.and = and
 		}
 		toks[t] = h
 	}
@@ -505,6 +541,21 @@ func (s *state) rename(old, new string) {
 			fresh[replaceInTerm(k, old, new)] = replaceInTerm(a, old, new)
 		}
 		s.fresh = fresh
+	}
+	if len(s.freshColls) > 0 {
+		fc := make(map[term]*freshCollMeta, len(s.freshColls))
+		for k, m := range s.freshColls {
+			nm := m.clone()
+			nm.cloneSrc = replaceInTerm(nm.cloneSrc, old, new)
+			for i, e := range nm.elems {
+				nm.elems[i] = replaceInTerm(e, old, new)
+			}
+			for i, ke := range nm.keys {
+				nm.keys[i] = replaceInTerm(ke, old, new)
+			}
+			fc[replaceInTerm(k, old, new)] = nm
+		}
+		s.freshColls = fc
 	}
 }
 
@@ -753,7 +804,7 @@ func (j *joiner) join(in []*state) *state {
 				for _, y := range alias(s, a.B) {
 					b := a
 					b.A, b.B = x, y
-					if b.Op != "le" {
+					if b.symmetric() {
 						if x == y {
 							continue
 						}
@@ -769,6 +820,8 @@ func (j *joiner) join(in []*state) *state {
 			for _, c := range phiConsts[si][id] {
 				if _, ok := intConst(c); ok {
 					cand[le(id, c, 0)], cand[le(c, id, 0)] = true, true
+				} else if _, ok := strConst(c); ok {
+					cand[sle(id, c, 0)], cand[sle(c, id, 0)] = true, true
 				}
 			}
 			cand[ne(id, "nil")] = true
@@ -978,13 +1031,10 @@ func (j *joiner) join(in []*state) *state {
 					out.toks[u] = hold{}
 					continue
 				}
-				if occ[0].ok && occ[0].h.and[0] != (Atom{}) {
+				if occ[0].ok && len(occ[0].h.and) > 0 {
 					var shared []Atom
 					okAnd := true
 					for _, g := range occ[0].h.and {
-						if g == (Atom{}) {
-							break
-						}
 						if !bad(g.A) && !bad(g.B) {
 							shared = append(shared, g)
 							continue
@@ -994,7 +1044,7 @@ func (j *joiner) join(in []*state) *state {
 							for _, y := range alias(pre[0], g.B) {
 								b := g
 								b.A, b.B = x, y
-								if b.Op != "le" && y < x {
+								if b.symmetric() && y < x {
 									b.A, b.B = y, x
 								}
 								if !bad(b.A) && !bad(b.B) && b.A != b.B {
@@ -1013,28 +1063,22 @@ func (j *joiner) join(in []*state) *state {
 						shared = append(shared, found)
 					}
 					for k := 1; okAnd && k < len(occ); k++ {
-						if !occ[k].ok || occ[k].h.and[0] == (Atom{}) {
+						if !occ[k].ok || len(occ[k].h.and) != len(shared) {
 							okAnd = false
 							break
 						}
 						th := pre[k].theory()
-						n := 0
 						for _, hg := range occ[k].h.and {
-							if hg == (Atom{}) {
-								break
-							}
-							n++
 							if !slices.ContainsFunc(shared, func(sg Atom) bool { return atomsEquiv(th, hg, sg) }) {
 								okAnd = false
 								break
 							}
 						}
-						if n != len(shared) {
-							okAnd = false
+						if !okAnd {
 							break
 						}
 						for _, sg := range shared {
-							if !slices.ContainsFunc(occ[k].h.and[:n], func(hg Atom) bool { return atomsEquiv(th, hg, sg) }) {
+							if !slices.ContainsFunc(occ[k].h.and, func(hg Atom) bool { return atomsEquiv(th, hg, sg) }) {
 								okAnd = false
 								break
 							}
@@ -1375,6 +1419,44 @@ func (j *joiner) join(in []*state) *state {
 			out.fresh[k] = a0
 		}
 	}
+	if len(out.fresh) > 0 && len(pre[0].freshColls) > 0 {
+		kept := map[term]bool{}
+		for _, a := range out.fresh {
+			kept[a] = true
+		}
+		for a, m0 := range pre[0].freshColls {
+			if !kept[a] || bad(a) || m0 == nil || m0.tainted {
+				continue
+			}
+			okMeta := !bad(m0.cloneSrc)
+			for _, e := range m0.elems {
+				if bad(e) {
+					okMeta = false
+					break
+				}
+			}
+			for _, ke := range m0.keys {
+				if bad(ke) {
+					okMeta = false
+					break
+				}
+			}
+			for _, s := range pre[1:] {
+				if !okMeta {
+					break
+				}
+				if !m0.same(s.freshColls[a]) {
+					okMeta = false
+				}
+			}
+			if okMeta {
+				if out.freshColls == nil {
+					out.freshColls = map[term]*freshCollMeta{}
+				}
+				out.freshColls[a] = m0.clone()
+			}
+		}
+	}
 	return out
 }
 
@@ -1401,7 +1483,7 @@ func findGuard(pre []*state, occ func(int) (hold, bool), fact bool, bad func(str
 	cands := map[Atom]bool{}
 	for i, s := range pre {
 		h, ok := occ(i)
-		if h.unknown || h.and[0] != (Atom{}) {
+		if h.unknown || len(h.and) > 0 {
 			if !fact {
 				return hold{}, false
 			}
@@ -1412,7 +1494,7 @@ func findGuard(pre []*state, occ func(int) (hold, bool), fact bool, bad func(str
 				for _, y := range alias(s, a.B) {
 					b := a
 					b.A, b.B = x, y
-					if b.Op != "le" && y < x {
+					if b.symmetric() && y < x {
 						b.A, b.B = y, x
 					}
 					if neg {
@@ -1442,7 +1524,7 @@ func findGuard(pre []*state, occ func(int) (hold, bool), fact bool, bad func(str
 		goodExact, goodSuff, someTrue := true, fact, false
 		for i, s := range pre {
 			h, ok := occ(i)
-			if h.unknown || h.and[0] != (Atom{}) {
+			if h.unknown || len(h.and) > 0 {
 				ok, h = false, hold{}
 			}
 			switch {
@@ -1513,10 +1595,10 @@ func atomsEquiv(th *theory, a, b Atom) bool {
 	if aA == bA && aB == bB {
 		return true
 	}
-	return a.Op != "le" && aA == bB && aB == bA
+	return a.symmetric() && aA == bB && aB == bA
 }
 
-func atomicBool(a Atom) bool { return a.Op != "le" && (isConst(a.A) || isConst(a.B)) }
+func atomicBool(a Atom) bool { return a.symmetric() && (isConst(a.A) || isConst(a.B)) }
 
 func (s *state) mentions(id string) bool {
 	for _, t := range s.env {

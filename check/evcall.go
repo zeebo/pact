@@ -53,6 +53,7 @@ func (f *fn) evCall(bs *evBlockState, ei int, ev events.Event) {
 
 	switch ev.Sub {
 	case events.CallDefer:
+		f.evCheckConstCallWrite(bs, ev, pos)
 		noRec := false
 		if fnTerm != "" {
 			if u, ok := f.st.find(mkTok(noRecoverTok, []term{fnTerm})); ok && f.st.toks[u].certain() {
@@ -102,6 +103,7 @@ func (f *fn) evCall(bs *evBlockState, ei int, ev events.Event) {
 		return
 
 	case events.CallGo:
+		f.evCheckConstCallWrite(bs, ev, pos)
 		f.evGoCall(bs, ev, ops, recvID, calleeID, argIDs, pos)
 		return
 	}
@@ -251,14 +253,80 @@ func (f *fn) evBuiltin(bs *evBlockState, ev events.Event, argIDs []events.ValID,
 				}
 			}
 		}
+		if len(args) >= 1 && len(argIDs) >= 2 {
+			if elemThs := f.fieldElemTethers(args[0]); len(elemThs) > 0 {
+				dstLbl := f.evValLabel(bs, argIDs[0])
+				if elems, ok := evVarArgsElems(bs, argIDs[1]); ok {
+					for _, th := range elemThs {
+						for _, eid := range elems {
+							f.checkFieldElemInvariants(th.field, th.owner, f.evValTerm(bs, eid), pos, dstLbl)
+						}
+					}
+				} else if !isNilAdd {
+					srcLbl := f.evValLabel(bs, argIDs[1])
+					for _, th := range elemThs {
+						matched := false
+						for _, sth := range f.fieldElemTethers(args[1]) {
+							if sth.field == th.field && f.fieldCollOwnerMatches(th.field, sth.owner, th.owner) {
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							if fm, _, ok := f.freshCollOf(args[1]); ok && !fm.tainted && fm.kind == "sliceLit" {
+								for _, e := range fm.elems {
+									f.checkFieldElemInvariants(th.field, th.owner, e, pos, dstLbl)
+								}
+								if fm.hasZero {
+									f.checkFieldZeroElemInvariants(th.field, th.owner, elem, pos, dstLbl)
+								}
+								matched = true
+							}
+						}
+						if !matched {
+							f.report(pos, "appending %s to %s would bypass the element invariant on %s", srcLbl, dstLbl, f.fieldInvLabel(th.field))
+						}
+					}
+				}
+			}
+		}
 		id := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
 		if len(args) >= 1 && args[0] != "" {
 			if len(f.st.tethersOf(args[0])) > 0 {
 				f.propagateTethers(id, args[0])
 			} else if isNilBase {
 				f.markFresh(id)
-			} else if _, ok := f.st.freshOf(args[0]); ok {
+				if len(argIDs) >= 2 {
+					if elems, ok := evVarArgsElems(bs, argIDs[1]); ok {
+						et := make([]term, len(elems))
+						for i, eid := range elems {
+							et[i] = f.evValTerm(bs, eid)
+						}
+						f.recordFreshColl(id, &freshCollMeta{kind: "sliceLit", elems: et})
+					} else if isNilAdd {
+						f.recordFreshColl(id, &freshCollMeta{kind: "sliceLit"})
+					}
+				}
+			} else if alloc, ok := f.st.freshOf(args[0]); ok {
 				f.propagateFresh(id, args[0])
+				if fm := f.st.freshColls[alloc]; fm != nil && !fm.tainted {
+					if len(argIDs) >= 2 {
+						if elems, ok := evVarArgsElems(bs, argIDs[1]); ok {
+							if fm.kind == "makeSlice" && f.st.entails(eq("len("+args[0]+")", zero)) {
+								fm.kind = "sliceLit"
+							}
+							if fm.kind == "sliceLit" {
+								for _, eid := range elems {
+									fm.elems = append(fm.elems, f.evValTerm(bs, eid))
+								}
+							} else {
+								fm.tainted = true
+							}
+						} else if !isNilAdd {
+							fm.tainted = true
+						}
+					}
+				}
 			}
 			f.learn(le("len("+args[0]+")", "len("+id+")", 0))
 		}
@@ -271,6 +339,47 @@ func (f *fn) evBuiltin(bs *evBlockState, ev events.Event, argIDs []events.ValID,
 		}
 		if len(args) >= 2 && args[1] != "" {
 			f.evCheckTetherAccess(f.evValLabel(bs, argIDs[1]), args[1], pos, false)
+		}
+		if len(args) >= 2 && args[0] != "" {
+			isNilSrc := args[1] == "nil" || (args[1] != "" && f.st.entails(eq(args[1], "nil")))
+			if !isNilSrc {
+				if elemThs := f.fieldElemTethers(args[0]); len(elemThs) > 0 {
+					dstLbl := f.evValLabel(bs, argIDs[0])
+					srcLbl := f.evValLabel(bs, argIDs[1])
+					var elemTy types.Type
+					if dt := f.evValType(bs, argIDs[0]); dt != nil {
+						if sl, ok := under(dt).(*types.Slice); ok {
+							elemTy = sl.Elem()
+						}
+					}
+					for _, th := range elemThs {
+						matched := false
+						for _, sth := range f.fieldElemTethers(args[1]) {
+							if sth.field == th.field && f.fieldCollOwnerMatches(th.field, sth.owner, th.owner) {
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							if fm, _, ok := f.freshCollOf(args[1]); ok && !fm.tainted && fm.kind == "sliceLit" {
+								for _, e := range fm.elems {
+									f.checkFieldElemInvariants(th.field, th.owner, e, pos, dstLbl)
+								}
+								if fm.hasZero {
+									f.checkFieldZeroElemInvariants(th.field, th.owner, elemTy, pos, dstLbl)
+								}
+								matched = true
+							}
+						}
+						if !matched {
+							f.report(pos, "copying %s into %s would bypass the element invariant on %s", srcLbl, dstLbl, f.fieldInvLabel(th.field))
+						}
+					}
+				}
+				if fm, _, ok := f.freshCollOf(args[0]); ok {
+					fm.tainted = true
+				}
+			}
 		}
 		if len(argIDs) >= 1 {
 			dstID := argIDs[0]
@@ -336,6 +445,20 @@ func (f *fn) evBuiltin(bs *evBlockState, ev events.Event, argIDs []events.ValID,
 					f.madeZero(sl.Elem(), pos)
 					f.checkZeroInvariants(sl.Elem(), pos)
 					f.checkZeroElemInvariants(ty, pos)
+					if len(args) >= 1 {
+						for _, th := range f.fieldElemTethers(args[0]) {
+							f.checkFieldZeroElemInvariants(th.field, th.owner, sl.Elem(), pos, f.evValLabel(bs, argIDs[0]))
+						}
+						if fm, _, ok := f.freshCollOf(args[0]); ok {
+							fm.hasZero = true
+						}
+					}
+				} else if _, ok := under(ty).(*types.Map); ok && len(args) >= 1 {
+					if fm, _, ok := f.freshCollOf(args[0]); ok && fm.kind == "makeMap" {
+						fm.keys = nil
+						fm.elems = nil
+						fm.tainted = false
+					}
 				}
 			}
 		}
@@ -1187,9 +1310,50 @@ func (f *fn) evPerformCall(bs *evBlockState, ef *events.Func, ev events.Event, o
 		nRes = sig.Results().Len()
 	}
 	out := make([]term, nRes)
-	if fun != nil && len(out) == 1 && len(ops) > 0 && ops[0] != "" && f.checker.isPure(fun) {
-		out[0] = ops[0] + "." + fun.Name() + "()"
-		f.recordKind(out[0], sig.Results().At(0).Type())
+	if fun != nil && len(out) == 1 && f.checker.isPure(fun) {
+		if sig.Recv() != nil {
+			allOps := len(ops) == 1+sig.Params().Len()
+			for _, op := range ops {
+				if op == "" {
+					allOps = false
+					break
+				}
+			}
+			if allOps {
+				out[0] = ops[0] + "." + fun.Name() + "(" + strings.Join(ops[1:], ",") + ")"
+				f.recordKind(out[0], sig.Results().At(0).Type())
+				if pd, ok := f.pureCallDefs[funcKey(fun)]; ok && pd.hasRecv && len(ops)-1 == pd.nParams {
+					pb := make(binding, len(ops))
+					pb[0] = [2]string{recvPH, ops[0]}
+					for i, a := range ops[1:] {
+						pb[i+1] = [2]string{ph("p", i), a}
+					}
+					f.applyPureDef(out[0], pd, pb, pos, 1)
+				}
+			}
+		} else if len(ops) == 1+sig.Params().Len() {
+			args := ops[1:]
+			allArgs := true
+			for _, op := range args {
+				if op == "" {
+					allArgs = false
+					break
+				}
+			}
+			if allArgs {
+				if fk := funcKey(fun); fk != "" {
+					out[0] = "fn:" + fk + "(" + strings.Join(args, ",") + ")"
+					f.recordKind(out[0], sig.Results().At(0).Type())
+					if pd, ok := f.pureCallDefs[fk]; ok && !pd.hasRecv && len(args) == pd.nParams {
+						pb := make(binding, len(args))
+						for i, a := range args {
+							pb[i] = [2]string{ph("p", i), a}
+						}
+						f.applyPureDef(out[0], pd, pb, pos, 1)
+					}
+				}
+			}
+		}
 	}
 	for i := range nRes {
 		if out[i] == "" {
@@ -1287,6 +1451,60 @@ func evVarArgsElems(bs *evBlockState, sliceID events.ValID) ([]events.ValID, boo
 	return elems, true
 }
 
+func (f *fn) evCheckConstCallWrite(bs *evBlockState, ev events.Event, pos token.Pos) {
+	if bs == nil {
+		return
+	}
+	fun := evCallFunc(ev)
+	var ct *Contract
+	var sig *types.Signature
+	if fun != nil {
+		ct = f.checker.contract(fun)
+		sig = fun.Signature()
+	}
+	nParams := 0
+	if sig != nil {
+		nParams = sig.Params().Len()
+	}
+	for _, op := range ev.Ops {
+		if op.Role != events.RoleRecv && op.Role != events.RoleArg {
+			continue
+		}
+		meta, ok := f.evAddrMetaOf(bs, op.Val)
+		if !ok || meta.isCompLit || meta.constField == "" {
+			continue
+		}
+		if meta.kind != evAddrField && meta.kind != evAddrIndex {
+			continue
+		}
+		if meta.kind == evAddrField && f.evIsDefFieldChain(bs, op.Val) {
+			continue
+		}
+		pIdx := op.Index
+		if op.Role == events.RoleRecv {
+			pIdx = -1
+		} else if sig != nil && sig.Variadic() && nParams > 0 && pIdx >= nParams-1 {
+			pIdx = nParams - 1
+		}
+		write := !(f.checker.funcNever(fun, ct, pIdx, "write") && f.checker.funcNoEscape(fun, ct, pIdx))
+		if !write {
+			continue
+		}
+		label := meta.label
+		if meta.kind == evAddrIndex && meta.idxLabel != "" {
+			label = meta.idxLabel
+		}
+		if label == "" {
+			label = f.evValLabel(bs, op.Val)
+		}
+		if fun != nil {
+			f.report(pos, "calling %s on %s could change the const field %s", fun.Name(), label, meta.constField)
+		} else {
+			f.report(pos, "calling a function on %s could change the const field %s", label, meta.constField)
+		}
+	}
+}
+
 func (f *fn) evCheckAddrCallAccess(bs *evBlockState, ev events.Event, fun *types.Func, ct *Contract, sig *types.Signature, pos token.Pos) map[events.ValID]bool {
 	var reported map[events.ValID]bool
 	nParams := 0
@@ -1342,6 +1560,18 @@ func (f *fn) evCheckAddrCallAccess(bs *evBlockState, ev events.Event, fun *types
 		if label == "" {
 			label = f.evValLabel(bs, op.Val)
 		}
+		if write && meta.constField != "" {
+			if fun != nil {
+				f.report(pos, "calling %s on %s could change the const field %s", fun.Name(), label, meta.constField)
+			} else {
+				f.report(pos, "calling a function on %s could change the const field %s", label, meta.constField)
+			}
+			if reported == nil {
+				reported = map[events.ValID]bool{}
+			}
+			reported[op.Val] = true
+			continue
+		}
 		before := len(f.checker.seen)
 		if meta.kind == evAddrField {
 			if meta.baseKey != "" && !f.consts[meta.fieldKey] {
@@ -1351,13 +1581,13 @@ func (f *fn) evCheckAddrCallAccess(bs *evBlockState, ev events.Event, fun *types
 				f.evAccessKey(label, meta.owner, meta.fieldKey, pos, write)
 			}
 			if !f.consts[meta.fieldKey] {
-				f.evCheckAncestorAccess(bs, meta.baseVal, pos, write)
+				f.evCheckAncestorAccess(bs, meta.baseVal, pos, write, false)
 				if meta.owner != "" && meta.behindPtr {
 					f.evCheckTetherAccess(label, meta.owner, pos, write)
 				}
 			}
 		} else {
-			f.evCheckAncestorAccess(bs, meta.baseVal, pos, write)
+			f.evCheckAncestorAccess(bs, meta.baseVal, pos, write, false)
 			if meta.owner != "" {
 				f.evCheckTetherAccess(label, meta.owner, pos, write)
 			}
@@ -1520,6 +1750,28 @@ func (f *fn) evCheckConfinedCall(bs *evBlockState, ef *events.Func, ev events.Ev
 	case "slices.Delete":
 		if len(ops) > 1 && ops[1] != "" {
 			f.evCheckTetherAccess(f.describe(ops[1]), ops[1], pos, true)
+			noOp := len(ops) >= 4 && ops[2] != "" && ops[3] != "" && f.st.entails(eq(ops[2], ops[3]))
+			if !noOp {
+				if fm, _, ok := f.freshCollOf(ops[1]); ok {
+					fm.hasZero = true
+				}
+				if elemThs := f.fieldElemTethers(ops[1]); len(elemThs) > 0 {
+					var elemTy types.Type
+					for _, op := range ev.Ops {
+						if op.Role == events.RoleArg && op.Index == 0 {
+							if at := f.evValType(bs, op.Val); at != nil {
+								if sl, ok := under(at).(*types.Slice); ok {
+									elemTy = sl.Elem()
+								}
+							}
+							break
+						}
+					}
+					for _, th := range elemThs {
+						f.checkFieldZeroElemInvariants(th.field, th.owner, elemTy, pos, f.describe(ops[1]))
+					}
+				}
+			}
 		}
 		return
 	}
@@ -1532,6 +1784,10 @@ func (f *fn) evCheckConfinedCall(bs *evBlockState, ef *events.Func, ev events.Ev
 			f.checker.funcShallowNever(fun, ct, paramIdx, "go")
 		if !noEsc {
 			f.escapeFresh(t)
+		} else if !f.checker.funcNever(fun, ct, paramIdx, "write") {
+			if fm, _, ok := f.freshCollOf(t); ok {
+				fm.tainted = true
+			}
 		}
 		ths := f.st.tethersOf(t)
 		if len(ths) == 0 {
@@ -1545,6 +1801,8 @@ func (f *fn) evCheckConfinedCall(bs *evBlockState, ef *events.Func, ev events.Ev
 			for _, th := range ths {
 				if th.tok.name == confinedLostTok {
 					f.report(pos, "passing %s to %s would escape its guard (parameter must promise noescape)", label, name)
+				} else if th.tok.name == fieldInvTok {
+					f.report(pos, "passing %s to %s would escape %s (parameter must promise noescape)", label, name, f.tetherTokStr(th, false))
 				} else {
 					f.report(pos, "passing %s to %s would escape its guard %s (parameter must promise noescape)", label, name, f.tetherTokStr(th, false))
 				}
@@ -1554,6 +1812,13 @@ func (f *fn) evCheckConfinedCall(bs *evBlockState, ef *events.Func, ev events.Ev
 		if !skipAccess {
 			write := !f.checker.funcNever(fun, ct, paramIdx, "write")
 			f.evCheckTetherAccess(label, t, pos, write)
+			if write {
+				for _, th := range ths {
+					if th.tok.name == fieldInvTok {
+						f.report(pos, "passing %s to %s could break %s (parameter must promise never write)", label, name, f.tetherTokStr(th, false))
+					}
+				}
+			}
 		}
 	}
 
@@ -1647,6 +1912,9 @@ func (f *fn) evConfinedCallPost(fun *types.Func, ct *Contract, b binding, ops, o
 	}
 	if isFreshStdlibReturn(fk) {
 		f.markFresh(out[0])
+		if (fk == "slices.Clone" || fk == "maps.Clone") && len(ops) >= 2 && ops[1] != "" {
+			f.recordFreshColl(out[0], &freshCollMeta{kind: "clone", cloneSrc: ops[1]})
+		}
 		return
 	}
 	if isShallowReadOnlyClone(fk) {

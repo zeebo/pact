@@ -4171,3 +4171,325 @@ func okEvalLitOtherVar() int {
 	p := evalLitPair{a: x, b: evalZero(&y)}
 	return 10 / p.a
 }
+
+// ---- Interface widening (BoxInterface) preserves term identity ----
+
+type okWideBase interface {
+	baseMethod()
+}
+
+type okWideSub interface {
+	okWideBase
+	subMethod()
+}
+
+//pact:fact okWideValid(x okWideBase)
+
+//pact:requires okWideValid(x)
+func okNeedWideBase(x okWideBase) {}
+
+//pact:requires okWideValid(s)
+func okWidenInterface(s okWideSub) {
+	var b okWideBase = s
+	okNeedWideBase(b)
+}
+
+// ---- Guarded clauses in //pact:fact / //pact:token ... if ----
+
+//pact:fact okGInner(n int)
+//pact:fact okGOuter(has bool, a int, b int) if a > 0 && (okGInner(b) if has) && (b > 0 if has)
+
+//pact:provides okGOuter(has, a, b)
+//pact:requires a > 0
+//pact:requires okGInner(b) if has
+//pact:requires b > 0 if has
+func okMintGOuter(has bool, a, b int) {
+	//pact:assume okGOuter(has, a, b)
+}
+
+//pact:requires okGInner(n) && n > 0
+func okUseGInner(n int) {}
+
+//pact:nopanic
+//pact:requires okGOuter(has, a, b)
+func okConsumeGOuter(has bool, a, b int) {
+	if a <= 0 {
+		panic("unreachable")
+	}
+	if has {
+		okUseGInner(b)
+	}
+}
+
+//pact:nopanic
+//pact:requires dep.DepGuardedOpt(has, n)
+func okCrossPkgGuardedOpt(has bool, n int) int {
+	if has {
+		return 10 / n
+	}
+	return 0
+}
+
+// ---- Multi-arg value-type //pact:pure functions and methods ----
+
+//pact:invariant Start < End
+type okKeyRange struct {
+	//pact:const
+	Start string
+	//pact:const
+	End string
+}
+
+//pact:pure
+func (r okKeyRange) Contains(k string) bool {
+	return r.Start <= k && k < r.End
+}
+
+//pact:pure
+func okBetween(lo, mid, hi string) bool {
+	return lo < mid && mid < hi
+}
+
+//pact:pure
+func okCanSweep(floor, lastGive, gen uint64) bool {
+	return gen < floor && gen > lastGive
+}
+
+//pact:nopanic
+//pact:requires r.Contains(k)
+func okUseRangeKey(r okKeyRange, k string) {
+	if k < r.Start || k >= r.End {
+		panic("unreachable")
+	}
+}
+
+//pact:nopanic
+//pact:requires okCanSweep(floor, lastGive, gen)
+func okDoSweep(floor, lastGive, gen uint64) {
+	if gen >= floor || gen <= lastGive {
+		panic("unreachable")
+	}
+}
+
+func okCallMultiArgPure(r okKeyRange, k string, floor, lastGive, gen uint64) {
+	if r.Start <= k && k < r.End {
+		okUseRangeKey(r, k)
+	}
+	if r.Contains(k) {
+		okUseRangeKey(r, k)
+	}
+	if okCanSweep(floor, lastGive, gen) {
+		okDoSweep(floor, lastGive, gen)
+	}
+	if okBetween(r.Start, k, r.End) {
+		okUseRangeKey(r, k)
+	}
+}
+
+//pact:requires r.Contains(k)
+func okCrossPkgPureMethod(r dep.DepKeyRange, k string) {}
+
+//pact:requires dep.DepBetween(lo, mid, hi)
+func okCrossPkgPureFunc(lo, mid, hi string) {}
+
+func okCallCrossPkgPure(r dep.DepKeyRange, k string) {
+	if r.Contains(k) {
+		okCrossPkgPureMethod(r, k)
+	}
+	if dep.DepBetween(r.Start, k, r.End) {
+		okCrossPkgPureFunc(r.Start, k, r.End)
+	}
+}
+
+// ---- Ordering comparisons (<, <=, >, >=) on string ----
+
+//pact:nopanic
+//pact:requires lo < mid && mid < hi
+func okStrTransitive(lo, mid, hi string) {
+	if lo >= hi {
+		panic("unreachable")
+	}
+}
+
+//pact:nopanic
+//pact:requires a <= b && b <= a
+func okStrAntisym(a, b string) {
+	if a != b {
+		panic("unreachable")
+	}
+}
+
+//pact:nopanic
+func okStrEmptyBottom(s string) {
+	if s < "" {
+		panic("unreachable")
+	}
+	if s != "" && s <= "" {
+		panic("unreachable")
+	}
+}
+
+//pact:nopanic
+func okStrConstOrder(s string) {
+	if "b" <= "a" {
+		panic("unreachable")
+	}
+	if s >= "m" && s < "b" {
+		panic("unreachable")
+	}
+	_ = okKeyRange{Start: "a", End: "z"}
+}
+
+// ---- Context-bound collection invariants on struct fields ----
+
+//pact:fact okTxnLocked(txn int, slot int)
+
+//pact:nopanic
+//pact:requires okTxnLocked(txn, slot)
+func okUseTxnLock(txn, slot int) {}
+
+type okTxnLocks struct {
+	//pact:const
+	txn int
+	//pact:invariant okTxnLocked(txn, v)
+	shards []int
+	//pact:invariant okTxnLocked(txn, v) && len(k) > 0
+	byName map[string]int
+}
+
+//pact:requires okTxnLocked(txn, s1) && okTxnLocked(txn, s2)
+func okBuildAndUseTxnLocks(txn, s1, s2 int) {
+	m := make(map[string]int)
+	m["a"] = s1
+	tl := okTxnLocks{
+		txn:    txn,
+		shards: []int{s1, s2},
+		byName: m,
+	}
+	for _, s := range tl.shards {
+		okUseTxnLock(tl.txn, s)
+	}
+	if len(tl.shards) > 0 {
+		okUseTxnLock(tl.txn, tl.shards[0])
+		tl.shards[0] = s2
+	}
+	tl.shards = append(tl.shards, s1)
+	tl.byName["b"] = s2
+	if v, ok := tl.byName["a"]; ok {
+		okUseTxnLock(tl.txn, v)
+	}
+	for k, v := range tl.byName {
+		if len(k) == 0 {
+			panic("unreachable")
+		}
+		okUseTxnLock(tl.txn, v)
+	}
+	// Clone into a second struct with the same const txn.
+	tl2 := okTxnLocks{
+		txn:    txn,
+		shards: slices.Clone(tl.shards),
+		byName: maps.Clone(tl.byName),
+	}
+	if len(tl2.shards) > 0 {
+		okUseTxnLock(tl2.txn, tl2.shards[0])
+	}
+	// Empty make slice + clear map.
+	tl.shards = make([]int, 0, 4)
+	clear(tl.byName)
+}
+
+func okReadCrossPkgTxnLocks(tl dep.DepTxnLocks) {
+	for _, s := range tl.Shards {
+		if len(tl.ByName) < 0 {
+			panic("unreachable")
+		}
+		_ = s
+	}
+	// Verify DepLocked(tl.Txn, v) is established from cross-package struct field invariant.
+	okCheckDepLocks(tl)
+}
+
+//pact:requires dep.DepLocked(txn, slot)
+func okNeedDepLock(txn, slot int) {}
+
+func okCheckDepLocks(tl dep.DepTxnLocks) {
+	for _, s := range tl.Shards {
+		okNeedDepLock(tl.Txn, s)
+	}
+	if v, ok := tl.ByName["x"]; ok {
+		okNeedDepLock(tl.Txn, v)
+	}
+}
+
+// ---- >4 atoms in hold.and (6-condition provides & 6-condition pure) ----
+
+//pact:fact okSixCheck(a, b, c, d, e, f int)
+
+//pact:provides okSixCheck(a, b, c, d, e, f) if a > 0 && b > 0 && c > 0 && d > 0 && e > 0 && f > 0
+func okMintSix(a, b, c, d, e, f int) {
+	if a <= 0 {
+		return
+	}
+	if b <= 0 {
+		return
+	}
+	if c <= 0 {
+		return
+	}
+	if d <= 0 {
+		return
+	}
+	if e <= 0 {
+		return
+	}
+	if f <= 0 {
+		return
+	}
+	//pact:assume okSixCheck(a, b, c, d, e, f)
+}
+
+//pact:requires okSixCheck(a, b, c, d, e, f)
+func okUseSix(a, b, c, d, e, f int) {}
+
+func okCallSix(a, b, c, d, e, f int) {
+	okMintSix(a, b, c, d, e, f)
+	if a > 0 && b > 0 && c > 0 && d > 0 && e > 0 && f > 0 {
+		okUseSix(a, b, c, d, e, f)
+	}
+}
+
+//pact:pure
+func okPureSix(a, b, c, d, e, f int) bool {
+	return a > 0 && b > 0 && c > 0 && d > 0 && e > 0 && f > 0
+}
+
+//pact:nopanic
+func okCallPureSix(a, b, c, d, e, f int) int {
+	if okPureSix(a, b, c, d, e, f) {
+		return 100 / a / b / c / d / e / f
+	}
+	return 0
+}
+
+// ---- //pact:const leaf read inside unconst struct without lock, and read-only pointer method on const struct ----
+
+type okConstCfg struct {
+	//pact:const
+	name  string
+	limit int
+}
+
+func (c *okConstCfg) peekLimit() int { return c.limit }
+
+type okConstServer struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		cfg okConstCfg
+		//pact:const
+		ccfg okConstCfg
+	}
+}
+
+func (s *okConstServer) okReadConstLeaf() string { return s.mu.cfg.name }
+func (s *okConstServer) okPeekConstStruct() int  { return s.mu.ccfg.peekLimit() }

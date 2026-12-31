@@ -395,3 +395,46 @@ func DepMarkPos(n int) {
 		panic("non-positive")
 	}
 }
+
+// ---- Cross-package multi-arg pure, guarded fact, string ordering, context-bound collection invariants ----
+
+//pact:invariant Start < End
+type DepKeyRange struct {
+	//pact:const
+	Start string
+	//pact:const
+	End string
+}
+
+//pact:pure
+func (r DepKeyRange) Contains(k string) bool {
+	return r.Start <= k && k < r.End
+}
+
+//pact:pure
+func DepBetween(lo, mid, hi string) bool {
+	return lo < mid && mid < hi
+}
+
+//pact:fact DepGuardedOpt(has bool, n int) if (n > 0 if has)
+
+//pact:assume provides DepGuardedOpt(has, n)
+func DepMarkOpt(has bool, n int) {
+	if !has {
+		return
+	}
+	if n <= 0 {
+		panic("bad")
+	}
+}
+
+//pact:fact DepLocked(txn int, slot int)
+
+type DepTxnLocks struct {
+	//pact:const
+	Txn int
+	//pact:invariant DepLocked(Txn, v)
+	Shards []int
+	//pact:invariant DepLocked(Txn, v) && len(k) > 0
+	ByName map[string]int
+}

@@ -75,6 +75,7 @@ type evAddrMeta struct {
 	invDepth    int        // 0 = direct invariant target; >0 = subfield/element inside it
 	sliceLitT   types.Type // named slice type for AllocSliceLit (e.g. badValidRoots)
 	ownedElem   types.Type // enclosing owned struct type along non-pointer chain
+	constField  string     // label of enclosing immutable //pact:const field along non-pointer chain
 }
 
 type evAddrKind uint8
@@ -943,7 +944,7 @@ func (f *fn) evProbeLitNoPanic(anon *events.Func, ct *Contract) bool {
 			in.captured[v] = true
 			in.st.env[v] = t
 			for _, th := range f.st.tethersOf(t) {
-				if !th.expired && th.tok.name != confinedLostTok && f.kind(th.tok.name) == Fact {
+				if !th.expired && th.tok.name != confinedLostTok && (f.kind(th.tok.name) == Fact || th.tok.name == fieldInvTok) {
 					addTetherTo(in.st.tied, t, th)
 				}
 			}
@@ -1694,7 +1695,7 @@ func (f *fn) evRunChildLit(anon *events.Func, ct *Contract, name string, given [
 			in.captured[v] = true
 			in.st.env[v] = t
 			for _, th := range f.st.tethersOf(t) {
-				if !th.expired && th.tok.name != confinedLostTok && f.kind(th.tok.name) == Fact {
+				if !th.expired && th.tok.name != confinedLostTok && (f.kind(th.tok.name) == Fact || th.tok.name == fieldInvTok) {
 					addTetherTo(in.st.tied, t, th)
 				}
 			}

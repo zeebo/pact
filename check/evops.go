@@ -346,6 +346,9 @@ func (f *fn) evCheckTetherAccess(label string, t term, pos token.Pos, write bool
 		label = "this value"
 	}
 	for _, th := range ths {
+		if th.tok.name == fieldInvTok {
+			continue
+		}
 		if th.tok.name == confinedLostTok {
 			f.report(pos, "%s through %s needs its guard, which can no longer be tracked", what, label)
 			continue
@@ -692,7 +695,11 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 				n := constTerm(constant.MakeInt64(arr.Len()))
 				f.learn(eq("len("+id+")", n))
 				f.learn(eq("cap("+id+")", n))
-				if arr.Len() > 0 && ev.Sub == events.AllocSliceLit && evArrayLitMissingElems(bs.eg, ev.Result, arr.Len()) {
+				hasMissing := arr.Len() > 0 && ev.Sub == events.AllocSliceLit && evArrayLitMissingElems(bs.eg, ev.Result, arr.Len())
+				if ev.Sub == events.AllocSliceLit {
+					f.recordFreshColl(id, &freshCollMeta{kind: "sliceLit", hasZero: hasMissing})
+				}
+				if hasMissing {
 					f.madeZero(arr.Elem(), pos)
 					f.checkZeroInvariants(arr.Elem(), pos)
 					if namedSliceTy != nil {
@@ -707,6 +714,7 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 		id := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
 		f.learn(ne(id, "nil"))
 		f.markFresh(id)
+		f.recordFreshColl(id, &freshCollMeta{kind: "makeSlice"})
 		lenV := ev.OpByRole(events.RoleLen)
 		capV := ev.OpByRole(events.RoleCap)
 		lt := f.evValTerm(bs, lenV)
@@ -770,6 +778,7 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 		id := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
 		f.learn(ne(id, "nil"))
 		f.markFresh(id)
+		f.recordFreshColl(id, &freshCollMeta{kind: "makeMap"})
 		if hintV := ev.OpByRole(events.RoleLen); hintV != 0 {
 			ht := f.evValTerm(bs, hintV)
 			if !f.evMakeArgSafe(f.evValType(bs, ev.Result), ht) {
@@ -1078,6 +1087,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 			baseElem = p.Elem()
 		}
 		var ownedElem types.Type
+		var constField string
 		if !baseMeta.isCompLit {
 			if f.owned[baseKey] {
 				ownedElem = baseElem
@@ -1085,6 +1095,11 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				// Propagate enclosing owned struct through direct struct/array sub-addresses,
 				// but not across pointer loads (LoadMem doesn't carry addrMeta).
 				ownedElem = baseMeta.ownedElem
+			}
+			if hasBaseMeta && baseMeta.constField != "" {
+				constField = baseMeta.constField
+			} else if f.isImmutableConst(fk) {
+				constField = fieldLabel
 			}
 		}
 		// Check explicit address-of-field (`&x.f`) rules when the field address escapes
@@ -1108,6 +1123,9 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				case f.consts[fk] && !f.assumedConsts[fk]:
 					f.report(pos, "a pointer to the const field %s could change it", fieldLabel)
 					reportedEscape = true
+				case constField != "":
+					f.report(pos, "a pointer to %s could change the const field %s", fieldLabel, constField)
+					reportedEscape = true
 				case ownedElem != nil:
 					f.report(pos, "a pointer into the owned %s would escape its owner", f.checker.str(ownedElem))
 					reportedEscape = true
@@ -1126,6 +1144,11 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				invKind, invName, invDepth = baseMeta.invKind, baseMeta.invName, baseMeta.invDepth+1
 			} else if fk != "" && len(f.invariants[fk]) > 0 && ev.Field != nil {
 				invKind, invName, invDepth = "invariant", ev.Field.Name(), 0
+			} else if fk != "" && f.hasFieldCollInvariants(fk) && ev.Field != nil {
+				invKind, invName, invDepth = "element invariant", ev.Field.Name(), 0
+				if f.hasFieldMapInvariants(fk) {
+					invKind = "map invariant"
+				}
 			}
 			if invKind != "" && evAddrEscapesInvariant(bs.eg.fn, bs.eg.uses, ev.Result, false) {
 				f.report(pos, "a pointer to %s could break the %s on %s", fieldLabel, invKind, invName)
@@ -1148,6 +1171,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 			invName:     invName,
 			invDepth:    invDepth,
 			ownedElem:   ownedElem,
+			constField:  constField,
 		})
 		f.evSetVal(bs, ev.Result, resTerm)
 
@@ -1262,10 +1286,19 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				}
 			}
 		}
-		if !baseMeta.isCompLit && arrLen >= 0 && hasBaseMeta && baseMeta.ownedElem != nil {
-			ownedElem = baseMeta.ownedElem
-			if evAddrEscapesFieldRules(bs.eg.fn, bs.eg.uses, ev.Result, "", false) {
-				f.report(pos, "a pointer into the owned %s would escape its owner", f.checker.str(ownedElem))
+		var constField string
+		if !baseMeta.isCompLit && arrLen >= 0 && hasBaseMeta {
+			if baseMeta.constField != "" {
+				constField = baseMeta.constField
+				if evAddrEscapesFieldRules(bs.eg.fn, bs.eg.uses, ev.Result, "", false) {
+					f.report(pos, "a pointer to %s could change the const field %s", idxLabel, constField)
+				}
+			}
+			if baseMeta.ownedElem != nil {
+				ownedElem = baseMeta.ownedElem
+				if constField == "" && evAddrEscapesFieldRules(bs.eg.fn, bs.eg.uses, ev.Result, "", false) {
+					f.report(pos, "a pointer into the owned %s would escape its owner", f.checker.str(ownedElem))
+				}
 			}
 		}
 		invKind, invName, invDepth := "", "", 0
@@ -1274,6 +1307,8 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				invKind, invName, invDepth = baseMeta.invKind, baseMeta.invName, baseMeta.invDepth+1
 			} else if baseType != nil && f.hasElemInvariants(baseType) {
 				invKind, invName, invDepth = "element invariant", f.checker.str(baseType), 0
+			} else if len(f.fieldElemTethers(baseTerm)) > 0 {
+				invKind, invName, invDepth = "element invariant", baseLabel, 0
 			}
 			if invKind != "" && evAddrEscapesInvariant(bs.eg.fn, bs.eg.uses, ev.Result, false) {
 				f.report(pos, "a pointer to %s could break the %s on %s", idxLabel, invKind, invName)
@@ -1296,6 +1331,7 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 			invDepth:    invDepth,
 			sliceLitT:   baseMeta.sliceLitT,
 			ownedElem:   ownedElem,
+			constField:  constField,
 		})
 		f.evSetVal(bs, ev.Result, resTerm)
 
@@ -1354,6 +1390,9 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 				}
 				if sl, ok := under(baseType).(*types.Slice); ok {
 					f.madeZero(sl.Elem(), pos)
+					for _, th := range f.fieldElemTethers(baseTerm) {
+						f.checkFieldZeroElemInvariants(th.field, th.owner, sl.Elem(), pos, baseLabel)
+					}
 				}
 			}
 		}
@@ -1469,6 +1508,11 @@ func (f *fn) evAddr(bs *evBlockState, ev events.Event) {
 			f.report(pos, "converting %s to %s would expose a pointer that could break its element invariant", f.checker.str(baseType), f.checker.str(to))
 		}
 		if to != nil {
+			for _, th := range f.fieldElemTethers(baseTerm) {
+				f.report(pos, "converting %s to %s would expose a pointer that could break %s", f.evValLabel(bs, baseID), f.checker.str(to), f.tetherTokStr(th, false))
+			}
+		}
+		if to != nil {
 			if p, ok := under(to).(*types.Pointer); ok {
 				if arr, ok := under(p.Elem()).(*types.Array); ok {
 					need := constTerm(constant.MakeInt64(arr.Len()))
@@ -1555,6 +1599,9 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 				f.evSetTuple(bs, ev.Result, []term{valT, okT})
 				if mapTy := f.evValType(bs, mapID); mapTy != nil {
 					f.giveMapInvariants(typeKey(mapTy), keyTerm, valT, []Atom{eq(okT, "true")}, pos)
+				}
+				for _, th := range f.fieldMapTethers(mapTerm) {
+					f.giveFieldMapInvariants(th.field, th.owner, keyTerm, valT, []Atom{eq(okT, "true")}, pos)
 				}
 				bs.eg.mapLoads[ev.Result] = evMapMeta{
 					mapVal:  mapID,
@@ -1676,11 +1723,18 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 			}
 			var ancTerm term
 			if idxAnc != nil {
-				if baseTy := f.evValType(bs, idxAnc.baseVal); baseTy != nil && f.hasElemInvariants(baseTy) {
+				baseTy := f.evValType(bs, idxAnc.baseVal)
+				elemThs := f.fieldElemTethers(idxAnc.owner)
+				if (baseTy != nil && f.hasElemInvariants(baseTy)) || len(elemThs) > 0 {
 					ancTerm = f.evFresh(bs.eg.fn, ev.Result, 1+len(chain), idxAnc.idxLabel)
 					f.recordKind(ancTerm, idxAnc.elemType)
 					f.learnPureDefs(idxAnc.elemType, ancTerm, pos)
-					f.giveElemInvariants(typeKey(baseTy), ancTerm, pos)
+					if baseTy != nil && f.hasElemInvariants(baseTy) {
+						f.giveElemInvariants(typeKey(baseTy), ancTerm, pos)
+					}
+					for _, th := range elemThs {
+						f.giveFieldElemInvariants(th.field, th.owner, ancTerm, pos)
+					}
 					f.giveStructInvariants(idxAnc.elemType, ancTerm, pos)
 				}
 			}
@@ -1727,7 +1781,8 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 					}
 				}
 			}
-			f.evCheckAncestorAccess(bs, meta.baseVal, pos, false)
+			constLeaf := meta.fieldKey != "" && f.isImmutableConst(meta.fieldKey) && meta.baseKey != "" && !strings.Contains(meta.baseKey, "$")
+			f.evCheckAncestorAccess(bs, meta.baseVal, pos, false, constLeaf)
 			if meta.owner != "" && meta.behindPtr {
 				f.evCheckTetherAccess(label, meta.owner, pos, false)
 			}
@@ -1754,6 +1809,9 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 		f.learnPureDefs(resType, valTerm, pos)
 		if meta.fieldKey != "" {
 			f.giveFieldInvariants(meta.fieldKey, valTerm, pos)
+			if f.hasFieldCollInvariants(meta.fieldKey) {
+				f.addTether(valTerm, tether{tok: tok{name: fieldInvTok}, field: meta.fieldKey, owner: meta.owner})
+			}
 			if f.confined[meta.fieldKey] {
 				if ths := f.fieldTethers(meta.baseKey, meta.fieldKey, meta.owner); len(ths) > 0 {
 					f.addTethers(valTerm, ths)
@@ -1806,6 +1864,9 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 		f.learnPureDefs(resType, valTerm, pos)
 		if baseTy := f.evValType(bs, meta.baseVal); baseTy != nil {
 			f.giveElemInvariants(typeKey(baseTy), valTerm, pos)
+		}
+		for _, th := range f.fieldElemTethers(meta.owner) {
+			f.giveFieldElemInvariants(th.field, th.owner, valTerm, pos)
 		}
 		f.giveStructInvariants(resType, valTerm, pos)
 		if ev.Flags&events.FlagWhole != 0 && resType != nil {
@@ -1912,6 +1973,17 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 				}
 			}
 			f.checkMapInvariants(typeKey(mapTy), keyTerm, valTerm, pos, invLabel)
+			for _, th := range f.fieldMapTethers(mapTerm) {
+				f.checkFieldMapInvariants(th.field, th.owner, keyTerm, valTerm, pos, invLabel)
+			}
+		}
+		if fm, _, ok := f.freshCollOf(mapTerm); ok {
+			if fm.kind == "makeMap" {
+				fm.keys = append(fm.keys, keyTerm)
+				fm.elems = append(fm.elems, valTerm)
+			} else {
+				fm.tainted = true
+			}
 		}
 		if valTy := f.evValType(bs, valID); valTy != nil {
 			if nc := f.hasNoCopy(valTy); nc != nil {
@@ -2002,14 +2074,28 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 				}
 			}
 			invOK := true
+			deferCollCheck := false
 			if meta.fieldKey != "" {
 				invOK = f.checkFieldInvariants(meta.fieldKey, valTerm, pos, label)
-				if f.confined[meta.fieldKey] {
-					f.checkConfinedStore(label, meta.fieldKey, meta.baseKey, meta.owner, valTerm, nil, pos)
-				} else if len(f.defsOf(meta.fieldKey)) > 0 {
-					f.checkDefPtrStore(label, meta.fieldKey, valTerm, nil, pos)
-				} else if valTerm != "" && meta.field != nil {
-					f.checkTetherEscape("storing "+f.evValLabel(bs, valID)+" in "+meta.field.Name(), valTerm, pos)
+				if f.hasFieldCollInvariants(meta.fieldKey) {
+					if bs.eg.compLits[meta.baseVal] {
+						deferCollCheck = true
+					} else {
+						var ft types.Type
+						if meta.field != nil {
+							ft = meta.field.Type()
+						}
+						f.checkFieldCollStore(label, meta.fieldKey, meta.owner, valTerm, ft, f.confined[meta.fieldKey], pos)
+					}
+				}
+				if !deferCollCheck {
+					if f.confined[meta.fieldKey] {
+						f.checkConfinedStore(label, meta.fieldKey, meta.baseKey, meta.owner, valTerm, nil, pos)
+					} else if len(f.defsOf(meta.fieldKey)) > 0 {
+						f.checkDefPtrStore(label, meta.fieldKey, valTerm, nil, pos)
+					} else if !f.hasFieldCollInvariants(meta.fieldKey) && valTerm != "" && meta.field != nil {
+						f.checkTetherEscape("storing "+f.evValLabel(bs, valID)+" in "+meta.field.Name(), valTerm, pos)
+					}
 				}
 			} else if valTerm != "" && meta.field != nil {
 				f.checkTetherEscape("storing "+f.evValLabel(bs, valID)+" in "+meta.field.Name(), valTerm, pos)
@@ -2025,6 +2111,16 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 						}
 						f.learnPureDefs(ct, cm.owner, pos)
 						if st, ok := under(ct).(*types.Struct); ok && cm.structKey == typeKey(ct) {
+							for fd := range st.Fields() {
+								fk := fieldKeyOf(cm.structKey, fd)
+								if f.hasFieldCollInvariants(fk) {
+									ft := cm.owner + "." + fd.Name()
+									f.checkFieldCollStore(fd.Name(), fk, cm.owner, ft, fd.Type(), f.confined[fk], pos)
+									if f.confined[fk] {
+										f.checkConfinedStore(fd.Name(), fk, cm.structKey, cm.owner, ft, nil, pos)
+									}
+								}
+							}
 							f.checkStructInvariants(cm.structKey, cm.owner, pos, f.checker.str(ct))
 							f.fillKey(cm.structKey, st, cm.owner, pos, true)
 						}
@@ -2037,6 +2133,10 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 			f.report(pos, "%s is const, so it can only be set when the struct is built", label)
 			return
 		}
+		if meta.constField != "" {
+			f.report(pos, "%s is part of the const field %s, so it can't be modified", label, meta.constField)
+			return
+		}
 		if meta.invKind != "" && meta.invDepth > 0 {
 			art := "an"
 			f.report(pos, "can't modify a field of %s directly because %s has %s %s; assign %s as a whole", label, meta.invName, art, meta.invKind, meta.invName)
@@ -2047,9 +2147,16 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 		if meta.fieldKey != "" {
 			f.evAccessKey(label, meta.owner, meta.fieldKey, pos, true)
 			f.checkFieldInvariants(meta.fieldKey, valTerm, pos, label)
+			if f.hasFieldCollInvariants(meta.fieldKey) {
+				var ft types.Type
+				if meta.field != nil {
+					ft = meta.field.Type()
+				}
+				f.checkFieldCollStore(label, meta.fieldKey, meta.owner, valTerm, ft, f.confined[meta.fieldKey], pos)
+			}
 			if f.confined[meta.fieldKey] {
 				f.checkConfinedStore(label, meta.fieldKey, meta.baseKey, meta.owner, valTerm, nil, pos)
-			} else if valTerm != "" {
+			} else if !f.hasFieldCollInvariants(meta.fieldKey) && valTerm != "" {
 				f.checkTetherEscape("storing into "+label, valTerm, pos)
 			}
 			if len(f.defsOf(meta.fieldKey)) > 0 {
@@ -2058,7 +2165,7 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 		} else if valTerm != "" {
 			f.checkTetherEscape("storing into "+label, valTerm, pos)
 		}
-		f.evCheckAncestorAccess(bs, meta.baseVal, pos, true)
+		f.evCheckAncestorAccess(bs, meta.baseVal, pos, true, false)
 		if meta.owner != "" && meta.behindPtr {
 			f.evCheckTetherAccess(label, meta.owner, pos, true)
 		}
@@ -2069,6 +2176,16 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 			nt := f.evFresh(bs.eg.fn, ev.Result, 40+ei, cleanLocal.Name())
 			f.st.env[cleanLocal] = nt
 			f.propagateTethers(nt, oldTerm)
+			if oldTerm != "" && bs.eg.slotVar[meta.baseVal] == cleanLocal {
+				if st, ok := cleanLocal.Type().Underlying().(*types.Struct); ok {
+					tk := typeKey(cleanLocal.Type())
+					for fd := range st.Fields() {
+						if fd != meta.field && f.consts[fieldKeyOf(tk, fd)] {
+							f.learn(eq(nt+"."+fd.Name(), oldTerm+"."+fd.Name()))
+						}
+					}
+				}
+			}
 		}
 		if ev.Flags&events.FlagWhole != 0 && valType != nil {
 			if cleanLocal == nil {
@@ -2094,6 +2211,9 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 			if meta.sliceLitT != nil && f.hasElemInvariants(meta.sliceLitT) {
 				f.checkElemInvariants(typeKey(meta.sliceLitT), valTerm, pos, f.checker.str(meta.sliceLitT))
 			}
+			if fm, _, ok := f.freshCollOf(meta.owner); ok && fm.kind == "sliceLit" {
+				fm.elems = append(fm.elems, valTerm)
+			}
 			return
 		}
 		label := meta.idxLabel
@@ -2103,10 +2223,14 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 		if label == "" {
 			label = f.evValLabel(bs, addrID)
 		}
+		if meta.constField != "" {
+			f.report(pos, "%s is part of the const field %s, so it can't be modified", label, meta.constField)
+			return
+		}
 		if meta.invKind != "" && meta.invDepth > 0 {
 			f.report(pos, "can't modify an element of %s directly because %s has an %s; assign %s as a whole", meta.label, meta.invName, meta.invKind, meta.invName)
 		}
-		f.evCheckAncestorAccess(bs, meta.baseVal, pos, true)
+		f.evCheckAncestorAccess(bs, meta.baseVal, pos, true, false)
 		if meta.owner != "" {
 			f.evCheckTetherAccess(meta.label, meta.owner, pos, true)
 		}
@@ -2115,6 +2239,12 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 		}
 		if baseTy := f.evValType(bs, meta.baseVal); baseTy != nil {
 			f.checkElemInvariants(typeKey(baseTy), valTerm, pos, label)
+		}
+		for _, th := range f.fieldElemTethers(meta.owner) {
+			f.checkFieldElemInvariants(th.field, th.owner, valTerm, pos, label)
+		}
+		if fm, _, ok := f.freshCollOf(meta.owner); ok {
+			fm.tainted = true
 		}
 		cleanLocal := f.evRootCleanLocalVar(bs, meta.baseVal)
 		if cleanLocal != nil {
@@ -2198,6 +2328,11 @@ func (f *fn) evBox(bs *evBlockState, ev events.Event) {
 	baseID := ev.OpByRole(events.RoleBase)
 	baseTerm := f.evValTerm(bs, baseID)
 	baseType := f.evValType(bs, baseID)
+
+	if ev.Sub == events.BoxInterface && baseTerm != "" {
+		f.evSetVal(bs, ev.Result, baseTerm)
+		return
+	}
 
 	id := f.evFresh(bs.eg.fn, ev.Result, 0, ev.Source)
 	if baseType != nil && !types.IsInterface(baseType) && !isPtr(baseType) && !evValFromWholeLoad(bs.eg, baseID) {
@@ -2544,18 +2679,25 @@ func (f *fn) evClosure(bs *evBlockState, ev events.Event) {
 							f.evCheckTetherAccess(f.evValLabel(bs, recvID), recvTerm, pos, write)
 						}
 					}
-					// Check lock field method value (`s.mu.Lock` / `s.mu.Unlock`).
-					if meta, ok := f.evAddrMetaOf(bs, recvID); ok && meta.fieldKey != "" && len(f.defsOf(meta.fieldKey)) > 0 {
+					// Check lock field method value (`s.mu.Lock` / `s.mu.Unlock`) and const field method value (`s.mu.csub.set`).
+					if meta, ok := f.evAddrMetaOf(bs, recvID); ok && !meta.isCompLit {
 						var ct *Contract
 						if target != nil {
 							ct = f.checker.contract(target)
 						}
-						if !(f.checker.funcNoEscape(target, ct, -1) && f.checker.funcNever(target, ct, -1, "write")) {
+						mut := !(f.checker.funcNoEscape(target, ct, -1) && f.checker.funcNever(target, ct, -1, "write"))
+						if mut && meta.fieldKey != "" && len(f.defsOf(meta.fieldKey)) > 0 {
 							mname := strings.TrimSuffix(ev.Func.Name, "$bound")
 							if meta.label != "" {
 								mname = meta.label + "." + mname
 							}
 							f.report(pos, "taking method value %s would let its rules be used through another name", mname)
+						} else if mut && meta.constField != "" {
+							mname := strings.TrimSuffix(ev.Func.Name, "$bound")
+							if meta.label != "" {
+								mname = meta.label + "." + mname
+							}
+							f.report(pos, "method value %s could change the const field %s", mname, meta.constField)
 						}
 					}
 				}
@@ -2769,17 +2911,21 @@ func (f *fn) evBinOp(bs *evBlockState, ev events.Event) {
 		f.evSetVal(bs, ev.Result, id)
 
 	case token.LSS, token.LEQ, token.GTR, token.GEQ:
-		if xt != "" && yt != "" && isIntType(xTy) {
+		if xt != "" && yt != "" && (isIntType(xTy) || isStringType(xTy)) {
+			mk := le
+			if isStringType(xTy) {
+				mk = sle
+			}
 			var a Atom
 			switch ev.Op {
 			case token.LSS:
-				a = le(xt, yt, -1)
+				a = mk(xt, yt, -1)
 			case token.LEQ:
-				a = le(xt, yt, 0)
+				a = mk(xt, yt, 0)
 			case token.GTR:
-				a = le(yt, xt, -1)
+				a = mk(yt, xt, -1)
 			case token.GEQ:
-				a = le(yt, xt, 0)
+				a = mk(yt, xt, 0)
 			}
 			bs.atoms[ev.Result] = a
 			if f.st.entails(a) {
@@ -2864,6 +3010,9 @@ func (f *fn) evProj(bs *evBlockState, ev events.Event) {
 			if bt := f.evValType(bs, baseID); bt != nil {
 				fk := fieldKeyOf(typeKey(bt), ev.Field)
 				f.giveFieldInvariants(fk, t, pos)
+				if f.hasFieldCollInvariants(fk) {
+					f.addTether(t, tether{tok: tok{name: fieldInvTok}, field: fk, owner: baseTerm})
+				}
 			}
 			if ths := f.st.tethersOf(baseTerm); len(ths) > 0 && typeContainsConfineable(resTy) {
 				f.addTethers(t, ths)
@@ -3065,15 +3214,18 @@ func (f *fn) evRecv(bs *evBlockState, ev events.Event) {
 				for t, h := range f.st.toks {
 					if h.guard[0] == eq(ok, "true") {
 						f.st.toks[t] = when(ne(valT, "nil"))
-					} else if h.and[0] != (Atom{}) {
-						changed := false
-						for i := range h.and {
-							if h.and[i] == eq(ok, "true") {
-								h.and[i] = ne(valT, "nil")
-								changed = true
+					} else if len(h.and) > 0 {
+						var and []Atom
+						for i, g := range h.and {
+							if g == eq(ok, "true") {
+								if and == nil {
+									and = slices.Clone(h.and)
+								}
+								and[i] = ne(valT, "nil")
 							}
 						}
-						if changed {
+						if and != nil {
+							h.and = and
 							f.st.toks[t] = h
 						}
 					}
@@ -3139,6 +3291,11 @@ func (f *fn) evRange(bs *evBlockState, ev events.Event) {
 		f.evCheckTetherAccess(f.evValLabel(bs, baseID), baseTerm, pos, false)
 	}
 	id := f.evFresh(bs.eg.fn, ev.Result, 0, "iter")
+	if baseTerm != "" {
+		if ths := f.fieldMapTethers(baseTerm); len(ths) > 0 {
+			f.addTethers(id, ths)
+		}
+	}
 	f.evSetVal(bs, ev.Result, id)
 }
 
@@ -3154,13 +3311,19 @@ func (f *fn) evNext(bs *evBlockState, ev events.Event) {
 		if iv := bs.eg.fn.ValOf(iterID); iv != nil && iv.Kind == events.ValLocal && iv.DefBlock >= 0 {
 			idef := bs.eg.fn.Blocks[iv.DefBlock].Events[iv.DefEvent]
 			if idef.Kind == events.Range {
-				if baseTy := f.evValType(bs, idef.OpByRole(events.RoleBase)); baseTy != nil {
+				rBaseID := idef.OpByRole(events.RoleBase)
+				if baseTy := f.evValType(bs, rBaseID); baseTy != nil {
 					if m, ok := under(baseTy).(*types.Map); ok {
 						f.recordKind(kT, m.Key())
 						f.learnTypeBounds(kT, m.Key())
 						f.recordKind(vT, m.Elem())
 						f.learnTypeBounds(vT, m.Elem())
 						f.giveMapInvariants(typeKey(baseTy), kT, vT, []Atom{eq(okT, "true")}, pos)
+						if it := f.evValTerm(bs, iterID); it != "" {
+							for _, th := range f.fieldMapTethers(it) {
+								f.giveFieldMapInvariants(th.field, th.owner, kT, vT, []Atom{eq(okT, "true")}, pos)
+							}
+						}
 					}
 				}
 			}
@@ -3243,7 +3406,7 @@ func (f *fn) evIf(bs *evBlockState, ev events.Event) []*state {
 			cdef := bs.eg.fn.Blocks[cv.DefBlock].Events[cv.DefEvent]
 			if cdef.Kind == events.Extract && cdef.FieldIndex == 1 {
 				baseID := cdef.OpByRole(events.RoleBase)
-				if m, ok := bs.eg.mapLoads[baseID]; ok && m.mapKey != "" {
+				if m, ok := bs.eg.mapLoads[baseID]; ok && (m.mapKey != "" || len(f.fieldMapTethers(m.mapTerm)) > 0) {
 					keyT := m.keyTerm
 					if t := f.evValTerm(bs, m.keyVal); t != "" {
 						keyT = t
@@ -3254,7 +3417,12 @@ func (f *fn) evIf(bs *evBlockState, ev events.Event) []*state {
 					}
 					saved := f.st
 					f.st = yes
-					f.giveMapInvariants(m.mapKey, keyT, valT, nil, ev.Pos)
+					if m.mapKey != "" {
+						f.giveMapInvariants(m.mapKey, keyT, valT, nil, ev.Pos)
+					}
+					for _, th := range f.fieldMapTethers(m.mapTerm) {
+						f.giveFieldMapInvariants(th.field, th.owner, keyT, valT, nil, ev.Pos)
+					}
 					f.st = saved
 				} else if as, ok := bs.eg.asserts[baseID]; ok {
 					bt := as.baseTerm
@@ -3672,7 +3840,7 @@ func evIsNillableType(t types.Type) bool {
 	return false
 }
 
-func (f *fn) evCheckAncestorAccess(bs *evBlockState, id events.ValID, pos token.Pos, write bool) {
+func (f *fn) evCheckAncestorAccess(bs *evBlockState, id events.ValID, pos token.Pos, write, constLeaf bool) {
 	cur := id
 	for depth := 0; depth < 8 && cur != 0; depth++ {
 		m, ok := f.evAddrMetaOf(bs, cur)
@@ -3684,7 +3852,7 @@ func (f *fn) evCheckAncestorAccess(bs *evBlockState, id events.ValID, pos token.
 				return
 			}
 			checkedKey := false
-			if m.baseKey != "" && (write || !f.consts[m.fieldKey]) {
+			if m.baseKey != "" && (write || (!f.consts[m.fieldKey] && !constLeaf)) {
 				if f.hasAccessKey(m.baseKey) {
 					checkedKey = true
 				}

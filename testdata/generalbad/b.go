@@ -1242,14 +1242,22 @@ type badPureS struct {
 	arr [4]int
 }
 
-//pact:pure // want "pure can only be used on a method"
-func badPureFunc() int { return 1 }
+//pact:pure // want "pure parameter .* must be a value type"
+func badPurePtrParam(p *int) int { return 1 }
 
 //pact:pure // want "pure requires a value receiver"
 func (s *badPureS) badPurePtrRecv() int { return 0 }
 
-//pact:pure // want "pure methods must take no arguments"
-func (s badPureS) badPureArgs(x int) int { return x }
+//pact:pure // want "pure parameter .* must be a value type"
+func (s badPureS) badPureSliceArg(xs []int) int { return len(xs) }
+
+//pact:pure // want "pure functions can't be variadic"
+func badPureVariadic(xs ...int) int { return len(xs) }
+
+//pact:pure // want "pure functions can't have type parameters"
+func badPureGeneric[T any](x T) int { return 0 }
+
+func badNonPureHelper() int { return 1 }
 
 //pact:pure // want "pure methods must return exactly one value"
 func (s badPureS) badPureTwoResults() (int, int) { return 0, 1 }
@@ -1300,7 +1308,7 @@ func (s badPureS) badPureAddr() *int {
 
 //pact:pure
 func (s badPureS) badPureCallNonPure() int {
-	return badPureFunc() // want "can't call non-pure"
+	return badNonPureHelper() // want "can't call non-pure"
 }
 
 //pact:pure
@@ -4409,4 +4417,171 @@ func badLitShortCircuitMut(c bool) int {
 	x := 1
 	p := badLitPair{a: x, b: badEvalB2I(c && badEvalZero(&x))}
 	return 10 / p.a // want "badLitShortCircuitMut is nopanic, but dividing by p.a may panic"
+}
+
+// ---- Guarded clauses in //pact:fact ... if ----
+
+//pact:fact badGInner(n int)
+//pact:fact badGOuter(has bool, a int, b int) if a > 0 && (badGInner(b) if has)
+
+//pact:requires a > 0
+func badMintGOuterUnchecked(has bool, a, b int) {
+	//pact:assume badGOuter(has, a, b) // want "badGInner.*isn't established"
+}
+
+//pact:requires badGInner(n)
+func badNeedGInner(n int) {}
+
+//pact:requires badGOuter(has, a, b)
+func badUseGOuterUnguarded(has bool, a, b int) {
+	badNeedGInner(b) // want "badGInner.*holds only if has == true"
+}
+
+// ---- Multi-arg //pact:pure and string ordering ----
+
+//pact:invariant Start < End
+type badKeyRange struct {
+	//pact:const
+	Start string
+	//pact:const
+	End string
+}
+
+//pact:pure
+func (r badKeyRange) Contains(k string) bool {
+	return r.Start <= k && k < r.End
+}
+
+//pact:requires r.Contains(k)
+func badNeedInRange(r badKeyRange, k string) {}
+
+func badStrOrderCases(a, b string, r badKeyRange) {
+	_ = badKeyRange{Start: "z", End: "a"} // want "invariant on badKeyRange requires"
+	_ = badKeyRange{Start: "a", End: "a"} // want "invariant on badKeyRange requires"
+	if a <= b {
+		_ = badKeyRange{Start: a, End: b} // want "invariant on badKeyRange requires"
+	}
+	if r.Start <= a {
+		badNeedInRange(r, a) // want "requires r.Contains"
+	}
+}
+
+// ---- Context-bound collection invariants on struct fields ----
+
+//pact:fact badTxnLocked(txn int, slot int)
+
+type badNonConstSibling struct {
+	txn int
+	//pact:invariant badTxnLocked(txn, v) // want "must be marked //pact:const"
+	shards []int
+}
+
+type badTxnLocks struct {
+	//pact:const
+	txn int
+	//pact:invariant badTxnLocked(txn, v)
+	shards []int
+	//pact:invariant badTxnLocked(txn, v) && len(k) > 0
+	byName map[string]int
+}
+
+func badMutateSlice(xs []int) {
+	if len(xs) > 0 {
+		xs[0] = 0
+	}
+}
+
+//pact:requires badTxnLocked(txn, s1)
+func badTxnLocksMisuse(txn, txn2, s1, badSlot int, ext []int) []int {
+	_ = badTxnLocks{txn: txn, shards: []int{badSlot}} // want "element invariant on shards requires badTxnLocked"
+	_ = badTxnLocks{txn: txn, shards: ext}            // want "may bypass its element invariant"
+	_ = badTxnLocks{txn: txn, shards: make([]int, 2)} // want "element invariant on shards requires badTxnLocked"
+	m := make(map[string]int)
+	m[""] = s1
+	_ = badTxnLocks{txn: txn, byName: m} // want "map invariant on byName requires"
+	tl := badTxnLocks{txn: txn, shards: []int{s1}}
+	tl.shards = append(tl.shards, badSlot) // want "element invariant on tl.shards requires badTxnLocked"
+	tl.shards[0] = badSlot                 // want "element invariant on tl.shards\[0\] requires badTxnLocked"
+	tl.byName = make(map[string]int)
+	tl.byName["k"] = badSlot                                    // want "map invariant on tl.byName\[.*\] requires badTxnLocked"
+	badMutateSlice(tl.shards)                                   // want "could break the invariant on shards"
+	_ = badTxnLocks{txn: txn2, shards: slices.Clone(tl.shards)} // want "would bypass its element invariant"
+	_ = slices.Delete(tl.shards, 0, 1)                          // want "element invariant on tl.shards requires badTxnLocked"
+	return tl.shards                                            // want "returning tl.shards would escape the invariant on shards"
+}
+
+// ---- //pact:const by-value part writes ----
+
+type badConstCfg struct {
+	limit int
+	in    struct{ y int }
+	arr   [2]int
+}
+
+func (c *badConstCfg) setLimit(v int) { c.limit = v }
+
+type badConstServer struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		//pact:const
+		ccfg badConstCfg
+		//pact:const
+		ccfgs [2]badConstCfg
+		//pact:const
+		carr [2]int
+	}
+}
+
+func (s *badConstServer) badWriteConstPartField() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.ccfg.limit = 1 // want "is part of the const field s.mu.ccfg"
+}
+
+func (s *badConstServer) badWriteConstPartNested() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.ccfg.in.y = 1 // want "is part of the const field s.mu.ccfg"
+}
+
+func (s *badConstServer) badWriteConstPartArrElem() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.ccfg.arr[1] = 1 // want "is part of the const field s.mu.ccfg"
+}
+
+func (s *badConstServer) badWriteConstArrElem() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.ccfgs[0].limit = 1 // want "is part of the const field s.mu.ccfgs"
+}
+
+func (s *badConstServer) badWriteConstMethodNoLock() {
+	s.mu.ccfg.setLimit(1) // want "calling setLimit on s.mu.ccfg could change the const field s.mu.ccfg"
+}
+
+func (s *badConstServer) badWriteConstMethodLocked() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.ccfgs[1].setLimit(2) // want "calling setLimit on s.mu.ccfgs\[1\] could change the const field s.mu.ccfgs"
+}
+
+func (s *badConstServer) badWriteConstMethodVal() {
+	fn := s.mu.ccfg.setLimit // want "method value s.mu.ccfg.setLimit could change the const field s.mu.ccfg"
+	fn(1)
+}
+
+func (s *badConstServer) badWriteConstDeferMethod() {
+	defer s.mu.ccfg.setLimit(1) // want "calling setLimit on s.mu.ccfg could change the const field s.mu.ccfg"
+}
+
+func (s *badConstServer) badWriteConstPartPtr() {
+	p := &s.mu.ccfg.limit // want "a pointer to s.mu.ccfg.limit could change the const field s.mu.ccfg"
+	*p = 1
+}
+
+func (s *badConstServer) badWriteConstArrSlice() {
+	t := s.mu.carr[:] // want "a pointer to the const field s.mu.carr could change it"
+	t[0] = 1
 }

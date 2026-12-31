@@ -60,23 +60,25 @@ var prelude string
 // including those of its imports, but not those that are visible everywhere.
 // Slices are sorted, so encoding is stable.
 type exports struct {
-	Contracts        []named[Contract]
-	Tokens           []named[TokenDecl]
-	Defs             []named[Def]    // by token@field
-	Ops              []named[TypeOp] // by type#operation
-	Invariants       []Invariant
-	StructInvariants []Invariant
-	ZeroUnsafeInv    []string
-	ElemInvariants   []Invariant
-	ZeroUnsafeElem   []string
-	MapInvariants    []Invariant
-	PureZero         []named[string]
-	Rules            []Rule
-	Consts           []string
-	Confined         []string
-	Owned            []string
-	Recovers         []string
-	HiddenStrict     []hiddenStrictMethod
+	Contracts           []named[Contract]
+	Tokens              []named[TokenDecl]
+	Defs                []named[Def]    // by token@field
+	Ops                 []named[TypeOp] // by type#operation
+	Invariants          []Invariant
+	StructInvariants    []Invariant
+	ZeroUnsafeInv       []string
+	ElemInvariants      []Invariant
+	ZeroUnsafeElem      []string
+	MapInvariants       []Invariant
+	FieldElemInvariants []Invariant
+	FieldMapInvariants  []Invariant
+	PureZero            []named[string]
+	Rules               []Rule
+	Consts              []string
+	Confined            []string
+	Owned               []string
+	Recovers            []string
+	HiddenStrict        []hiddenStrictMethod
 }
 
 // hiddenStrictMethod describes a strict method (or promoted defsOf method) on
@@ -266,16 +268,19 @@ type Invariant struct {
 }
 
 type pureDef struct {
-	method string
-	rhs    term   // over recvPH, when cmp is zero and conj/disj are empty
-	cmp    Atom   // non-zero when body is a single comparison or !x
-	conj   []Atom // non-empty when body is "return a && b ..."
-	disj   []Atom // non-empty when body is "return a || b ..."
+	method  string
+	hasRecv bool
+	nParams int
+	rhs     term   // over recvPH and ‹p0›..., when cmp is zero and conj/disj are empty
+	cmp     Atom   // non-zero when body is a single comparison or !x
+	conj    []Atom // non-empty when body is "return a && b ..."
+	disj    []Atom // non-empty when body is "return a || b ..."
 }
 
 const (
 	valuePH = idOpen + "v" + idClose
 	keyPH   = idOpen + "k" + idClose
+	ownerPH = idOpen + "o" + idClose
 	chanPH  = idOpen + "c" + idClose
 	okPH    = idOpen + "ok" + idClose
 )
@@ -286,49 +291,54 @@ type checker struct {
 	info  *types.Info
 	files []*ast.File
 
-	contracts        map[string]*Contract
-	tokens           map[string]*TokenDecl
-	defs             map[string]*Def
-	ops              map[string]*TypeOp
-	invariants       map[string][]Invariant       // by fieldKey
-	structInvariants map[string][]Invariant       // multi-field const invariants by struct typeKey
-	zeroUnsafeInv    map[string]bool              // struct typeKeys whose zero value breaks an invariant
-	elemInvariants   map[string][]Invariant       // by slice typeKey
-	mapInvariants    map[string][]Invariant       // by map typeKey
-	varInvariants    map[*types.Var][]Invariant   // by local variable
-	loopInvs         map[ast.Stmt][]directive     // //pact:invariant on for/range loops
-	noPanicSpans     [][2]token.Pos               // //pact:assume nopanic on statements or blocks
-	litDirs          map[*ast.FuncLit][]directive // contract directives attached to a function literal
-	litVar           map[*ast.FuncLit]*types.Var  // local variable declared with v := func(...) or var v = func(...)
-	zeroUnsafeElem   map[string]bool              // slice typeKeys whose element zero value breaks an invariant
-	pure             map[string]bool              // pure method funcKeys
-	pureDefs         map[string][]pureDef         // intra-package pure defining equations by receiver typeKey
-	pureZero         map[string]term              // constant result of pure method on zero receiver, by funcKey
-	rules            *[]Rule
-	consts           map[string]bool
-	confined         map[string]bool
-	owned            map[string]bool
-	assumedConsts    map[string]bool
-	recovers         map[string]bool
-	special          map[string]bool // types with operations or marked fields
+	contracts           map[string]*Contract
+	tokens              map[string]*TokenDecl
+	defs                map[string]*Def
+	ops                 map[string]*TypeOp
+	invariants          map[string][]Invariant       // by fieldKey
+	structInvariants    map[string][]Invariant       // multi-field const invariants by struct typeKey
+	zeroUnsafeInv       map[string]bool              // struct typeKeys whose zero value breaks an invariant
+	elemInvariants      map[string][]Invariant       // by slice typeKey
+	mapInvariants       map[string][]Invariant       // by map typeKey
+	fieldElemInvariants map[string][]Invariant       // context-bound slice field element invariants by fieldKey
+	fieldMapInvariants  map[string][]Invariant       // context-bound map field element invariants by fieldKey
+	varInvariants       map[*types.Var][]Invariant   // by local variable
+	loopInvs            map[ast.Stmt][]directive     // //pact:invariant on for/range loops
+	noPanicSpans        [][2]token.Pos               // //pact:assume nopanic on statements or blocks
+	litDirs             map[*ast.FuncLit][]directive // contract directives attached to a function literal
+	litVar              map[*ast.FuncLit]*types.Var  // local variable declared with v := func(...) or var v = func(...)
+	zeroUnsafeElem      map[string]bool              // slice typeKeys whose element zero value breaks an invariant
+	pure                map[string]bool              // pure function/method funcKeys
+	pureDefs            map[string][]pureDef         // intra-package 0-arg pure defining equations by receiver typeKey
+	pureCallDefs        map[string]pureDef           // intra-package pure defining equations by funcKey (including multi-arg & free funcs)
+	pureZero            map[string]term              // constant result of pure method on zero receiver, by funcKey
+	rules               *[]Rule
+	consts              map[string]bool
+	confined            map[string]bool
+	owned               map[string]bool
+	assumedConsts       map[string]bool
+	recovers            map[string]bool
+	special             map[string]bool // types with operations or marked fields
 
-	side                 map[string]*types.Package // packages whose contracts apply everywhere
-	sidePaths            map[string]bool
-	sideDefs             map[string]bool
-	sideOps              map[string]bool
-	sideConsts           map[string]bool
-	sideConfined         map[string]bool
-	sideOwned            map[string]bool
-	sideInvariants       map[string]bool
-	sideStructInvariants map[string]bool
-	sideZeroUnsafeInv    map[string]bool
-	sideElemInvariants   map[string]bool
-	sideZeroUnsafeElem   map[string]bool
-	sideMapInvariants    map[string]bool
-	sideRules            map[string]bool
-	distrust             map[string]bool
-	workspace            string
-	reading              string // the side package being read, or ""
+	side                    map[string]*types.Package // packages whose contracts apply everywhere
+	sidePaths               map[string]bool
+	sideDefs                map[string]bool
+	sideOps                 map[string]bool
+	sideConsts              map[string]bool
+	sideConfined            map[string]bool
+	sideOwned               map[string]bool
+	sideInvariants          map[string]bool
+	sideStructInvariants    map[string]bool
+	sideZeroUnsafeInv       map[string]bool
+	sideElemInvariants      map[string]bool
+	sideZeroUnsafeElem      map[string]bool
+	sideMapInvariants       map[string]bool
+	sideFieldElemInvariants map[string]bool
+	sideFieldMapInvariants  map[string]bool
+	sideRules               map[string]bool
+	distrust                map[string]bool
+	workspace               string
+	reading                 string // the side package being read, or ""
 
 	externs         map[ast.Expr]bool
 	body            map[token.Pos]directive // directives inside function bodies
@@ -402,12 +412,12 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 	c := &checker{
 		pass: pass, pkg: pass.Pkg, info: pass.TypesInfo, files: pass.Files, workspace: workspace, auditMode: auditMode,
 		contracts: map[string]*Contract{}, tokens: map[string]*TokenDecl{}, defs: map[string]*Def{}, ops: map[string]*TypeOp{},
-		invariants: map[string][]Invariant{}, structInvariants: map[string][]Invariant{}, zeroUnsafeInv: map[string]bool{}, elemInvariants: map[string][]Invariant{}, zeroUnsafeElem: map[string]bool{}, mapInvariants: map[string][]Invariant{}, varInvariants: map[*types.Var][]Invariant{}, loopInvs: map[ast.Stmt][]directive{}, litDirs: map[*ast.FuncLit][]directive{}, litVar: map[*ast.FuncLit]*types.Var{}, pure: map[string]bool{}, pureDefs: map[string][]pureDef{}, pureZero: map[string]term{},
+		invariants: map[string][]Invariant{}, structInvariants: map[string][]Invariant{}, zeroUnsafeInv: map[string]bool{}, elemInvariants: map[string][]Invariant{}, zeroUnsafeElem: map[string]bool{}, mapInvariants: map[string][]Invariant{}, fieldElemInvariants: map[string][]Invariant{}, fieldMapInvariants: map[string][]Invariant{}, varInvariants: map[*types.Var][]Invariant{}, loopInvs: map[ast.Stmt][]directive{}, litDirs: map[*ast.FuncLit][]directive{}, litVar: map[*ast.FuncLit]*types.Var{}, pure: map[string]bool{}, pureDefs: map[string][]pureDef{}, pureCallDefs: map[string]pureDef{}, pureZero: map[string]term{},
 		rules:  new([]Rule),
 		consts: map[string]bool{}, assumedConsts: map[string]bool{}, confined: map[string]bool{}, owned: map[string]bool{}, recovers: map[string]bool{}, special: map[string]bool{},
 		side: map[string]*types.Package{}, sidePaths: map[string]bool{},
 		sideDefs: map[string]bool{}, sideOps: map[string]bool{}, sideConsts: map[string]bool{}, sideConfined: map[string]bool{}, sideOwned: map[string]bool{},
-		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{}, sideRules: map[string]bool{},
+		sideInvariants: map[string]bool{}, sideStructInvariants: map[string]bool{}, sideZeroUnsafeInv: map[string]bool{}, sideElemInvariants: map[string]bool{}, sideZeroUnsafeElem: map[string]bool{}, sideMapInvariants: map[string]bool{}, sideFieldElemInvariants: map[string]bool{}, sideFieldMapInvariants: map[string]bool{}, sideRules: map[string]bool{},
 		distrust: map[string]bool{},
 		externs:  map[ast.Expr]bool{}, body: map[token.Pos]directive{}, used: map[token.Pos]bool{}, seen: map[errKey]bool{},
 		addrs: map[*types.Var]*types.Var{}, inferredNoPanic: map[*types.Func]noPanicFact{}, inferredNever: map[*types.Func]neverFact{}, inferredShallow: map[*types.Func]shallowEscapeFact{}, neverClosed: map[*types.Var]bool{},
@@ -467,6 +477,12 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 		}
 		for _, inv := range e.MapInvariants {
 			c.addMapInvariant(inv)
+		}
+		for _, inv := range e.FieldElemInvariants {
+			c.addFieldElemInvariant(inv)
+		}
+		for _, inv := range e.FieldMapInvariants {
+			c.addFieldMapInvariant(inv)
 		}
 		for _, pz := range e.PureZero {
 			c.pureZero[pz.Key] = pz.V
@@ -534,6 +550,12 @@ func run(pass *analysis.Pass, workspace string, files fs.FS, auditMode bool, eve
 	}
 	for k := range c.mapInvariants {
 		markSpecial(k)
+	}
+	for k := range c.fieldElemInvariants {
+		markSpecial(k[:strings.LastIndex(k, ".")])
+	}
+	for k := range c.fieldMapInvariants {
+		markSpecial(k[:strings.LastIndex(k, ".")])
 	}
 	if len(c.zeroUnsafeInv) > 0 {
 		c.hasAnyNewReq = true
@@ -785,6 +807,31 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 		flush(len(ct))
 		return changed
 	}
+	var addTermPkgs func(t term) bool
+	addTermPkgs = func(t term) bool {
+		changed := false
+		if head, args, ok := parseCallTerm(t); ok {
+			if fk, isFn := strings.CutPrefix(head, "fn:"); isFn {
+				if addPkg(stripDots(fk, 1)) {
+					changed = true
+				}
+			} else if recv, _, ok2 := splitTopField(head); ok2 {
+				if addTermPkgs(recv) {
+					changed = true
+				}
+			}
+			for _, a := range args {
+				if addTermPkgs(a) {
+					changed = true
+				}
+			}
+			return changed
+		}
+		if base, _, ok := splitTopField(t); ok {
+			return addTermPkgs(base)
+		}
+		return false
+	}
 	var addAssertPkgs func(a Assert) bool
 	addAssertPkgs = func(a Assert) bool {
 		changed := false
@@ -795,6 +842,19 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 		}
 		if a.Place != "" {
 			if addPkg(stripDots(a.Place, 2)) {
+				changed = true
+			}
+		}
+		for _, arg := range a.Args {
+			if addTermPkgs(arg) {
+				changed = true
+			}
+		}
+		for _, cmp := range a.Cmp {
+			if addTermPkgs(cmp.A) {
+				changed = true
+			}
+			if addTermPkgs(cmp.B) {
 				changed = true
 			}
 		}
@@ -896,6 +956,11 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 					changed = true
 				}
 			}
+			for _, w := range td.When {
+				if addAssertPkgs(w.A) {
+					changed = true
+				}
+			}
 		}
 		for k, d := range c.defs {
 			if c.sideDefs[k] || !keyInReach(d.Field, reach, 2) {
@@ -937,13 +1002,16 @@ func (c *checker) reachableExportPkgs() map[string]bool {
 		for _, m := range []struct {
 			invs map[string][]Invariant
 			side map[string]bool
+			dots int
 		}{
-			{c.structInvariants, c.sideStructInvariants},
-			{c.elemInvariants, c.sideElemInvariants},
-			{c.mapInvariants, c.sideMapInvariants},
+			{c.structInvariants, c.sideStructInvariants, 1},
+			{c.elemInvariants, c.sideElemInvariants, 1},
+			{c.mapInvariants, c.sideMapInvariants, 1},
+			{c.fieldElemInvariants, c.sideFieldElemInvariants, 2},
+			{c.fieldMapInvariants, c.sideFieldMapInvariants, 2},
 		} {
 			for k, invs := range m.invs {
-				if m.side[k] || !keyInReach(k, reach, 1) {
+				if m.side[k] || !keyInReach(k, reach, m.dots) {
 					continue
 				}
 				for _, inv := range invs {
@@ -1093,6 +1161,26 @@ func (c *checker) export() {
 		})
 		e.MapInvariants = append(e.MapInvariants, invs...)
 	}
+	for _, k := range slices.Sorted(maps.Keys(c.fieldElemInvariants)) {
+		if c.sideFieldElemInvariants[k] || !keyInReach(k, reach, 2) {
+			continue
+		}
+		invs := slices.Clone(c.fieldElemInvariants[k])
+		slices.SortFunc(invs, func(a, b Invariant) int {
+			return strings.Compare(invariantKey(a), invariantKey(b))
+		})
+		e.FieldElemInvariants = append(e.FieldElemInvariants, invs...)
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.fieldMapInvariants)) {
+		if c.sideFieldMapInvariants[k] || !keyInReach(k, reach, 2) {
+			continue
+		}
+		invs := slices.Clone(c.fieldMapInvariants[k])
+		slices.SortFunc(invs, func(a, b Invariant) int {
+			return strings.Compare(invariantKey(a), invariantKey(b))
+		})
+		e.FieldMapInvariants = append(e.FieldMapInvariants, invs...)
+	}
 	for _, k := range slices.Sorted(maps.Keys(c.pureZero)) {
 		if keyInReach(k, reach, 2) {
 			e.PureZero = append(e.PureZero, named[string]{Key: k, V: c.pureZero[k]})
@@ -1179,7 +1267,7 @@ func (c *checker) export() {
 	}
 	if len(e.Contracts) == 0 && len(e.Tokens) == 0 && len(e.Defs) == 0 && len(e.Ops) == 0 &&
 		len(e.Invariants) == 0 && len(e.StructInvariants) == 0 && len(e.ZeroUnsafeInv) == 0 &&
-		len(e.ElemInvariants) == 0 && len(e.ZeroUnsafeElem) == 0 && len(e.MapInvariants) == 0 && len(e.PureZero) == 0 &&
+		len(e.ElemInvariants) == 0 && len(e.ZeroUnsafeElem) == 0 && len(e.MapInvariants) == 0 && len(e.FieldElemInvariants) == 0 && len(e.FieldMapInvariants) == 0 && len(e.PureZero) == 0 &&
 		len(e.Rules) == 0 && len(e.Consts) == 0 && len(e.Confined) == 0 && len(e.Owned) == 0 && len(e.Recovers) == 0 &&
 		len(e.HiddenStrict) == 0 {
 		return
@@ -1235,6 +1323,18 @@ func (c *checker) addElemInvariant(inv Invariant) {
 func (c *checker) addMapInvariant(inv Invariant) {
 	if !slices.ContainsFunc(c.mapInvariants[inv.Field], func(o Invariant) bool { return invariantEqual(o, inv) }) {
 		c.mapInvariants[inv.Field] = append(c.mapInvariants[inv.Field], inv)
+	}
+}
+
+func (c *checker) addFieldElemInvariant(inv Invariant) {
+	if !slices.ContainsFunc(c.fieldElemInvariants[inv.Field], func(o Invariant) bool { return invariantEqual(o, inv) }) {
+		c.fieldElemInvariants[inv.Field] = append(c.fieldElemInvariants[inv.Field], inv)
+	}
+}
+
+func (c *checker) addFieldMapInvariant(inv Invariant) {
+	if !slices.ContainsFunc(c.fieldMapInvariants[inv.Field], func(o Invariant) bool { return invariantEqual(o, inv) }) {
+		c.fieldMapInvariants[inv.Field] = append(c.fieldMapInvariants[inv.Field], inv)
 	}
 }
 
@@ -2374,7 +2474,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 				c.errorf(d.pos, "a token can't have both = and if")
 				continue
 			}
-		} else if h, cond, ok := splitKeyword(text, "if", true); ok {
+		} else if h, cond, ok := splitKeyword(text, "if", false); ok {
 			head, condText, hasCond = h, cond, true
 		}
 		name, params, ok := strings.Cut(head, "(")
@@ -2455,24 +2555,80 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 					}
 					return noNames(n)
 				}}
-				as, err := k.asserts(condText)
-				if err != nil {
-					c.errorf(d.pos, "%s: %v", name, err)
-					return
-				}
+				var ifAs []Assert
+				var whenAs []GuardedAssert
 				bad := false
-				for _, a := range as {
-					if len(a.Or) > 0 {
-						c.errorf(d.pos, "a token's if condition can't offer a choice")
-						bad = true
+				for _, part := range splitTopAnd(condText) {
+					part = stripOuterParens(part)
+					if body, guard, ok := splitKeyword(part, "if", true); ok {
+						if _, _, extra := splitKeyword(body, "if", true); extra {
+							c.errorf(d.pos, "%s: a guarded clause can only have one if", name)
+							bad = true
+							continue
+						}
+						guardAs, err := k.asserts(guard)
+						if err != nil {
+							c.errorf(d.pos, "%s: %v", name, err)
+							bad = true
+							continue
+						}
+						var guardAtoms []Atom
+						for _, ga := range guardAs {
+							if len(ga.Cmp) != 1 {
+								c.errorf(d.pos, "%s: conditions are comparisons joined by &&", name)
+								bad = true
+								break
+							}
+							guardAtoms = append(guardAtoms, ga.Cmp[0])
+						}
+						if bad {
+							continue
+						}
+						slices.SortFunc(guardAtoms, cmpAtom)
+						bodyAs, err := k.asserts(body)
+						if err != nil {
+							c.errorf(d.pos, "%s: %v", name, err)
+							bad = true
+							continue
+						}
+						for _, a := range bodyAs {
+							if len(a.Or) > 0 {
+								c.errorf(d.pos, "a token's if condition can't offer a choice")
+								bad = true
+							}
+							if a.Token != "" && c.kind(a.Token) != Fact {
+								c.errorf(d.pos, "a token's if condition can only mention facts and comparisons")
+								bad = true
+							}
+							if !bad {
+								whenAs = append(whenAs, GuardedAssert{A: a, If: guardAtoms})
+							}
+						}
+						continue
 					}
-					if a.Token != "" && c.kind(a.Token) != Fact {
-						c.errorf(d.pos, "a token's if condition can only mention facts and comparisons")
+					as, err := k.asserts(part)
+					if err != nil {
+						c.errorf(d.pos, "%s: %v", name, err)
 						bad = true
+						continue
+					}
+					for _, a := range as {
+						if len(a.Or) > 0 {
+							c.errorf(d.pos, "a token's if condition can't offer a choice")
+							bad = true
+						}
+						if a.Token != "" && c.kind(a.Token) != Fact {
+							c.errorf(d.pos, "a token's if condition can only mention facts and comparisons")
+							bad = true
+						}
+						if !bad {
+							ifAs = append(ifAs, a)
+						}
 					}
 				}
 				if !bad {
-					td.If = as
+					td.If = ifAs
+					td.When = whenAs
 				}
 			}
 		}
@@ -2485,7 +2641,7 @@ func (c *checker) collect() map[*ast.FuncDecl]*Contract {
 		defs[td]()
 	}
 	for _, inv := range invs {
-		c.invariant(inv.stKey, inv.f, inv.d)
+		c.invariant(inv.st, inv.stKey, inv.f, inv.d)
 	}
 	for _, inv := range typeInvs {
 		c.typeInvariant(inv.n, inv.d)
@@ -3609,6 +3765,7 @@ func (c *checker) conversions() {
 	}
 	needInstances := needMethodRefines || hasChanOp || len(c.special) > 0 ||
 		len(c.elemInvariants) > 0 || len(c.mapInvariants) > 0 ||
+		len(c.fieldElemInvariants) > 0 || len(c.fieldMapInvariants) > 0 ||
 		len(c.invariants) > 0 || len(c.structInvariants) > 0 || len(c.consts) > 0
 
 	if needMethodRefines || hasChanOp {

@@ -2,6 +2,7 @@ package check
 
 import (
 	"fmt"
+	"go/constant"
 	"testing"
 )
 
@@ -55,5 +56,78 @@ func TestTheoryFoldIntConsts(t *testing.T) {
 	}
 	if d, ok := th.dist(intTerm(200), "v"); !ok || d != 0 {
 		t.Fatalf("dist(200, v) = (%d, %v), want (0, true)", d, ok)
+	}
+}
+
+func TestTheoryStringOrder(t *testing.T) {
+	// Transitivity: a < b && b <= c => a < c, a <= c, a != c.
+	th := newTheory(map[Atom]bool{
+		sle("a", "b", -1): true,
+		sle("b", "c", 0):  true,
+	})
+	if th.dead {
+		t.Fatal("unexpected dead state")
+	}
+	if !th.entails(sle("a", "c", -1)) {
+		t.Fatal("expected a < c")
+	}
+	if !th.entails(sle("a", "c", 0)) {
+		t.Fatal("expected a <= c")
+	}
+	if !th.entails(ne("a", "c")) {
+		t.Fatal("expected a != c")
+	}
+	if th.entails(sle("b", "c", -1)) {
+		t.Fatal("should not entail strict b < c from b <= c")
+	}
+
+	// Antisymmetry: a <= b && b <= a => a == b.
+	thEq := newTheory(map[Atom]bool{
+		sle("a", "b", 0): true,
+		sle("b", "a", 0): true,
+	})
+	if thEq.dead {
+		t.Fatal("unexpected dead state for a <= b && b <= a")
+	}
+	if !thEq.entails(eq("a", "b")) {
+		t.Fatal("expected a == b from a <= b && b <= a")
+	}
+
+	// Strict cycle is dead: a < b && b <= a.
+	thDead := newTheory(map[Atom]bool{
+		sle("a", "b", -1): true,
+		sle("b", "a", 0):  true,
+	})
+	if !thDead.dead {
+		t.Fatal("expected dead state for a < b && b <= a")
+	}
+
+	// Tightening with !=: a <= b && a != b => a < b.
+	thTight := newTheory(map[Atom]bool{
+		sle("a", "b", 0): true,
+		ne("a", "b"):     true,
+	})
+	if !thTight.entails(sle("a", "b", -1)) {
+		t.Fatal("expected a < b from a <= b && a != b")
+	}
+
+	// String constants and empty-string bottom.
+	sA := constTerm(constant.MakeString("a"))
+	sB := constTerm(constant.MakeString("b"))
+	sEmpty := constTerm(constant.MakeString(""))
+	thConst := newTheory(map[Atom]bool{
+		sle(sB, "x", 0): true,
+	})
+	if !thConst.entails(sle(sA, "x", -1)) {
+		t.Fatal(`expected "a" < x from "b" <= x`)
+	}
+	if !thConst.entails(sle(sEmpty, "x", -1)) {
+		t.Fatal(`expected "" < x from "b" <= x`)
+	}
+	thEmpty := newTheory(map[Atom]bool{
+		sle("y", sEmpty, -1): true,
+	})
+	if !thEmpty.dead {
+		t.Fatal(`expected y < "" to be dead`)
 	}
 }

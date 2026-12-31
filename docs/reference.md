@@ -56,7 +56,8 @@ They are declared in pact, in [`check/prelude`](../check/prelude/prelude.go.txt)
 `wal.Durable(l, n)`. That package must be imported there, and `import _` is
 enough.
 
-**A comparison** uses `==`, `!=`, `<`, `<=`, `>` or `>=`. Integers may have a
+**A comparison** uses `==`, `!=`, `<`, `<=`, `>` or `>=`. Ordered comparisons
+(`<`, `<=`, `>`, `>=`) work on integers and `string` values; integers may have a
 constant added: `m <= n+1`. A boolean can stand alone: `ok`, `!ok`.
 
 **Values** in tokens and comparisons must be things that can't change:
@@ -213,10 +214,12 @@ func (r *Reader) Done() int {
 }
 ```
 
-The condition may mention facts and comparisons over the parameters. Pact
-checks it whenever the token is minted in Go code (`assume`, `assume provides`
-on a function with a body, `on new`, or `turn`), and automatically learns it
-whenever the token (or a `read` share of it) is held. Because comparisons are
+The condition may mention facts and comparisons over the parameters, including
+guarded clauses `(A if C)` joined by `&&`. Pact checks each clause whenever the
+token is minted in Go code (`assume`, `assume provides` on a function with a
+body, `on new`, or `turn`), checking `A` under `C` for guarded clauses, and
+automatically learns them whenever the token (or a `read` share of it) is held.
+Because comparisons are
 learned into the path state, they also feed into nil-deref checks and `nopanic`
 inference.
 
@@ -591,18 +594,20 @@ the same `fn` lines. Method values aren't supported. Wrap them in a literal.
 
 `//pact:pure`
 
-Marks a zero-argument, single-result, value-receiver method as a deterministic
-function of its receiver value. Calls to `pure` methods can appear as values in
-contracts (`m.Get()`, `m.IsSome()`, `m.Get().Version`) and as boolean
-conditions (`m.IsSome()`, `!m.IsSome()`).
+Marks a single-result value-receiver method or package-level function whose
+parameters are all value types (no pointers, slices, maps, channels, functions,
+interfaces, `unsafe.Pointer`, variadic parameters, or function type parameters)
+as a deterministic function of its inputs. Calls to `pure` methods and functions
+can appear as values in contracts (`m.Get()`, `r.Contains(k)`, `Between(a, b, c)`)
+and as boolean conditions (`m.IsSome()`, `!r.Contains(k)`).
 
-Pact checks that a `pure` method does not dereference pointers, read package
+Pact checks that a `pure` body does not dereference pointers, read package
 variables, index or slice mutable memory (slices or maps), allocate reference
 types, perform channel/concurrency/defer operations, or call non-pure functions.
 Calling a `pure` method through a pointer in a contract is rejected; copy the
 value first.
 
-Single-return `pure` methods are automatically evaluated on zero values so
+Zero-argument `pure` methods are automatically evaluated on zero values so
 importers know facts such as `Maybe[T]{}.IsSome() == false`.
 
 ```go
@@ -879,6 +884,14 @@ func getPos(m PosMap, k string) int {
 	return 0
 }
 ```
+
+On a **struct field** whose type is a slice or map, `//pact:invariant` may also
+name `v` (for slice elements) or `k` and `v` (for map entries) together with any
+`//pact:const` sibling fields of the enclosing struct (for example,
+`//pact:invariant Locked(txn, v)` on `shards []SlotRef`). Element reads and
+`range` loops establish the invariant with the enclosing struct's const fields;
+initialization, element writes, `append`, and `copy` check it; and aliasing the
+collection out to an unguarded slice or map is rejected.
 
 On a **local variable** (`var x T`, `var x = e`, a single-name spec in `var (...)`,
 or a single-variable short declaration `x := e`), `//pact:invariant` states that

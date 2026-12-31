@@ -38,6 +38,7 @@ func TestGenerated(t *testing.T) {
 	t.Run("access", func(t *testing.T) {
 		noLockTotal, noLockAcc := 0, 0
 		rWriteTotal, rWriteAcc := 0, 0
+		constWriteTotal, constWriteAcc := 0, 0
 		for _, fn := range accInfo {
 			k := probeFuncKey{"acc/a.go", fn.name}
 			v, ok := got[k]
@@ -45,7 +46,17 @@ func TestGenerated(t *testing.T) {
 				t.Errorf("missing verdict for %s (%s %s %s lock=%s)", fn.name, fn.root, fn.place, fn.op, fn.lock)
 				continue
 			}
-			if fn.lock == "0" {
+			if fn.isConst {
+				if fn.writes {
+					constWriteTotal++
+					if v != "REPORTED" {
+						constWriteAcc++
+						if constWriteAcc <= 10 {
+							t.Errorf("write to const accepted: %s (%s %s %s lock=%s)", fn.name, fn.root, fn.place, fn.op, fn.lock)
+						}
+					}
+				}
+			} else if fn.lock == "0" {
 				noLockTotal++
 				if v != "REPORTED" {
 					noLockAcc++
@@ -69,7 +80,10 @@ func TestGenerated(t *testing.T) {
 		if rWriteAcc > 0 {
 			t.Errorf("acc: %d of %d writes under read lock accepted", rWriteAcc, rWriteTotal)
 		}
-		t.Logf("acc: %d functions (%d unlocked, %d rlock-writes), 0 accepted", len(accInfo), noLockTotal, rWriteTotal)
+		if constWriteAcc > 0 {
+			t.Errorf("acc: %d of %d writes to const accepted", constWriteAcc, constWriteTotal)
+		}
+		t.Logf("acc: %d functions (%d unlocked, %d rlock-writes, %d const-writes), 0 accepted", len(accInfo), noLockTotal, rWriteTotal, constWriteTotal)
 	})
 
 	t.Run("stale", func(t *testing.T) {
@@ -159,6 +173,7 @@ func TestGenerated(t *testing.T) {
 type genAccRec struct {
 	name, root, place, op, lock string
 	writes                      bool
+	isConst                     bool
 }
 
 func writeGenAccess(t *testing.T, dir string) []genAccRec {
@@ -182,6 +197,16 @@ func writeGenAccess(t *testing.T, dir string) []genAccRec {
 		"\tch    chan int\n" +
 		"\tin    inner\n" +
 		"\tg     getter\n" +
+		"\t//pact:const\n" +
+		"\tcn    int\n" +
+		"\t//pact:const\n" +
+		"\tcsub  sub\n" +
+		"\t//pact:const\n" +
+		"\tcarr  [2]int\n" +
+		"\t//pact:const\n" +
+		"\tcsubs [2]sub\n" +
+		"\t//pact:const\n" +
+		"\tcin   inner\n" +
 		"\t//pact:confined\n" +
 		"\titems []int\n" +
 		"\t//pact:confined\n" +
@@ -189,21 +214,29 @@ func writeGenAccess(t *testing.T, dir string) []genAccRec {
 		"\t//pact:confined\n" +
 		"\tcp    *sub\n"
 
-	type placeSpec struct{ suffix, cls string }
+	type placeSpec struct {
+		suffix, cls string
+		isConst     bool
+	}
 	places := []placeSpec{
-		{"n", "int"}, {"sub.x", "int"}, {"sub.in.y", "int"}, {"e", "int"}, {"emb.e", "int"}, {"pair.b", "int"},
-		{"arr[1]", "int"}, {"subs[1].x", "int"}, {"sub.arr[1]", "int"}, {"subs[0].in.y", "int"},
-		{"sub.in.ys[1]", "int"}, {"es[1]", "int"}, {"emb.es[0]", "int"},
-		{"sub", "sub"}, {"subs[1]", "sub"}, {"sub.in", "inner"}, {"emb", "emb"},
-		{"arr", "arr"}, {"sub.arr", "arr"}, {"es", "arr"},
-		{"list", "slice"}, {"sub.s", "slice"}, {"subs[1].s", "slice"}, {"items", "slice"},
-		{"m", "map"}, {"sub.m", "map"}, {"cm", "map"},
-		{"p", "ptr"}, {"sub.p", "ptr"},
-		{"str", "string"}, {"sub.str", "string"},
-		{"psub", "psub"}, {"cp", "psub"},
-		{"any", "any"}, {"fn", "fn"}, {"ch", "chan"},
-		{"in", "inner"}, {"in.y", "int"}, {"g", "iface"}, {"sub.in.ys", "arr"},
-		{"subs[1].in", "inner"}, {"pair", "pairt"}, {"in.ys[0]", "int"}, {"in.ys", "arr"},
+		{"n", "int", false}, {"sub.x", "int", false}, {"sub.in.y", "int", false}, {"e", "int", false}, {"emb.e", "int", false}, {"pair.b", "int", false},
+		{"arr[1]", "int", false}, {"subs[1].x", "int", false}, {"sub.arr[1]", "int", false}, {"subs[0].in.y", "int", false},
+		{"sub.in.ys[1]", "int", false}, {"es[1]", "int", false}, {"emb.es[0]", "int", false},
+		{"sub", "sub", false}, {"subs[1]", "sub", false}, {"sub.in", "inner", false}, {"emb", "emb", false},
+		{"arr", "arr", false}, {"sub.arr", "arr", false}, {"es", "arr", false},
+		{"list", "slice", false}, {"sub.s", "slice", false}, {"subs[1].s", "slice", false}, {"items", "slice", false},
+		{"m", "map", false}, {"sub.m", "map", false}, {"cm", "map", false},
+		{"p", "ptr", false}, {"sub.p", "ptr", false},
+		{"str", "string", false}, {"sub.str", "string", false},
+		{"psub", "psub", false}, {"cp", "psub", false},
+		{"any", "any", false}, {"fn", "fn", false}, {"ch", "chan", false},
+		{"in", "inner", false}, {"in.y", "int", false}, {"g", "iface", false}, {"sub.in.ys", "arr", false},
+		{"subs[1].in", "inner", false}, {"pair", "pairt", false}, {"in.ys[0]", "int", false}, {"in.ys", "arr", false},
+		// const fields and by-value parts of const fields
+		{"cn", "int", true}, {"csub", "sub", true}, {"csub.x", "int", true}, {"csub.in.y", "int", true}, {"csub.arr[1]", "int", true},
+		{"csub.in", "inner", true}, {"csub.arr", "arr", true}, {"csub.s", "slice", true}, {"csub.m", "map", true}, {"csub.p", "ptr", true},
+		{"csub.str", "string", true}, {"carr", "arr", true}, {"carr[1]", "int", true}, {"csubs[1]", "sub", true}, {"csubs[1].x", "int", true},
+		{"csubs[0].in.y", "int", true}, {"cin", "inner", true}, {"cin.y", "int", true}, {"cin.ys[1]", "int", true},
 	}
 
 	type opSpec struct {
@@ -212,6 +245,9 @@ func writeGenAccess(t *testing.T, dir string) []genAccRec {
 	}
 	opsByCls := map[string][]opSpec{
 		"int": {
+			{"ptrw", "", "p := &X\n\t*p = 1", true},
+			{"litw", "", "func() { X = 1 }()", true},
+			{"deferw", "", "defer func() { X = 1 }()", true},
 			{"min", "int", "return min(X, 1)", false},
 			{"lit", "[]int", "return []int{X}", false},
 			{"mapkey", "map[int]int", "return map[int]int{X: 1}", false},
@@ -255,6 +291,10 @@ func writeGenAccess(t *testing.T, dir string) []genAccRec {
 			{"binop", "int", "return X*2 + X", false},
 		},
 		"sub": {
+			{"ptrw", "", "p := &X\n\tp.x = 1", true},
+			{"litw", "", "func() { X.x = 1 }()", true},
+			{"nestw", "", "X.in.y = 1", true},
+			{"arrw", "", "X.arr[0] = 1", true},
 			{"methodval", "int", "f := X.get\n\treturn f()", false},
 			{"pmethodval", "", "f := X.set\n\tf()", true},
 			{"defermethod", "", "defer X.set()", true},
@@ -271,6 +311,8 @@ func writeGenAccess(t *testing.T, dir string) []genAccRec {
 			{"pread", "int", "return X.peek()", false},
 		},
 		"inner": {
+			{"ptrw", "", "p := &X\n\tp.y = 1", true},
+			{"arrw", "", "X.ys[0] = 1", true},
 			{"vmethod", "int", "return X.val()", false},
 			{"pmethod", "", "X.clear()", true},
 			{"pread", "int", "return X.peek()", false},
@@ -296,6 +338,12 @@ func writeGenAccess(t *testing.T, dir string) []genAccRec {
 			{"write", "", "X = emb{}", true},
 		},
 		"arr": {
+			{"slicew", "", "t := X[:]\n\tt[0] = 1", true},
+			{"rangew", "", "for i := range X {\n\t\tX[i] = 0\n\t}", true},
+			{"copyw", "", "copy(X[:], []int{1})", true},
+			{"clearw", "", "clear(X[:])", true},
+			{"ptrw", "", "p := &X\n\tp[0] = 1", true},
+			{"elemptrw", "", "p := &X[0]\n\t*p = 1", true},
 			{"index", "int", "i := 1\n\treturn X[i]", false},
 			{"indexw", "", "i := 1\n\tX[i] = 2", true},
 			{"eq", "bool", "return X == [2]int{}", false},
@@ -594,7 +642,7 @@ type G struct {
 						resPart = op.res + " "
 					}
 					fmt.Fprintf(&b, "%sfunc %s %s{\n\t%s\n}\n\n", dirLine, sig, resPart, strings.Join(lines, "\n\t"))
-					recs = append(recs, genAccRec{name, root, pl.suffix, op.name, lock, op.writes})
+					recs = append(recs, genAccRec{name, root, pl.suffix, op.name, lock, op.writes, pl.isConst})
 				}
 			}
 		}
