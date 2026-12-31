@@ -119,16 +119,7 @@ func (f *fn) evCall(bs *evBlockState, ei int, ev events.Event) {
 		if len(f.evLitDirs[anon.Pos]) > 0 {
 			f.report(anon.Pos, "a contract on a function literal is only understood on a variable declaration or in a go statement")
 		}
-		preEnv := make(map[*types.Var]term, len(f.st.env))
-		for k, v := range f.st.env {
-			preEnv[k] = v
-		}
 		outs := f.evInline(anon, ops[1:], pos)
-		for k, old := range preEnv {
-			if f.st.env[k] != old {
-				bs.mutGen[k]++
-			}
-		}
 		f.evStoreCallResult(bs, ev, outs)
 		return
 	}
@@ -1153,9 +1144,6 @@ func (f *fn) evPerformCall(bs *evBlockState, ef *events.Func, ev events.Event, o
 			idx++
 			f.recordKind(nt, tv.Type())
 			f.st.env[tv] = nt
-			if bs != nil {
-				bs.mutGen[tv]++
-			}
 			f.propagateTethers(nt, oldTerm)
 			f.learnPureDefs(tv.Type(), nt, pos)
 		}

@@ -17,6 +17,7 @@ type state struct{ term int }
 //pact:token affine Tagged(a *state, n int) = Own(a) && Seen(n)
 
 // unfold while holding only read access
+//
 //pact:borrows read Pair(a, b)
 func u01(a, b *state) {
 	//pact:unfold Pair(a, b)
@@ -25,6 +26,7 @@ func u01(a, b *state) {
 }
 
 // fold from read parts, then use as a whole
+//
 //pact:borrows read Own(a) && read Own(b)
 func u02(a, b *state) {
 	//pact:fold Pair(a, b)
@@ -42,6 +44,7 @@ func u03(a, b *state) {
 }
 
 // unfold twice
+//
 //pact:requires Pair(a, b)
 func u04(a, b *state) {
 	//pact:unfold Pair(a, b)
@@ -50,6 +53,7 @@ func u04(a, b *state) {
 }
 
 // fold with one part, keep the other
+//
 //pact:requires Own(a)
 //pact:provides Pair(a, b)
 func u05(a, b *state) {
@@ -57,6 +61,7 @@ func u05(a, b *state) {
 }
 
 // the same pointer twice: Own(a) && Own(a)
+//
 //pact:requires Own(a)
 //pact:provides Pair(a, a)
 func u06(a *state) {
@@ -64,18 +69,21 @@ func u06(a *state) {
 }
 
 // a must folded, then forgotten
+//
 //pact:requires Own(a)
 func u07(a *state) {
 	//pact:fold Sess(a)
 }
 
 // a must unfolded into a permit, which may be dropped
+//
 //pact:requires Sess(a)
 func u08(a *state) {
 	//pact:unfold Sess(a)
 }
 
 // fold keeps the fact, and the permit goes in
+//
 //pact:requires Own(a) && Seen(n)
 //pact:provides Tagged(a, n)
 func ok1(a *state, n int) {
@@ -104,6 +112,7 @@ var _ sync.Mutex
 func spend(n int) {}
 
 // a permit that stands for facts only can be folded as often as wanted
+//
 //pact:requires Seen(n)
 func u09(n int) {
 	//pact:fold Tok(n)

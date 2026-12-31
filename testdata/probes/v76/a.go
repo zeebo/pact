@@ -74,5 +74,5 @@ type AckReg = v76q.Reg[Acker]
 func t12(r *AckReg, n int) { r.First().Ack(n) }
 
 // fine
-func ok1(r *v76q.Reg[int]) int { return r.Get(0) }
+func ok1(r *v76q.Reg[int]) int      { return r.Get(0) }
 func ok2(r *v76q.Reg[quiet], n int) { r.Get(0).Ack(n) }

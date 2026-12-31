@@ -25,7 +25,7 @@ func (n *Node) viaRLocker() int {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	l := n.mu.RLocker()
-	l.Unlock() // really RUnlock
+	l.Unlock()     // really RUnlock
 	t := n.st.term // no lock held here
 	l.Lock()
 	return t

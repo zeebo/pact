@@ -54,16 +54,16 @@ func reset[T any](c *Cell[T]) { c.Reset() }
 
 // no expression in these bodies has the type of the type argument
 
-func r01(c *Cell[Replica]) { c.Reset() }
-func r02(c *Cell[Replica]) { c.Dup() }
+func r01(c *Cell[Replica])    { c.Reset() }
+func r02(c *Cell[Replica])    { c.Dup() }
 func r03(a, b *Cell[Replica]) { a.Swap(b) }
-func r04(c *Cell[Replica]) { c.Shift() }
-func r05(c *Cell[Replica]) { c.Clear() }
-func r06(c *Cell[Replica]) { reset(c) }
-func r07(c *Cell[Once]) { c.Dup() }
-func r08(c *Cell[msg]) { c.Shift() }
-func r09(c *Cell[Pos]) { c.Reset() }
-func r10(c *Cell[Pos]) { c.Clear() }
+func r04(c *Cell[Replica])    { c.Shift() }
+func r05(c *Cell[Replica])    { c.Clear() }
+func r06(c *Cell[Replica])    { reset(c) }
+func r07(c *Cell[Once])       { c.Dup() }
+func r08(c *Cell[msg])        { c.Shift() }
+func r09(c *Cell[Pos])        { c.Reset() }
+func r10(c *Cell[Pos])        { c.Clear() }
 
 type holder struct{ c *Cell[Replica] }
 

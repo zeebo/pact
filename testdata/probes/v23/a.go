@@ -13,7 +13,7 @@ func (i *ident) Set(s string) { i.s = s }
 
 type cfg struct {
 	//pact:const
-	log *Log
+	log  *Log
 	name string
 }
 

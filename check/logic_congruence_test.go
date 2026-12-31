@@ -10,10 +10,10 @@ import (
 // rewriting of compound equalities (congruence).
 
 type rmodel struct {
-	p, q int       // identities of ‹p› and ‹q›
-	n    [3]int    // identity -> identity
-	f    [3]int64  // identity -> int
-	a    int64     // ‹a›
+	p, q int      // identities of ‹p› and ‹q›
+	n    [3]int   // identity -> identity
+	f    [3]int64 // identity -> int
+	a    int64    // ‹a›
 }
 
 // eval returns (isRecord, recordIdentity, intValue, ok)

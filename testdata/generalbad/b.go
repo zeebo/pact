@@ -2335,11 +2335,11 @@ func badAuditCorruptStruct[T ~struct{ x int }](p *T) {
 }
 
 func badAuditGenericStructural(s badStdPosSlice, m badPosMap, b *badAuditPosBox) {
-	badAuditCorruptSlice(s)              // want "could break its slice element invariant"
+	badAuditCorruptSlice(s)                    // want "could break its slice element invariant"
 	_ = badAuditSliceBox[badStdPosSlice]{s: s} // want "could break its slice element invariant"
-	badAuditCorruptMap(m)                // want "could break its map invariant"
-	badAuditCorruptStruct(b)             // want "could break its struct contract"
-	_ = slices.Insert[badStdPosSlice, int] // want "could break its slice element invariant"
+	badAuditCorruptMap(m)                      // want "could break its map invariant"
+	badAuditCorruptStruct(b)                   // want "could break its struct contract"
+	_ = slices.Insert[badStdPosSlice, int]     // want "could break its slice element invariant"
 }
 
 //pact:on copy never
@@ -2347,8 +2347,8 @@ type badAuditNoCopy struct{ x int }
 
 func badAuditStdlibZeroAndCopy(s badStdPosSlice, nc []badAuditNoCopy, ncm map[int]badAuditNoCopy) {
 	if len(s) >= 2 {
-		_ = slices.Delete(s, 0, 1)    // want "slices.Delete zeroes removed backing-array elements"
-		_ = slices.Compact(s)         // want "slices.Compact zeroes removed backing-array elements"
+		_ = slices.Delete(s, 0, 1)     // want "slices.Delete zeroes removed backing-array elements"
+		_ = slices.Compact(s)          // want "slices.Compact zeroes removed backing-array elements"
 		_ = slices.Replace(s, 0, 2, 1) // want "slices.Replace may zero removed backing-array elements"
 	}
 	_ = slices.Clone(nc) // want "could copy a badAuditNoCopy, which must never be copied"
@@ -2358,14 +2358,14 @@ func badAuditStdlibZeroAndCopy(s badStdPosSlice, nc []badAuditNoCopy, ncm map[in
 	}
 }
 
-func badAuditTupleSliceZero() (badStdPosSlice, int)            { return nil, 0 }
-func badAuditTupleSliceRaw() (badStdPosSlice, []int)           { return nil, nil }
-func badAuditTupleSliceInsert() (badStdPosSlice, int, int)     { return nil, 0, 0 }
-func badAuditTupleMapRaw() (badPosMap, map[string]int)         { return nil, nil }
+func badAuditTupleSliceZero() (badStdPosSlice, int)        { return nil, 0 }
+func badAuditTupleSliceRaw() (badStdPosSlice, []int)       { return nil, nil }
+func badAuditTupleSliceInsert() (badStdPosSlice, int, int) { return nil, 0, 0 }
+func badAuditTupleMapRaw() (badPosMap, map[string]int)     { return nil, nil }
 
 func badAuditTupleCalls() {
-	_ = append(badAuditTupleSliceZero()) // want "element invariant on badStdPosSlice requires"
-	_ = copy(badAuditTupleSliceRaw())    // want "copying ..int into badStdPosSlice would bypass the element invariant"
+	_ = append(badAuditTupleSliceZero())          // want "element invariant on badStdPosSlice requires"
+	_ = copy(badAuditTupleSliceRaw())             // want "copying ..int into badStdPosSlice would bypass the element invariant"
 	_ = slices.Insert(badAuditTupleSliceInsert()) // want "element invariant on badStdPosSlice requires"
 	maps.Copy(badAuditTupleMapRaw())              // want "copying map.string.int into badPosMap would bypass the map invariant"
 }
@@ -2672,9 +2672,9 @@ func badConfinedMapReadAfterUnlock(s *badConfinedStore) {
 	s.mu.RLock()
 	m := s.mu.m
 	s.mu.RUnlock()
-	_ = m["a"] // want "reading through m needs read Own.s.mu."
-	_, _ = m["b"] // want "reading through m needs read Own.s.mu."
-	_ = len(m) // want "reading through m needs read Own.s.mu."
+	_ = m["a"]         // want "reading through m needs read Own.s.mu."
+	_, _ = m["b"]      // want "reading through m needs read Own.s.mu."
+	_ = len(m)         // want "reading through m needs read Own.s.mu."
 	for k := range m { // want "reading through m needs read Own.s.mu."
 		_ = k
 	}
@@ -2683,10 +2683,10 @@ func badConfinedMapReadAfterUnlock(s *badConfinedStore) {
 func badConfinedMapWriteUnderRLock(s *badConfinedStore, src map[string]int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	s.mu.m["a"] = 1 // want "writing through s.mu.m needs Own.s.mu."
-	s.mu.m["a"]++ // want "writing through s.mu.m needs Own.s.mu."
-	delete(s.mu.m, "a") // want "writing through s.mu.m needs Own.s.mu."
-	clear(s.mu.m) // want "writing through s.mu.m needs Own.s.mu."
+	s.mu.m["a"] = 1        // want "writing through s.mu.m needs Own.s.mu."
+	s.mu.m["a"]++          // want "writing through s.mu.m needs Own.s.mu."
+	delete(s.mu.m, "a")    // want "writing through s.mu.m needs Own.s.mu."
+	clear(s.mu.m)          // want "writing through s.mu.m needs Own.s.mu."
 	maps.Copy(s.mu.m, src) // want "writing through s.mu.m needs Own.s.mu."
 }
 
@@ -2695,9 +2695,9 @@ func badConfinedEscapes(s *badConfinedStore, ch chan map[string]int, sink func(m
 	defer s.mu.Unlock()
 	m := s.mu.m
 	badConfinedGlobalMap = m // want "storing into badConfinedGlobalMap would escape its guard Own.s.mu."
-	ch <- m // want "sending m on ch would escape its guard Own.s.mu."
-	sink(m) // want "passing m to sink would escape its guard Own.s.mu."
-	_ = []map[string]int{m} // want "storing m in .* would escape its guard Own.s.mu."
+	ch <- m                  // want "sending m on ch would escape its guard Own.s.mu."
+	sink(m)                  // want "passing m to sink would escape its guard Own.s.mu."
+	_ = []map[string]int{m}  // want "storing m in .* would escape its guard Own.s.mu."
 	go func() {
 		_ = m // want "capturing m in a goroutine would escape its guard Own.s.mu."
 	}()
@@ -2733,7 +2733,7 @@ func badConfinedIngress(s, s2 *badConfinedStore, ext map[string]int) {
 	s.mu.m = fresh
 	s2.mu.Lock()
 	defer s2.mu.Unlock()
-	s2.mu.m = fresh // want "storing fresh into confined field s2.mu.m would escape its guard Own.s.mu."
+	s2.mu.m = fresh  // want "storing fresh into confined field s2.mu.m would escape its guard Own.s.mu."
 	s2.mu.m = s.mu.m // want "storing s.mu.m into confined field s2.mu.m would escape its guard Own.s.mu."
 }
 
@@ -2767,14 +2767,14 @@ func badConfinedSlice(s *badConfinedStore, src []int) []int {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		_ = append(s.mu.items, 1) // want "writing through s.mu.items needs Own.s.mu."
-		copy(s.mu.items, src) // want "writing through s.mu.items needs Own.s.mu."
-		slices.Sort(s.mu.items) // want "writing through s.mu.items needs Own.s.mu."
+		copy(s.mu.items, src)     // want "writing through s.mu.items needs Own.s.mu."
+		slices.Sort(s.mu.items)   // want "writing through s.mu.items needs Own.s.mu."
 		sub = s.mu.items[:1]
 		p = &s.mu.items[0]
 		_ = unsafe.String(unsafe.SliceData(s.mu.buf), 1) // want "unsafe.String.* would escape its guard Own.s.mu."
 	}()
 	_ = sub[0] // want "reading through sub needs read Own.s.mu."
-	_ = *p // want "reading through p needs read Own.s.mu."
+	_ = *p     // want "reading through p needs read Own.s.mu."
 	return sub // want "returning sub would escape its guard Own.s.mu."
 }
 
@@ -2786,9 +2786,9 @@ func badConfinedPtr(s *badConfinedStore) {
 		defer s.mu.RUnlock()
 		p = s.mu.node
 		s.mu.node.v = 1 // want "writing through s.mu.node.v needs Own.s.mu."
-		p.Set(1) // want "writing through p needs Own.s.mu."
-		p.Stash() // want "passing p to p.Stash would escape its guard Own.s.mu."
-		mv := p.Get // want "method value p.Get would escape its guard Own.s.mu."
+		p.Set(1)        // want "writing through p needs Own.s.mu."
+		p.Stash()       // want "passing p to p.Stash would escape its guard Own.s.mu."
+		mv := p.Get     // want "method value p.Get would escape its guard Own.s.mu."
 		_ = mv
 		fp = &s.mu.node.v
 	}()
@@ -2809,7 +2809,7 @@ type badConfinedOwnedRaw struct {
 //pact:writes b
 func badConfinedCopyAndConvert(b *badConfinedOwned) badConfinedOwned {
 	_ = (*badConfinedOwnedRaw)(b) // want "converting .badConfinedOwned to .badConfinedOwnedRaw would lose track of confined fields"
-	return *b // want "copying a badConfinedOwned would copy its confined field m"
+	return *b                     // want "copying a badConfinedOwned would copy its confined field m"
 }
 
 //pact:reads s.mu
@@ -2907,7 +2907,9 @@ func (it *badConfinedIter) UnsafeKey() (r badConfinedMVCCKey) { return badConfin
 
 //pact:borrows read BadIterValid(it)
 //pact:confined read r to BadIterValid(it)
-func (it *badConfinedIter) RangeBounds() (r badConfinedSpan) { return badConfinedSpan{Key: it.key, EndKey: it.key} }
+func (it *badConfinedIter) RangeBounds() (r badConfinedSpan) {
+	return badConfinedSpan{Key: it.key, EndKey: it.key}
+}
 
 //pact:borrows read BadIterValid(it)
 //pact:confined read r to BadIterValid(it)
@@ -2916,16 +2918,16 @@ func (it *badConfinedIter) RangeKeys() (r badConfinedRangeStack) { return badCon
 func badConfinedStructViewUse(it *badConfinedIter) (badConfinedMVCCKey, []byte) {
 	it.First()
 	k := it.UnsafeKey()
-	k.Key[0] = 1 // want "k.Key is a read-only confined view, so it can't be written through"
+	k.Key[0] = 1                                    // want "k.Key is a read-only confined view, so it can't be written through"
 	k.Timestamp = badConfinedTimestamp{WallTime: 5} // must not clear k's tether
 	sp := it.RangeBounds()
 	rk := it.RangeKeys()
-	rk.Clear() // want "rk is a read-only confined view, so it can't be written through"
+	rk.Clear()                       // want "rk is a read-only confined view, so it can't be written through"
 	_ = badConfinedSpan{Key: sp.Key} // want "storing sp.Key in Key would escape its guard BadIterValid.it."
 	it.Next()
-	_ = k.Key[0] // want "reading through k.Key needs read BadIterValid.it."
+	_ = k.Key[0]     // want "reading through k.Key needs read BadIterValid.it."
 	_ = sp.EndKey[0] // want "reading through sp.EndKey needs read BadIterValid.it."
-	_ = rk.Count() // want "reading through rk needs read BadIterValid.it."
+	_ = rk.Count()   // want "reading through rk needs read BadIterValid.it."
 	return k, sp.Key // want "returning k would escape its guard BadIterValid.it." "returning sp.Key would escape its guard BadIterValid.it."
 }
 
@@ -3013,14 +3015,14 @@ func badGuardedAddrBypasses(s *badAddrGuarded) {
 	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		_ = &s.mu.arr[0] // want "a pointer into the owned .* would escape its owner"
-		_ = s.mu.arr[:] // want "a pointer into the owned .* would escape its owner"
-		_ = &s.mu.sub.x // want "a pointer into the owned .* would escape its owner"
+		_ = &s.mu.arr[0]      // want "a pointer into the owned .* would escape its owner"
+		_ = s.mu.arr[:]       // want "a pointer into the owned .* would escape its owner"
+		_ = &s.mu.sub.x       // want "a pointer into the owned .* would escape its owner"
 		_ = &s.mu.subArr[0].x // want "a pointer into the owned .* would escape its owner"
 		p = &s.mu.sliceSub[0].x
 		m = s.mu.m
 	}()
-	_ = *p // want "reading through p needs read Own.s.mu."
+	_ = *p                // want "reading through p needs read Own.s.mu."
 	_ = badReadMapPtr(&m) // want "reading through &m needs read Own.s.mu."
 
 	s.mu.RLock()
@@ -3066,6 +3068,7 @@ func badConfinedSelectTypeSwitchDefer(s *badConfinedStore, it *badConfinedIter, 
 }
 
 // Unsafe pointer cast from possibly-nil pointer must still report nil deref.
+//
 //pact:nopanic
 func badUnsafePtrNilDeref(p *int) int {
 	q := (*int)(unsafe.Pointer(p))
@@ -3340,7 +3343,7 @@ func (n *badLockAliasPtrNode) badViaMethodExpr() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	(*sync.Mutex).Unlock(n.mu)
-	n.st.term++ // want "reading n.st.term needs read Own.n.st."
+	n.st.term++              // want "reading n.st.term needs read Own.n.st."
 	(*sync.Mutex).Lock(n.mu) // want "Own.n.st. is already held"
 }
 
@@ -3397,6 +3400,7 @@ func badConstViaReverse(rs []badConstReplica) {
 }
 
 // 08_ownedbypass: pointer conversion and generic read/write bypassing owned access rules.
+//
 //pact:owned
 type badOwnedMsg struct{ body string }
 
@@ -3416,6 +3420,7 @@ func badOwnedGenericRead(m *badOwnedMsg) string {
 }
 
 // 09_copyaddr: recursive on copy never (struct/array), value conversion, and generic copy/addr.
+//
 //pact:on copy never
 type badNoCopyOnce struct{ done bool }
 
@@ -3437,6 +3442,7 @@ func badGenericFirst[T any](s []T) *T { return &s[0] }
 func badAddrViaGeneric(ps []badPinned) *badPinned { return badGenericFirst(ps) } // want "using badPinned as a type argument to badGenericFirst could take the address of a badPinned"
 
 // 10_neveralias: never write / never return through aliased slice, map, and local pointer.
+//
 //pact:never write(p)
 func badNeverWriteViaSlice(p []byte) {
 	xs := make([][]byte, 1)
@@ -3552,12 +3558,12 @@ func badSummaryMapRead[M ~map[K]V, K comparable, V any](m M, k K) V {
 }
 
 func badSummaryCoreUses(rs []badConstReplica, o badConstReplica, m *badOwnedMsg, seq iter.Seq[badConstReplica]) {
-	badSummarySetS(rs, 0, o)                   // want "using badConstReplica as a type argument to badSummarySetS could overwrite a whole badConstReplica"
-	_ = badSummaryMakeS[[]badCorePos](1)       // want "invariant on badCorePos.v requires 0 < 0"
-	_ = badSummaryDerefP(m)                    // want "using badOwnedMsg as a type argument to badSummaryDerefP would access \*badOwnedMsg"
-	badSummaryStoreP(m, badOwnedMsg{})         // want "using badOwnedMsg as a type argument to badSummaryStoreP would access \*badOwnedMsg"
+	badSummarySetS(rs, 0, o)                            // want "using badConstReplica as a type argument to badSummarySetS could overwrite a whole badConstReplica"
+	_ = badSummaryMakeS[[]badCorePos](1)                // want "invariant on badCorePos.v requires 0 < 0"
+	_ = badSummaryDerefP(m)                             // want "using badOwnedMsg as a type argument to badSummaryDerefP would access \*badOwnedMsg"
+	badSummaryStoreP(m, badOwnedMsg{})                  // want "using badOwnedMsg as a type argument to badSummaryStoreP would access \*badOwnedMsg"
 	_ = badSummaryMapRead(map[string]badCorePos{}, "k") // want "invariant on badCorePos.v requires 0 < 0"
-	_ = slices.AppendSeq(rs[:0], seq)          // want "using badConstReplica as a type argument to AppendSeq could overwrite a whole badConstReplica"
+	_ = slices.AppendSeq(rs[:0], seq)                   // want "using badConstReplica as a type argument to AppendSeq could overwrite a whole badConstReplica"
 }
 
 type badSummaryCell[T any] struct{ v T }
@@ -3573,13 +3579,13 @@ func (c *badSummaryCell[T]) Throw() { panic(c.v) }
 func badSummaryFirst[T any](s []T) T { return s[0] }
 
 func badSummaryFieldAndCopyUses(c *badSummaryCell[badConstReplica], o badConstReplica, om *badSummaryCell[badOwnedMsg], ms []badOwnedMsg, nc *badSummaryCell[badAuditNoCopy], ch chan badAuditNoCopy) {
-	c.Set(o)           // want "using badConstReplica as a type argument to Set could overwrite a whole badConstReplica"
-	_ = om.Get()       // want "using badOwnedMsg as a type argument to Get would access \*badOwnedMsg"
-	om.Set(badOwnedMsg{}) // want "using badOwnedMsg as a type argument to Set would access \*badOwnedMsg"
+	c.Set(o)                // want "using badConstReplica as a type argument to Set could overwrite a whole badConstReplica"
+	_ = om.Get()            // want "using badOwnedMsg as a type argument to Get would access \*badOwnedMsg"
+	om.Set(badOwnedMsg{})   // want "using badOwnedMsg as a type argument to Set would access \*badOwnedMsg"
 	_ = badSummaryFirst(ms) // want "using badOwnedMsg as a type argument to badSummaryFirst would access \*badOwnedMsg"
-	_ = nc.Both()      // want "using badAuditNoCopy as a type argument to Both could copy a badAuditNoCopy"
-	nc.Send(ch)        // want "using badAuditNoCopy as a type argument to Send could copy a badAuditNoCopy"
-	nc.Throw()         // want "using badAuditNoCopy as a type argument to Throw could copy a badAuditNoCopy"
+	_ = nc.Both()           // want "using badAuditNoCopy as a type argument to Both could copy a badAuditNoCopy"
+	nc.Send(ch)             // want "using badAuditNoCopy as a type argument to Send could copy a badAuditNoCopy"
+	nc.Throw()              // want "using badAuditNoCopy as a type argument to Throw could copy a badAuditNoCopy"
 }
 
 func badSummaryRecoverTry[T any](f func() T) T {
@@ -3903,12 +3909,12 @@ type badMapKeyStats struct {
 	}
 }
 
-func (s *badMapKeyStats) r1() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regStore() }    // want "writing s.mu.sub needs Own.s.mu."
-func (s *badMapKeyStats) r2() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regInc() }      // want "writing s.mu.sub needs Own.s.mu."
-func (s *badMapKeyStats) r3() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regNested() }   // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r1() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regStore() }      // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r2() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regInc() }        // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r3() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regNested() }     // want "writing s.mu.sub needs Own.s.mu."
 func (s *badMapKeyStats) r4() { s.mu.RLock(); defer s.mu.RUnlock(); _ = s.mu.sub.regReturn() } // want "writing s.mu.sub needs Own.s.mu."
-func (s *badMapKeyStats) r5() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regRange() }    // want "writing s.mu.sub needs Own.s.mu."
-func (s *badMapKeyStats) r6() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regMapsCopy() } // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r5() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regRange() }      // want "writing s.mu.sub needs Own.s.mu."
+func (s *badMapKeyStats) r6() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sub.regMapsCopy() }   // want "writing s.mu.sub needs Own.s.mu."
 
 var badTrackedLocks = map[*badLockHelper]bool{}
 
@@ -4131,3 +4137,276 @@ func (s *badAudit5Stats) badAudit5DeferLit(t *badAudit5Stats) {
 	t.mu.n++ // want "reading t.mu.n needs read Own"
 }
 
+// ---- audit6 regression tests (Go eval order & zero-valued conditional-token holders) ----
+
+//pact:owned
+type badEvalState struct {
+	term int
+	list []int
+}
+
+type badEvalNode struct {
+	//pact:guards Own(st)
+	mu sync.Mutex
+	//pact:const
+	st *badEvalState
+}
+
+//pact:requires n != nil && Locked(n.mu) && Own(n.st)
+func (n *badEvalNode) done() int {
+	n.mu.Unlock()
+	return 0
+}
+
+//pact:requires Own(st)
+func badEvalGive(ch chan<- *badEvalState, st *badEvalState) int {
+	ch <- st
+	return 0
+}
+
+func (n *badEvalNode) badEvalReadUnlockBinOp() int {
+	if n.st == nil {
+		return 0
+	}
+	n.mu.Lock()
+	return n.st.term + n.done() // want "reading n.st.term needs read Own"
+}
+
+func (n *badEvalNode) badEvalReadUnlockReturn() (int, int) {
+	if n.st == nil {
+		return 0, 0
+	}
+	n.mu.Lock()
+	return n.st.term, n.done() // want "reading n.st.term needs read Own"
+}
+
+func (n *badEvalNode) badEvalReadUnlockLen() int {
+	if n.st == nil {
+		return 0
+	}
+	n.mu.Lock()
+	return len(n.st.list) + n.done() // want "reading n.st.list needs read Own"
+}
+
+//pact:requires Own(st)
+func badEvalReadThenGive(ch chan<- *badEvalState, st *badEvalState) int {
+	return st.term + badEvalGive(ch, st) // want "reading st.term needs read Own"
+}
+
+//pact:requires d != 0
+//pact:nopanic
+func badEvalDiv(d int, _ bool) int { return 10 / d }
+
+func badEvalZero(p *int) bool {
+	*p = 0
+	return true
+}
+
+func badEvalZero8(p *int8) bool {
+	*p = 0
+	return true
+}
+
+func badEvalZeroInt(p *int) int {
+	*p = 0
+	return 0
+}
+
+func badEvalFive(p *int) int {
+	*p = 5
+	return 0
+}
+
+func badEvalDrop(pp **int) int {
+	*pp = nil
+	return 0
+}
+
+func badEvalShrink(ps *[]int) int {
+	*ps = nil
+	return 0
+}
+
+func badEvalB2I(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+type badEvalBox struct{ n int }
+
+func (b *badEvalBox) clear() bool {
+	b.n = 0
+	return true
+}
+
+type badEvalPair struct{ x, y badEvalBox }
+
+//pact:nopanic
+func badEvalReadChangeShortCircuit(c bool) int {
+	a := 1
+	return badEvalDiv(a, c && badEvalZero(&a)) // want "badEvalDiv requires a != 0"
+}
+
+//pact:nopanic
+func badEvalReadChangeField(c bool) int {
+	p := badEvalPair{badEvalBox{1}, badEvalBox{1}}
+	return badEvalDiv(p.y.n, c && p.y.clear()) // want "badEvalDiv requires .* != 0"
+}
+
+//pact:nopanic
+func badEvalReadChangeConvert() int {
+	var a int8 = 1
+	return badEvalDiv(int(a), badEvalZero8(&a)) // want "badEvalDiv requires int.a. != 0"
+}
+
+//pact:nopanic
+func badEvalReadChangeComputed() int {
+	a := 1
+	return badEvalDiv(a+0, badEvalZero(&a)) // want "badEvalDiv requires"
+}
+
+//pact:nopanic
+func badEvalReadChangeNeg() int {
+	a := 1
+	return badEvalDiv(-a, badEvalZero(&a)) // want "badEvalDiv requires"
+}
+
+//pact:nopanic
+func badEvalOpCallDiv() int {
+	a := 1
+	return 10/a + badEvalZeroInt(&a) // want "badEvalOpCallDiv is nopanic, but dividing by a may panic"
+}
+
+//pact:nopanic
+func badEvalOpCallDivShortCircuit(c bool) int {
+	a := 1
+	return 10/a + badEvalB2I(c && badEvalZero(&a)) // want "badEvalOpCallDivShortCircuit is nopanic, but dividing by a may panic"
+}
+
+//pact:nopanic
+func badEvalOpCallIndex() int {
+	s := []int{1}
+	i := 0
+	return s[i] + badEvalFive(&i) // want "badEvalOpCallIndex is nopanic, but indexing s.i. may panic"
+}
+
+//pact:nopanic
+func badEvalOpCallDeref() int {
+	x := 1
+	p := &x
+	return *p + badEvalDrop(&p) // want "badEvalOpCallDeref is nopanic, but p being nil may panic"
+}
+
+//pact:nopanic
+func badEvalOpCallShrink() int {
+	s := []int{1, 2}
+	return s[1] + badEvalShrink(&s) // want "badEvalOpCallShrink is nopanic, but indexing s.1. may panic"
+}
+
+//pact:nopanic
+func badEvalOpCallCrossBlockStore(a, b bool) int {
+	s := []int{1}
+	i := 0
+	s[i] = badEvalFive(&i) + badEvalB2I(a && b) // want "badEvalOpCallCrossBlockStore is nopanic, but indexing s.i. may panic"
+	return s[0]
+}
+
+func badZeroHolderNewT[T any]() *T { return new(T) }
+
+type badGuardTokHolderClone struct {
+	mu sync.Mutex
+	p  *int
+}
+
+func badZeroHolderSites(p *int) {
+	_ = make([]badGuardTokHolder, 1) // want "building this puts something inside mu, which needs BadGuardTok"
+	var arr [2]badGuardTokHolder     // want "building this puts something inside mu, which needs BadGuardTok"
+	_ = &arr
+	_ = make([]badGuardTokHolder, 0, 4)        // want "building this puts something inside mu, which needs BadGuardTok"
+	_ = badZeroHolderNewT[badGuardTokHolder]() // want "building this puts something inside mu, which needs BadGuardTok"
+	_ = [2]badGuardTokHolder{}                 // want "building this puts something inside mu, which needs BadGuardTok"
+	if p != nil {
+		//pact:assume BadGuardTok(p)
+		_ = []badGuardTokHolder{2: {p: p}} // want "building this puts something inside mu, which needs BadGuardTok"
+	}
+	c := &badGuardTokHolderClone{}
+	_ = (*badGuardTokHolder)(c) // want "converting .*badGuardTokHolderClone to .*badGuardTokHolder would bypass what badGuardTokHolder stands for"
+}
+
+var badZeroHolderGlobals [2]badGuardTokHolder // want "building this puts something inside mu, which needs BadGuardTok"
+
+// ---- audit7 regression tests (nested guarded field reads & literal field eval order) ----
+
+type badNestedInner struct{ y int }
+
+type badNestedSub struct {
+	x  int
+	in badNestedInner
+	s  []int
+}
+
+type badNestedEmb struct{ e int }
+
+type badNestedServer struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		sub badNestedSub
+		badNestedEmb
+		pair struct{ a, b int }
+	}
+}
+
+func (s *badNestedServer) badNestedReadSub() int {
+	return s.mu.sub.x // want "reading s.mu.sub needs read Own"
+}
+
+func (s *badNestedServer) badNestedReadDeep() int {
+	return s.mu.sub.in.y // want "reading s.mu.sub needs read Own"
+}
+
+func (s *badNestedServer) badNestedReadEmb() int {
+	return s.mu.e // want "reading s.mu needs read Own"
+}
+
+func (s *badNestedServer) badNestedReadAnon() int {
+	return s.mu.pair.b // want "reading s.mu.pair needs read Own"
+}
+
+func (s *badNestedServer) badNestedReadSliceLen() int {
+	return len(s.mu.sub.s) // want "reading s.mu.sub needs read Own"
+}
+
+func (s *badNestedServer) badNestedReadThenUnlock() int {
+	s.mu.Lock()
+	return s.mu.sub.in.y + func() int { s.mu.Unlock(); return 0 }() // want "reading s.mu.sub needs read Own"
+}
+
+type badLitPair struct{ a, b int }
+type badLitOuter struct {
+	p badLitPair
+	n int
+}
+
+//pact:nopanic
+func badLitFieldMut() int {
+	x := 1
+	p := badLitPair{a: x, b: badEvalZeroInt(&x)}
+	return 10 / p.a // want "badLitFieldMut is nopanic, but dividing by p.a may panic"
+}
+
+//pact:nopanic
+func badLitNestedMut() int {
+	x := 1
+	o := badLitOuter{p: badLitPair{a: x}, n: badEvalZeroInt(&x)}
+	return 10 / o.p.a // want "badLitNestedMut is nopanic, but dividing by o.p.a may panic"
+}
+
+//pact:nopanic
+func badLitShortCircuitMut(c bool) int {
+	x := 1
+	p := badLitPair{a: x, b: badEvalB2I(c && badEvalZero(&x))}
+	return 10 / p.a // want "badLitShortCircuitMut is nopanic, but dividing by p.a may panic"
+}

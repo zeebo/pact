@@ -336,8 +336,8 @@ func TestProbesRewrite(t *testing.T) {
 	want := loadProbeBaseline(t, filepath.Join(probeRoot, "baseline.txt"))
 
 	for _, tc := range []struct {
-		mode           string
-		allowToReport  bool
+		mode          string
+		allowToReport bool
 	}{
 		{mode: "split", allowToReport: false},
 		{mode: "lit", allowToReport: true},

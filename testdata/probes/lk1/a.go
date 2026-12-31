@@ -16,7 +16,7 @@ type Node struct {
 func (n *Node) viaRLocker() {
 	n.mu.RLock()
 	l := n.mu.RLocker()
-	l.Unlock() // really RUnlock
+	l.Unlock()    // really RUnlock
 	_ = n.st.term // no lock held
 	l.Lock()
 	n.mu.RUnlock()

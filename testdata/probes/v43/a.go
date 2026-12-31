@@ -88,20 +88,20 @@ func (s *sub) w27() {
 	s.n, ok = <-s.ch
 	_ = ok
 }
-func (s *sub) w28() { *(&s.n) = 1 }
-func (s *sub) w29() { s.arr[0], s.arr[1] = s.arr[1], s.arr[0] }
-func (s *sub) w30() { sort.Ints(s.items) }
-func (s *sub) w31() { slices.Reverse(s.items) }
-func (s *sub) w32() { s.buf.WriteString("x") }
-func (s *sub) w33() { s.buf.Reset() }
-func (s *sub) w34() { *s.p = 1 }
-func (s *sub) w35() { s.items[0] = 1 }
-func (s *sub) w36() { s.ch <- 1 }
-func (s *sub) w37() { close(s.ch) }
-func (s *sub) w38() { sink = s }
-func (s *sub) w39() *int { return &s.n }
+func (s *sub) w28()       { *(&s.n) = 1 }
+func (s *sub) w29()       { s.arr[0], s.arr[1] = s.arr[1], s.arr[0] }
+func (s *sub) w30()       { sort.Ints(s.items) }
+func (s *sub) w31()       { slices.Reverse(s.items) }
+func (s *sub) w32()       { s.buf.WriteString("x") }
+func (s *sub) w33()       { s.buf.Reset() }
+func (s *sub) w34()       { *s.p = 1 }
+func (s *sub) w35()       { s.items[0] = 1 }
+func (s *sub) w36()       { s.ch <- 1 }
+func (s *sub) w37()       { close(s.ch) }
+func (s *sub) w38()       { sink = s }
+func (s *sub) w39() *int  { return &s.n }
 func (s *sub) w40() []int { return s.items }
-func (s *sub) w41() { go func() { _ = s.n }() }
+func (s *sub) w41()       { go func() { _ = s.n }() }
 func (s *sub) w42() {
 	x := s
 	y := &x.arr

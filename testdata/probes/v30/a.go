@@ -49,7 +49,12 @@ func c12[S ~[]E, E any](s S) E {
 func c13[T ~[]byte | ~string](t T) byte { return t[0] }
 
 //pact:nopanic
-func c14[P interface{ *E; M() }, E any](p P) { p.M() }
+func c14[P interface {
+	*E
+	M()
+}, E any](p P) {
+	p.M()
+}
 
 //pact:nopanic
 func c15[S ~[]E, E any](s S) [2]E { return [2]E(s) }

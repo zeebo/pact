@@ -352,4 +352,3 @@ func (f *fn) checkConfinedReturn(vals []term, b binding, pos token.Pos) {
 		}
 	}
 }
-

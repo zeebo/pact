@@ -15,29 +15,29 @@ import (
 // evGraph holds the CFG metadata and pre-scanned per-function facts for one
 // lowered *events.Func (either the outermost function or an inlined literal).
 type evGraph struct {
-	fn         *events.Func
-	reach      [][]bool
-	site       map[string]int
-	synthVar   map[events.ValID]*types.Var   // synthetic *types.Var for cross-block SSA vals & Phis
-	ownerVar   map[events.ValID]*types.Var   // synthetic *types.Var for cross-block evAddrMeta.owner
-	idxVar     map[events.ValID]*types.Var   // synthetic *types.Var for cross-block evAddrMeta.idxTerm
-	tupleVars  map[events.ValID][]*types.Var // synthetic *types.Var per tuple elem for cross-block tuples
-	resVars    []*types.Var                  // synthetic *types.Var per result for inlined literal exits
-	slotVar    map[events.ValID]*types.Var // Alloc/FreeVar ValID -> *types.Var
-	varSlot    map[*types.Var]events.ValID // *types.Var -> Alloc/FreeVar ValID
-	paramSlot  map[events.ValID]int        // Alloc slot -> param index (0=recv if HasRecv)
-	retSlots   map[events.ValID]int        // Alloc slot -> result index
-	isNamedRes map[events.ValID]bool       // true if named result slot
-	synthSlots map[events.ValID]bool       // AllocSynthetic ValIDs
-	uses       [][]evLoc                   // ValID -> all use locations in fn
-	loopInvs   map[int][]*events.GhostData // block index -> loop invariant ghosts at start of block
-	phiTargets map[int][]events.Event      // block index -> Phi events at start of block
-	compLits      map[events.ValID]bool       // AllocCompLit ValIDs
-	lastInitStore map[evLoc]events.ValID      // location of last FlagInit store -> AllocCompLit ValID
-	compHasInit   map[events.ValID]bool       // AllocCompLit ValID -> has at least one FlagInit store
-	inlined       map[*events.Func]bool       // child literals inlined at direct/defer call
-	fnArgLits     map[*events.Func]bool       // child literals checked by evFunctionArgs
-	fnArgVals     map[events.ValID]bool       // ValIDs passed solely as //pact:fn arguments
+	fn            *events.Func
+	reach         [][]bool
+	site          map[string]int
+	synthVar      map[events.ValID]*types.Var   // synthetic *types.Var for cross-block SSA vals & Phis
+	ownerVar      map[events.ValID]*types.Var   // synthetic *types.Var for cross-block evAddrMeta.owner
+	idxVar        map[events.ValID]*types.Var   // synthetic *types.Var for cross-block evAddrMeta.idxTerm
+	tupleVars     map[events.ValID][]*types.Var // synthetic *types.Var per tuple elem for cross-block tuples
+	resVars       []*types.Var                  // synthetic *types.Var per result for inlined literal exits
+	slotVar       map[events.ValID]*types.Var   // Alloc/FreeVar ValID -> *types.Var
+	varSlot       map[*types.Var]events.ValID   // *types.Var -> Alloc/FreeVar ValID
+	paramSlot     map[events.ValID]int          // Alloc slot -> param index (0=recv if HasRecv)
+	retSlots      map[events.ValID]int          // Alloc slot -> result index
+	isNamedRes    map[events.ValID]bool         // true if named result slot
+	synthSlots    map[events.ValID]bool         // AllocSynthetic ValIDs
+	uses          [][]evLoc                     // ValID -> all use locations in fn
+	loopInvs      map[int][]*events.GhostData   // block index -> loop invariant ghosts at start of block
+	phiTargets    map[int][]events.Event        // block index -> Phi events at start of block
+	compLits      map[events.ValID]bool         // AllocCompLit ValIDs
+	lastInitStore map[evLoc]events.ValID        // location of last FlagInit store -> AllocCompLit ValID
+	compHasInit   map[events.ValID]bool         // AllocCompLit ValID -> has at least one FlagInit store
+	inlined       map[*events.Func]bool         // child literals inlined at direct/defer call
+	fnArgLits     map[*events.Func]bool         // child literals checked by evFunctionArgs
+	fnArgVals     map[events.ValID]bool         // ValIDs passed solely as //pact:fn arguments
 	litBySlot     map[events.ValID]*events.Func
 	selectEvents  map[events.ValID]events.Event // Select ValID -> Select event
 	// Per-ValID provenance populated during execution so values defined in a
@@ -47,31 +47,34 @@ type evGraph struct {
 	selects  map[events.ValID]evSelectMeta
 	mapLoads map[events.ValID]evMapMeta
 	asserts  map[events.ValID]evAssertMeta
+	// rechecks maps a call/recv event location to earlier non-dependent events in
+	// the same Go statement that Go's evaluation order allows to execute after it.
+	rechecks map[evLoc][]evLoc
 }
 
 // evAddrMeta records the memory provenance of an address ValID (Alloc, AddrField,
 // AddrIndex, AddrSlice, ValGlobal, etc.) within a block.
 type evAddrMeta struct {
-	kind      evAddrKind
-	baseVal   events.ValID
-	owner     term
-	label     string
-	baseKey   string // struct type/field key before field step
-	structKey string // struct type/field key after field step
-	field     *types.Var
-	fieldKey  string
-	behindPtr bool
-	isCompLit bool
-	elemType  types.Type
-	idxTerm   term
-	idxLabel  string
-	tethers     []tether // tethers inherited from confined/tethered values (flow to loaded field values)
-	addrTethers []tether // tethers on the address itself (includes covered-memory fieldTethers; flows through AddrField/AddrIndex, NOT to unconfined LoadMem)
-	invKind   string // "invariant" or "element invariant"
-	invName   string // field, variable, or slice type name carrying the invariant
-	invDepth  int    // 0 = direct invariant target; >0 = subfield/element inside it
-	sliceLitT types.Type // named slice type for AllocSliceLit (e.g. badValidRoots)
-	ownedElem types.Type // enclosing owned struct type along non-pointer chain
+	kind        evAddrKind
+	baseVal     events.ValID
+	owner       term
+	label       string
+	baseKey     string // struct type/field key before field step
+	structKey   string // struct type/field key after field step
+	field       *types.Var
+	fieldKey    string
+	behindPtr   bool
+	isCompLit   bool
+	elemType    types.Type
+	idxTerm     term
+	idxLabel    string
+	tethers     []tether   // tethers inherited from confined/tethered values (flow to loaded field values)
+	addrTethers []tether   // tethers on the address itself (includes covered-memory fieldTethers; flows through AddrField/AddrIndex, NOT to unconfined LoadMem)
+	invKind     string     // "invariant" or "element invariant"
+	invName     string     // field, variable, or slice type name carrying the invariant
+	invDepth    int        // 0 = direct invariant target; >0 = subfield/element inside it
+	sliceLitT   types.Type // named slice type for AllocSliceLit (e.g. badValidRoots)
+	ownedElem   types.Type // enclosing owned struct type along non-pointer chain
 }
 
 type evAddrKind uint8
@@ -118,26 +121,15 @@ type evBlockState struct {
 	terms  map[events.ValID]term
 	atoms  map[events.ValID]Atom
 	tuples map[events.ValID][]term
-	// Track call-induced mutations of local variables within a block so stale
-	// pre-call loads aren't reused in the same expression (Go eval-order rule).
-	mutGen  map[*types.Var]int
-	loadVar map[events.ValID]evLoadRec
-}
-
-type evLoadRec struct {
-	v   *types.Var
-	gen int
 }
 
 func newEvBlockState(eg *evGraph, b *events.Block) *evBlockState {
 	return &evBlockState{
-		eg:      eg,
-		blk:     b,
-		terms:   map[events.ValID]term{},
-		atoms:   map[events.ValID]Atom{},
-		tuples:  map[events.ValID][]term{},
-		mutGen:  map[*types.Var]int{},
-		loadVar: map[events.ValID]evLoadRec{},
+		eg:     eg,
+		blk:    b,
+		terms:  map[events.ValID]term{},
+		atoms:  map[events.ValID]Atom{},
+		tuples: map[events.ValID][]term{},
 	}
 }
 
@@ -191,6 +183,7 @@ func (f *fn) evGraph(ef *events.Func) *evGraph {
 		selects:       map[events.ValID]evSelectMeta{},
 		mapLoads:      map[events.ValID]evMapMeta{},
 		asserts:       map[events.ValID]evAssertMeta{},
+		rechecks:      map[evLoc][]evLoc{},
 	}
 
 	if ef.Sig != nil {
@@ -340,6 +333,10 @@ func (f *fn) evGraph(ef *events.Func) *evGraph {
 		}
 	}
 
+	// Compute same-statement post-call re-checks (Go evaluation order: non-call
+	// reads/ops and calls in the same statement have unspecified relative order).
+	recheckCrossBlock := computeEvRechecks(eg)
+
 	// Allocate synthetic *types.Var for any Phi result, synthSlot, retSlot,
 	// or ValLocal used outside its defining block (so state.env + joiner track
 	// it across CFG joins). Also allocate per-element tupleVars for tuple-valued
@@ -351,11 +348,13 @@ func (f *fn) evGraph(ef *events.Func) *evGraph {
 			continue
 		}
 		def := ef.Blocks[v.DefBlock].Events[v.DefEvent]
-		usedCrossBlock := false
-		for _, u := range eg.uses[id] {
-			if u.blk != v.DefBlock {
-				usedCrossBlock = true
-				break
+		usedCrossBlock := recheckCrossBlock[id]
+		if !usedCrossBlock {
+			for _, u := range eg.uses[id] {
+				if u.blk != v.DefBlock {
+					usedCrossBlock = true
+					break
+				}
 			}
 		}
 		if usedCrossBlock {
@@ -1384,6 +1383,15 @@ func (f *fn) evBlock(eg *evGraph, b *events.Block) []*state {
 			if f.st != nil && (f.mayPanicCount != mp || ev.Kind == events.Call || ev.Kind == events.Assert) && f.st.dead() {
 				return nil
 			}
+			if (ev.Kind == events.Call || ev.Kind == events.Recv) && f.st != nil && !f.panicked && !f.st.knownDead() {
+				if list := eg.rechecks[evLoc{b.Index, ei}]; len(list) > 0 {
+					mp2 := f.mayPanicCount
+					f.evRecheckAfterCall(bs, list)
+					if f.st != nil && f.mayPanicCount != mp2 && f.st.dead() {
+						return nil
+					}
+				}
+			}
 		}
 	}
 
@@ -1718,6 +1726,476 @@ func deadState() *state {
 	s := newState()
 	s.atoms[eq("true", "false")] = true
 	return s
+}
+
+func isPureQueryBuiltin(ev events.Event) bool {
+	if ev.Kind != events.Call || ev.CallKind != events.CallBuiltin {
+		return false
+	}
+	switch ev.Builtin {
+	case "len", "cap", "min", "max", "real", "imag", "complex":
+		return true
+	}
+	return false
+}
+
+func isEvalOrderBarrier(ev events.Event) bool {
+	if ev.Kind == events.Recv {
+		return true
+	}
+	return ev.Kind == events.Call && ev.Sub == events.CallDirect && !isPureQueryBuiltin(ev)
+}
+
+func isRecheckableEvent(ev events.Event) bool {
+	switch ev.Kind {
+	case events.Load, events.BinOp, events.UnOp, events.Convert, events.Proj, events.Assert:
+		return true
+	case events.Addr:
+		return ev.Sub != events.AddrLocal
+	case events.Store:
+		return ev.Sub == events.StoreMem && ev.Flags&events.FlagInit != 0
+	case events.Call:
+		return isPureQueryBuiltin(ev)
+	}
+	return false
+}
+
+// computeEvDominators returns dom[a][b] == true iff block a dominates block b
+// (for blocks reachable from block 0).
+func computeEvDominators(ef *events.Func, reach [][]bool) [][]bool {
+	n := len(ef.Blocks)
+	dom := make([][]bool, n)
+	for a := range n {
+		dom[a] = make([]bool, n)
+	}
+	if n == 0 {
+		return dom
+	}
+	dom[0][0] = true
+	for b := 1; b < n; b++ {
+		if !reach[0][b] {
+			continue
+		}
+		for a := range n {
+			dom[a][b] = true
+		}
+	}
+	changed := true
+	for changed {
+		changed = false
+		for b := 1; b < n; b++ {
+			if !reach[0][b] {
+				continue
+			}
+			for a := range n {
+				if a == b || !dom[a][b] {
+					continue
+				}
+				keep := true
+				for _, p := range ef.Blocks[b].Preds {
+					if p != 0 && !reach[0][p] {
+						continue
+					}
+					if !dom[a][p] {
+						keep = false
+						break
+					}
+				}
+				if !keep {
+					dom[a][b] = false
+					changed = true
+				}
+			}
+		}
+	}
+	return dom
+}
+
+// computeEvRechecks populates eg.rechecks for Go's unspecified evaluation order
+// between non-call reads/operations and calls/receives in the same statement.
+// It returns the set of ValIDs that become cross-block due to re-checking.
+func computeEvRechecks(eg *evGraph) map[events.ValID]bool {
+	ef := eg.fn
+	byStmt := map[int][]evLoc{}
+	hasBarrier := map[int]bool{}
+	hasRecheck := map[int]bool{}
+	for bi, b := range ef.Blocks {
+		for ei, ev := range b.Events {
+			if ev.Stmt == 0 {
+				continue
+			}
+			loc := evLoc{bi, ei}
+			byStmt[ev.Stmt] = append(byStmt[ev.Stmt], loc)
+			if isEvalOrderBarrier(ev) {
+				hasBarrier[ev.Stmt] = true
+			} else if isRecheckableEvent(ev) {
+				hasRecheck[ev.Stmt] = true
+			}
+		}
+	}
+	var dom [][]bool
+	cross := map[events.ValID]bool{}
+
+	for stmt, locs := range byStmt {
+		if !hasBarrier[stmt] || !hasRecheck[stmt] {
+			continue
+		}
+		multiBlock := false
+		firstBlk := locs[0].blk
+		for _, l := range locs[1:] {
+			if l.blk != firstBlk {
+				multiBlock = true
+				break
+			}
+		}
+		if multiBlock && dom == nil {
+			dom = computeEvDominators(ef, eg.reach)
+		}
+
+		var barriers []evLoc
+		var ifs []evLoc
+		for _, l := range locs {
+			ev := ef.Blocks[l.blk].Events[l.idx]
+			if isEvalOrderBarrier(ev) {
+				barriers = append(barriers, l)
+			} else if ev.Kind == events.If {
+				ifs = append(ifs, l)
+			}
+		}
+
+		for _, cl := range barriers {
+			cb, ci := cl.blk, cl.idx
+			cev := ef.Blocks[cb].Events[ci]
+
+			// Build mustBefore: events in stmt that must evaluate before cl via
+			// data dependence on cl, earlier barriers in stmt, or control-dependent
+			// short-circuit Ifs in stmt.
+			mustBefore := map[evLoc]bool{}
+			var work []events.ValID
+			seedOps := func(ev events.Event) {
+				for _, op := range ev.Ops {
+					if op.Val != 0 {
+						work = append(work, op.Val)
+					}
+				}
+			}
+			seedOps(cev)
+			for _, bl := range barriers {
+				if bl == cl {
+					continue
+				}
+				if (bl.blk == cb && bl.idx < ci) || (bl.blk != cb && eg.reach[bl.blk][cb]) {
+					seedOps(ef.Blocks[bl.blk].Events[bl.idx])
+				}
+			}
+			if multiBlock {
+				for _, il := range ifs {
+					if il.blk == cb || !eg.reach[il.blk][cb] {
+						continue
+					}
+					iev := ef.Blocks[il.blk].Events[il.idx]
+					tReach := iev.TrueBlock == cb || eg.reach[iev.TrueBlock][cb]
+					fReach := iev.FalseBlock == cb || eg.reach[iev.FalseBlock][cb]
+					if tReach != fReach {
+						seedOps(iev)
+					}
+				}
+			}
+			for len(work) > 0 {
+				vid := work[len(work)-1]
+				work = work[:len(work)-1]
+				v := ef.ValOf(vid)
+				if v == nil || v.Kind != events.ValLocal || v.DefBlock < 0 {
+					continue
+				}
+				dl := evLoc{v.DefBlock, v.DefEvent}
+				if mustBefore[dl] {
+					continue
+				}
+				dev := ef.Blocks[dl.blk].Events[dl.idx]
+				if dev.Stmt != stmt {
+					continue
+				}
+				mustBefore[dl] = true
+				for _, op := range dev.Ops {
+					if op.Val != 0 {
+						work = append(work, op.Val)
+					}
+				}
+				for _, pe := range dev.PhiEdges {
+					if pe.Val != 0 {
+						work = append(work, pe.Val)
+					}
+				}
+			}
+
+			var list []evLoc
+			for _, el := range locs {
+				if mustBefore[el] {
+					continue
+				}
+				ev := ef.Blocks[el.blk].Events[el.idx]
+				if !isRecheckableEvent(ev) {
+					continue
+				}
+				if el.blk == cb {
+					if el.idx >= ci {
+						continue
+					}
+				} else if !multiBlock || !dom[el.blk][cb] {
+					continue
+				}
+				list = append(list, el)
+			}
+			if len(list) == 0 {
+				continue
+			}
+			if multiBlock && len(list) > 1 {
+				slices.SortFunc(list, func(a, b evLoc) int {
+					if a.blk == b.blk {
+						return a.idx - b.idx
+					}
+					if dom[a.blk][b.blk] {
+						return -1
+					}
+					return 1
+				})
+			}
+			eg.rechecks[cl] = list
+			for _, el := range list {
+				ev := ef.Blocks[el.blk].Events[el.idx]
+				if el.blk != cb {
+					if ev.Result != 0 {
+						cross[ev.Result] = true
+					}
+					for _, op := range ev.Ops {
+						if op.Val == 0 {
+							continue
+						}
+						if ov := ef.ValOf(op.Val); ov != nil && ov.Kind == events.ValLocal && ov.DefBlock >= 0 && ov.DefBlock != cb {
+							cross[op.Val] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return cross
+}
+
+// evRecheckAfterCall re-validates earlier non-dependent reads and operations
+// from the same Go statement after a call or channel receive.
+func (f *fn) evRecheckAfterCall(bs *evBlockState, list []evLoc) {
+	prevRechecking := f.rechecking
+	f.rechecking = true
+	defer func() { f.rechecking = prevRechecking }()
+
+	changed := map[events.ValID]bool{}
+	opsChanged := func(ev events.Event) bool {
+		for _, op := range ev.Ops {
+			if changed[op.Val] {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, el := range list {
+		if f.st == nil || f.panicked || f.st.knownDead() {
+			return
+		}
+		ev := bs.eg.fn.Blocks[el.blk].Events[el.idx]
+		switch ev.Kind {
+		case events.Load:
+			switch ev.Sub {
+			case events.LoadMem:
+				addrID := ev.OpByRole(events.RoleAddr)
+				if tv := bs.eg.slotVar[addrID]; tv != nil {
+					oldT := f.evValTerm(bs, ev.Result)
+					if f.clean(tv) {
+						newT := f.variable(tv)
+						if newT != oldT {
+							f.evSetVal(bs, ev.Result, newT)
+							changed[ev.Result] = true
+						}
+					} else {
+						f.evLoad(bs, ev)
+						changed[ev.Result] = true
+					}
+					continue
+				}
+				if _, isRet := bs.eg.retSlots[addrID]; isRet || bs.eg.synthSlots[addrID] {
+					continue
+				}
+				meta, hasMeta := f.evAddrMetaOf(bs, addrID)
+				if hasMeta && meta.kind == evAddrSynthetic {
+					continue
+				}
+				oldT := f.evValTerm(bs, ev.Result)
+				f.evLoad(bs, ev)
+				newT := f.evValTerm(bs, ev.Result)
+				if opsChanged(ev) || newT != oldT || !hasMeta || meta.kind == evAddrIndex ||
+					(meta.kind == evAddrField && meta.behindPtr && !f.consts[meta.fieldKey] && len(f.defsOf(meta.fieldKey)) == 0) {
+					changed[ev.Result] = true
+				}
+			case events.LoadMap:
+				f.evLoad(bs, ev)
+				changed[ev.Result] = true
+			case events.LoadString:
+				if opsChanged(ev) {
+					f.evLoad(bs, ev)
+					changed[ev.Result] = true
+				}
+			}
+
+		case events.Addr:
+			switch ev.Sub {
+			case events.AddrField:
+				baseID := ev.OpByRole(events.RoleBase)
+				need := opsChanged(ev)
+				if !need {
+					if tv := bs.eg.slotVar[baseID]; tv != nil && f.clean(tv) {
+						oldMeta, ok := f.evAddrMetaOf(bs, ev.Result)
+						if !ok || oldMeta.owner != f.variable(tv) {
+							need = true
+						}
+					}
+				}
+				if need {
+					f.evAddr(bs, ev)
+					changed[ev.Result] = true
+				}
+			case events.AddrIndex:
+				baseID := ev.OpByRole(events.RoleBase)
+				need := opsChanged(ev)
+				if !need {
+					if tv := bs.eg.slotVar[baseID]; tv != nil && f.clean(tv) {
+						oldMeta, ok := f.evAddrMetaOf(bs, ev.Result)
+						if !ok || oldMeta.owner != f.variable(tv) {
+							need = true
+						}
+					}
+				}
+				if need {
+					f.evAddr(bs, ev)
+					changed[ev.Result] = true
+				}
+			case events.AddrSlice, events.AddrSliceToArrayPtr:
+				if opsChanged(ev) {
+					f.evAddr(bs, ev)
+					changed[ev.Result] = true
+				}
+			}
+
+		case events.BinOp:
+			if opsChanged(ev) {
+				f.evBinOp(bs, ev)
+				changed[ev.Result] = true
+			}
+		case events.UnOp:
+			if opsChanged(ev) {
+				f.evUnOp(bs, ev)
+				changed[ev.Result] = true
+			}
+		case events.Convert:
+			if opsChanged(ev) {
+				f.evConvert(bs, ev)
+				changed[ev.Result] = true
+			}
+		case events.Proj:
+			if opsChanged(ev) {
+				f.evProj(bs, ev)
+				changed[ev.Result] = true
+			}
+		case events.Assert:
+			if opsChanged(ev) {
+				f.evAssert(bs, ev)
+				changed[ev.Result] = true
+			}
+		case events.Store:
+			if ev.Sub == events.StoreMem && ev.Flags&events.FlagInit != 0 && opsChanged(ev) {
+				pos := f.evEventPos(bs, ev)
+				addrID := ev.OpByRole(events.RoleAddr)
+				valID := ev.OpByRole(events.RoleValue)
+				valTerm := f.evValTerm(bs, valID)
+				if meta, ok := f.evAddrMetaOf(bs, addrID); ok {
+					switch meta.kind {
+					case evAddrField:
+						invOK := true
+						if meta.fieldKey != "" {
+							label := meta.label
+							if label == "" {
+								label = ev.Source
+							}
+							if label == "" && meta.field != nil {
+								label = meta.field.Name()
+							}
+							invOK = f.checkFieldInvariants(meta.fieldKey, valTerm, pos, label)
+						}
+						if meta.owner != "" && meta.field != nil && len(f.defsOf(meta.fieldKey)) == 0 {
+							fieldTerm := meta.owner + "." + meta.field.Name()
+							for a := range f.st.atoms {
+								if termMentionsField(a.A, fieldTerm) || termMentionsField(a.B, fieldTerm) {
+									delete(f.st.atoms, a)
+									f.st.th = nil
+								}
+							}
+							if invOK && valTerm != "" {
+								f.learn(eq(fieldTerm, valTerm))
+							}
+						}
+						if compID := bs.eg.lastInitStore[el]; compID != 0 {
+							if cm, ok := f.evAddrMetaOf(bs, compID); ok {
+								if ct := f.evValType(bs, compID); ct != nil {
+									if p, ok := under(ct).(*types.Pointer); ok {
+										ct = p.Elem()
+									}
+									if _, ok := under(ct).(*types.Struct); ok && cm.structKey == typeKey(ct) {
+										f.checkStructInvariants(cm.structKey, cm.owner, pos, f.checker.str(ct))
+									}
+								}
+							}
+						}
+					case evAddrIndex:
+						if meta.sliceLitT != nil && f.hasElemInvariants(meta.sliceLitT) {
+							f.checkElemInvariants(typeKey(meta.sliceLitT), valTerm, pos, f.checker.str(meta.sliceLitT))
+						}
+					}
+				}
+			}
+		case events.Call:
+			need := opsChanged(ev)
+			if !need && ev.Builtin == "len" && len(ev.Ops) > 0 {
+				if ty := f.evValType(bs, ev.Ops[0].Val); ty != nil {
+					if _, isMap := under(ty).(*types.Map); isMap {
+						need = true
+					}
+				}
+			}
+			if need {
+				f.evCall(bs, el.idx, ev)
+				changed[ev.Result] = true
+			}
+		}
+	}
+}
+
+func termMentionsField(t, field term) bool {
+	if isConst(t) || len(t) < len(field) {
+		return false
+	}
+	for i := 0; i <= len(t)-len(field); {
+		j := strings.Index(t[i:], field)
+		if j < 0 {
+			return false
+		}
+		end := i + j + len(field)
+		if end == len(t) || t[end] == '.' || t[end] == ')' {
+			return true
+		}
+		i += j + 1
+	}
+	return false
 }
 
 func evHasRecoverBuiltin(ef *events.Func) bool {

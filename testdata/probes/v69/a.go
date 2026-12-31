@@ -91,8 +91,8 @@ func b07(st *state) {
 }
 
 // the direct forms, for comparison: all need access
-func d01(st *state) { st.Inc() }
-func d02(st *state) { (*state).Inc(st) }
+func d01(st *state)     { st.Inc() }
+func d02(st *state)     { (*state).Inc(st) }
 func d03(st *state) int { return st.Get() }
 func d04(st *state) {
 	f := st.Inc
@@ -100,6 +100,7 @@ func d04(st *state) {
 }
 
 // fine
+//
 //pact:writes st
 func ok1(st *state) { st.Inc() }
 

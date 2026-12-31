@@ -115,19 +115,19 @@ func g20[T any](f func() T) T {
 
 // callers instantiate with Pos
 
-func h01() Pos { return g01(func() Pos { hook(); panic("x") }) }
-func h02() Pos { return g02[Pos]() }
-func h03() Pos { return g03[Pos]() }
-func h04() Pos { return g04[Pos]() }
-func h05() Pos { return g05[Pos]() }
-func h06() Pos { return g06[Pos]() }
-func h07() Pos { return g07[Pos]() }
-func h08() Pos { return g08(make(chan Pos)) }
-func h09() Pos { return g09[Pos](1) }
-func h10() Pos { return g10[Pos]() }
+func h01() Pos      { return g01(func() Pos { hook(); panic("x") }) }
+func h02() Pos      { return g02[Pos]() }
+func h03() Pos      { return g03[Pos]() }
+func h04() Pos      { return g04[Pos]() }
+func h05() Pos      { return g05[Pos]() }
+func h06() Pos      { return g06[Pos]() }
+func h07() Pos      { return g07[Pos]() }
+func h08() Pos      { return g08(make(chan Pos)) }
+func h09() Pos      { return g09[Pos](1) }
+func h10() Pos      { return g10[Pos]() }
 func h11(p Pos) Pos { return g11([]Pos{p}) }
-func h12() Pos { return g12[Pos]() }
-func h13() Pos { return g13(map[string]Pos{}) }
+func h12() Pos      { return g12[Pos]() }
+func h13() Pos      { return g13(map[string]Pos{}) }
 func h14() Pos {
 	ch := make(chan Pos)
 	close(ch)
@@ -139,10 +139,10 @@ func h15(p Pos) Pos {
 	return g15(s)[3]
 }
 func h16(p Pos) Pos { return g16([]Pos{p})[1] }
-func h17() Pos       { return g17(new(atomic.Pointer[Pos])) }
-func h18(p Pos) Pos  { return g18([]Pos{p}) }
-func h19(p Pos) Pos  { return g19([]Pos{p}, 2)[2] }
-func h20() Pos       { return None[Pos]().Get() }
+func h17() Pos      { return g17(new(atomic.Pointer[Pos])) }
+func h18(p Pos) Pos { return g18([]Pos{p}) }
+func h19(p Pos) Pos { return g19([]Pos{p}, 2)[2] }
+func h20() Pos      { return None[Pos]().Get() }
 func h21() Pos {
 	var o Opt[Pos]
 	return o.v

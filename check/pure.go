@@ -1478,7 +1478,7 @@ func (c *checker) evalZeroPure(fd *ast.FuncDecl, fn *types.Func, recv *types.Var
 // in this package that has invariants and marks those whose zero value fails an
 // invariant.
 func (c *checker) computeZeroUnsafeInvariants() {
-	if len(c.invariants) == 0 && len(c.structInvariants) == 0 && len(c.elemInvariants) == 0 {
+	if len(c.invariants) == 0 && len(c.structInvariants) == 0 && len(c.elemInvariants) == 0 && len(c.defs) == 0 {
 		return
 	}
 	for _, file := range c.files {
@@ -1503,8 +1503,8 @@ func (c *checker) computeZeroUnsafeInvariants() {
 				}
 				switch u := n.Underlying().(type) {
 				case *types.Struct:
-					var checkStructZero func(st *types.Struct, curKey string) bool
-					checkStructZero = func(st *types.Struct, curKey string) bool {
+					var checkStructZero func(typ types.Type, st *types.Struct, curKey string) bool
+					checkStructZero = func(typ types.Type, st *types.Struct, curKey string) bool {
 						unsafe := false
 						for fd := range st.Fields() {
 							fk := fieldKeyOf(curKey, fd)
@@ -1518,14 +1518,21 @@ func (c *checker) computeZeroUnsafeInvariants() {
 								}
 							}
 							if fst, ok := types.Unalias(fd.Type()).(*types.Struct); ok {
-								if ak := fieldTypeKey(curKey, fd); ak != "" && checkStructZero(fst, ak) {
+								if ak := fieldTypeKey(curKey, fd); ak != "" && checkStructZero(fd.Type(), fst, ak) {
 									unsafe = true
 								}
 							}
 						}
+						if !c.zeroSatisfiesGuards(typ, st, curKey) {
+							c.zeroUnsafeInv[curKey] = true
+							if c.reading != "" {
+								c.sideZeroUnsafeInv[curKey] = true
+							}
+							unsafe = true
+						}
 						return unsafe
 					}
-					if checkStructZero(u, tk) {
+					if checkStructZero(n, u, tk) {
 						c.zeroUnsafeInv[tk] = true
 						if c.reading != "" {
 							c.sideZeroUnsafeInv[tk] = true
@@ -1608,6 +1615,81 @@ func (c *checker) zeroSatisfiesInvariant(fieldType types.Type, inv Invariant) bo
 		a = b.assert(a)
 		if len(a.Cmp) != 1 || !st.entails(a.Cmp[0]) {
 			return false
+		}
+	}
+	return true
+}
+
+// zeroSatisfiesGuards reports whether constructing a zero value of struct st
+// satisfies all //pact:guards and //pact:where definitions on its fields using
+// only the tokens produced by //pact:on new of st (and its nested struct fields).
+func (c *checker) zeroSatisfiesGuards(typ types.Type, st *types.Struct, curKey string) bool {
+	if len(c.defs) == 0 || st == nil || curKey == "" {
+		return true
+	}
+	hasAny := false
+	for fd := range st.Fields() {
+		if len(c.defsOf(fieldKeyOf(curKey, fd))) > 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return true
+	}
+	stState := newState()
+	z := idOpen + "z" + idClose
+	stState.learn(ne(z, "nil"))
+	c.populateZeroState(stState, typ, z, 0)
+	addNewProvides := func(tk string, id term) {
+		op := c.opKey(tk, "new")
+		if op == nil {
+			return
+		}
+		b := binding{{valuePH, id}}
+		for _, cl := range op.Clauses {
+			if cl.Verb != "provides" {
+				continue
+			}
+			for _, a := range cl.A {
+				a = b.assert(a)
+				if a.Token != "" {
+					stState.toks[mkTok(a.Token, a.Args)] = hold{}
+				}
+			}
+		}
+	}
+	addNewProvides(curKey, z)
+	for fd := range st.Fields() {
+		if _, ok := fd.Type().Underlying().(*types.Struct); ok {
+			addNewProvides(fieldTypeKey(curKey, fd), z+"."+fd.Name())
+		}
+	}
+	for fd := range st.Fields() {
+		for _, d := range c.defsOf(fieldKeyOf(curKey, fd)) {
+			for _, a := range d.A {
+				a = a.replace(recvPH, z)
+				if len(a.Args) > 0 && stState.entails(eq(a.Args[0], "nil")) && !c.tokenHasImpliedCmp(a.Token) {
+					continue
+				}
+				if a.Token == "" {
+					continue
+				}
+				want := mkTok(a.Token, a.Args)
+				found := false
+				for t := range stState.toks {
+					if t == want {
+						if c.kind(a.Token) != Fact {
+							delete(stState.toks, t)
+						}
+						found = true
+						break
+					}
+				}
+				if !found {
+					return false
+				}
+			}
 		}
 	}
 	return true
@@ -2029,4 +2111,3 @@ func (f *fn) checkConvertedInvariants(t types.Type, val term, pos token.Pos) {
 		f.checkStructInvariants(tk, val, pos, f.checker.str(t))
 	}
 }
-

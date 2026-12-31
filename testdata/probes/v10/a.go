@@ -20,10 +20,10 @@ type Pinned struct{ x int }
 
 type Cell[T any] struct{ v T }
 
-func (c *Cell[T]) Get() T        { return c.v }
-func (c *Cell[T]) Both() [2]T    { return [2]T{c.v, c.v} }
+func (c *Cell[T]) Get() T         { return c.v }
+func (c *Cell[T]) Both() [2]T     { return [2]T{c.v, c.v} }
 func (c *Cell[T]) Send(ch chan T) { ch <- c.v }
-func (c *Cell[T]) Ptr() *T       { return &c.v }
+func (c *Cell[T]) Ptr() *T        { return &c.v }
 
 func swap[T any](a, b *T) { *a, *b = *b, *a }
 

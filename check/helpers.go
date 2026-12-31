@@ -156,6 +156,9 @@ func (f *fn) structPtrType(pos token.Pos, from, to types.Type, t term) {
 	if f.typeHasInvariants(pTo.Elem()) {
 		f.checkConvertedInvariants(pTo.Elem(), "", pos)
 	}
+	if dt, _ := f.hasDefs(pTo.Elem()); dt != nil {
+		f.report(pos, "converting %s to %s would bypass what %s stands for", f.checker.str(from), f.checker.str(to), f.checker.str(dt))
+	}
 }
 
 // receive gives what a receive operation provides. ok is the term that says
@@ -704,6 +707,9 @@ func (f *fn) madeProvidesKey(tk string, id term, pos token.Pos) {
 
 // madeReqTop checks only the requires clauses of //pact:on new for t itself.
 func (f *fn) madeReqTop(t types.Type, id term, pos token.Pos) {
+	if f.rechecking {
+		return
+	}
 	op := f.newReq(t)
 	if op == nil {
 		return
@@ -724,7 +730,7 @@ func (f *fn) madeReqTop(t types.Type, id term, pos token.Pos) {
 // madeZero checks //pact:on new requires recursively for constructing a zero
 // value of t (including struct fields and non-empty array elements).
 func (f *fn) madeZero(t types.Type, pos token.Pos) {
-	if !f.hasAnyNewReq || t == nil {
+	if f.rechecking || !f.hasAnyNewReq || t == nil {
 		return
 	}
 	f.madeZeroWalk(t, pos, map[*types.Named]bool{})
@@ -737,6 +743,7 @@ func (f *fn) madeZeroWalk(t types.Type, pos token.Pos, seen map[*types.Named]boo
 	f.madeReqTop(t, "", pos)
 	if !isPtr(t) && f.zeroUnsafeInv[typeKey(t)] {
 		f.checkZeroInvariants(t, pos)
+		f.checkZeroGuards(t, pos)
 	}
 	t = types.Unalias(t)
 	if n, ok := t.(*types.Named); ok {
@@ -753,6 +760,40 @@ func (f *fn) madeZeroWalk(t types.Type, pos token.Pos, seen map[*types.Named]boo
 	case *types.Array:
 		if u.Len() > 0 {
 			f.madeZeroWalk(u.Elem(), pos, seen)
+		}
+	}
+}
+
+func (f *fn) checkZeroGuards(t types.Type, pos token.Pos) {
+	f.checkZeroGuardsKey(typeKey(t), t, pos)
+}
+
+func (f *fn) checkZeroGuardsKey(tk string, t types.Type, pos token.Pos) {
+	if len(f.defs) == 0 || t == nil || isPtr(t) || f.st.dead() {
+		return
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	if !f.zeroSatisfiesGuards(t, st, tk) {
+		saved := f.st
+		f.st = newState()
+		id := f.fresh(pos, 651, f.checker.str(t)+"{}")
+		f.learn(ne(id, "nil"))
+		f.zeroConstFieldsKey(tk, st, id, pos)
+		f.madeProvidesKey(tk, id, pos)
+		for fd := range st.Fields() {
+			if _, ok := fd.Type().Underlying().(*types.Struct); ok {
+				f.madeProvidesKey(fieldTypeKey(tk, fd), id+"."+fd.Name(), pos)
+			}
+		}
+		f.fillKey(tk, st, id, pos, true)
+		f.st = saved
+	}
+	for fd := range st.Fields() {
+		if _, ok := types.Unalias(fd.Type()).(*types.Struct); ok {
+			f.checkZeroGuardsKey(fieldTypeKey(tk, fd), fd.Type(), pos)
 		}
 	}
 }
@@ -1113,4 +1154,3 @@ func (f *fn) funcValue(fn *types.Func, pos token.Pos) {
 		f.report(pos, "%s can't be used as a plain function value: it %s", fn.Name(), why)
 	}
 }
-

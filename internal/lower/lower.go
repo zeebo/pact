@@ -64,9 +64,9 @@ type pkgCtx struct {
 	info       *types.Info
 	prog       *ssa.Program
 	ssapkg     *ssa.Package
-	compLits   map[*token.File][]posSpan            // composite literal spans per file
-	funcSpans  map[*ssa.Function]posSpan            // exact AST extent for declared/literal funcs
-	varByPos   map[token.Pos]*types.Var             // defining ident pos -> *types.Var
+	compLits   map[*token.File][]posSpan // composite literal spans per file
+	funcSpans  map[*ssa.Function]posSpan // exact AST extent for declared/literal funcs
+	varByPos   map[token.Pos]*types.Var  // defining ident pos -> *types.Var
 	lowered    map[*ssa.Function]*events.Func
 	byObj      map[*types.Func]*events.Func
 	freeVarObj map[*ssa.Function]map[int]*types.Var // child ssa.Function -> non-deferstack freevar index -> *types.Var
@@ -413,16 +413,24 @@ func (ctx *pkgCtx) enclosingCompLit(pos token.Pos) (posSpan, bool) {
 	return best, found
 }
 
+type stmtSpan struct {
+	id  int
+	pos token.Pos
+	end token.Pos
+}
+
 type fnLower struct {
-	ctx      *pkgCtx
-	ssaFn    *ssa.Function
-	ef       *events.Func
-	valMap   map[ssa.Value]events.ValID
-	srcText  map[ssa.Value]string
-	valObj   map[ssa.Value]*types.Var
-	varSlot  map[*types.Var]events.ValID
-	litSpans map[*ssa.Alloc]posSpan
-	localVar map[string]events.ValID // fallback local var name -> ValID
+	ctx       *pkgCtx
+	ssaFn     *ssa.Function
+	ef        *events.Func
+	valMap    map[ssa.Value]events.ValID
+	srcText   map[ssa.Value]string
+	debugPos  map[ssa.Value]token.Pos
+	valObj    map[ssa.Value]*types.Var
+	varSlot   map[*types.Var]events.ValID
+	litSpans  map[*ssa.Alloc]posSpan
+	stmtSpans []stmtSpan
+	localVar  map[string]events.ValID // fallback local var name -> ValID
 }
 
 func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
@@ -432,11 +440,13 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 		ef:       ef,
 		valMap:   map[ssa.Value]events.ValID{},
 		srcText:  map[ssa.Value]string{},
+		debugPos: map[ssa.Value]token.Pos{},
 		valObj:   map[ssa.Value]*types.Var{},
 		varSlot:  map[*types.Var]events.ValID{},
 		litSpans: map[*ssa.Alloc]posSpan{},
 		localVar: map[string]events.ValID{},
 	}
+	fl.collectStmts()
 
 	// Register parameters.
 	for i, p := range fn.Params {
@@ -515,6 +525,18 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 				if dr.X != nil && dr.Expr != nil {
 					if _, exists := fl.srcText[dr.X]; !exists {
 						fl.srcText[dr.X] = ctx.exprText(dr.Expr)
+					}
+					switch dr.X.(type) {
+					case *ssa.Alloc, *ssa.Parameter, *ssa.FreeVar, *ssa.Global:
+						// Slots and globals are defined once, not at each reference.
+					default:
+						if !dr.IsAddr {
+							if _, exists := fl.debugPos[dr.X]; !exists {
+								fl.debugPos[dr.X] = dr.Expr.Pos()
+							}
+						} else if _, exists := fl.debugPos[dr.X]; !exists {
+							fl.debugPos[dr.X] = dr.Expr.Pos()
+						}
 					}
 				}
 				if dr.IsAddr && dr.X != nil {
@@ -645,6 +667,7 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 					Pos:    fl.clampPos(phi.Pos()),
 					Source: fl.srcText[phi],
 				}
+				ev.Stmt = fl.stmtAt(ev.Pos)
 				for ei, edgeVal := range phi.Edges {
 					predIdx := b.Preds[ei].Index
 					var vid events.ValID
@@ -675,6 +698,15 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 			if err != nil {
 				return err
 			}
+			if !(ev.Kind == events.Alloc && (ev.Sub == events.AllocLocalVar || ev.Sub == events.AllocHeapVar)) {
+				sp := ev.Pos
+				if !sp.IsValid() {
+					if v, ok := in.(ssa.Value); ok {
+						sp = fl.clampPos(fl.debugPos[v])
+					}
+				}
+				ev.Stmt = fl.stmtAt(sp)
+			}
 			fl.appendEvent(eb, ev)
 		}
 	}
@@ -690,6 +722,9 @@ func (ctx *pkgCtx) lowerFunc(fn *ssa.Function, ef *events.Func) error {
 		}
 		fl.insertBeforeTerminator(pb, clEv)
 	}
+
+	// Propagate Stmt IDs to compiler-generated loads/conversions with NoPos.
+	fl.propagateStmtIDs()
 
 	// Place any ghost directives belonging to this function.
 	fl.placeGhosts()
@@ -1502,6 +1537,249 @@ func (fl *fnLower) funcBody() *ast.BlockStmt {
 		return n.Body
 	}
 	return nil
+}
+
+// collectStmts records the non-overlapping token.Pos spans of simple evaluation
+// statements in fl's function body (excluding nested FuncLit bodies).
+func (fl *fnLower) collectStmts() {
+	body := fl.funcBody()
+	if body == nil {
+		return
+	}
+	nextID := 1
+	add := func(n ast.Node) {
+		if n == nil || !n.Pos().IsValid() || !n.End().IsValid() {
+			return
+		}
+		fl.stmtSpans = append(fl.stmtSpans, stmtSpan{id: nextID, pos: n.Pos(), end: n.End()})
+		nextID++
+	}
+	var walk func(s ast.Stmt)
+	walk = func(s ast.Stmt) {
+		if s == nil {
+			return
+		}
+		switch s := s.(type) {
+		case *ast.BlockStmt:
+			for _, st := range s.List {
+				walk(st)
+			}
+		case *ast.LabeledStmt:
+			walk(s.Stmt)
+		case *ast.IfStmt:
+			walk(s.Init)
+			add(s.Cond)
+			walk(s.Body)
+			walk(s.Else)
+		case *ast.ForStmt:
+			walk(s.Init)
+			add(s.Cond)
+			walk(s.Post)
+			walk(s.Body)
+		case *ast.RangeStmt:
+			add(s.X)
+			walk(s.Body)
+		case *ast.SwitchStmt:
+			walk(s.Init)
+			add(s.Tag)
+			if s.Body != nil {
+				for _, item := range s.Body.List {
+					if cc, ok := item.(*ast.CaseClause); ok {
+						for _, e := range cc.List {
+							add(e)
+						}
+						for _, st := range cc.Body {
+							walk(st)
+						}
+					}
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			walk(s.Init)
+			add(s.Assign)
+			if s.Body != nil {
+				for _, item := range s.Body.List {
+					if cc, ok := item.(*ast.CaseClause); ok {
+						for _, st := range cc.Body {
+							walk(st)
+						}
+					}
+				}
+			}
+		case *ast.SelectStmt:
+			if s.Body != nil {
+				for _, item := range s.Body.List {
+					if cc, ok := item.(*ast.CommClause); ok {
+						add(cc.Comm)
+						for _, st := range cc.Body {
+							walk(st)
+						}
+					}
+				}
+			}
+		case *ast.DeclStmt:
+			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, spec := range gd.Specs {
+					if vs, ok := spec.(*ast.ValueSpec); ok {
+						add(vs)
+					}
+				}
+			}
+		case *ast.AssignStmt, *ast.ReturnStmt, *ast.ExprStmt, *ast.SendStmt, *ast.IncDecStmt, *ast.GoStmt, *ast.DeferStmt:
+			add(s)
+		}
+	}
+	walk(body)
+	slices.SortFunc(fl.stmtSpans, func(a, b stmtSpan) int {
+		if a.pos < b.pos {
+			return -1
+		}
+		if a.pos > b.pos {
+			return 1
+		}
+		return 0
+	})
+}
+
+func (fl *fnLower) stmtAt(pos token.Pos) int {
+	if !pos.IsValid() || len(fl.stmtSpans) == 0 {
+		return 0
+	}
+	lo, hi := 0, len(fl.stmtSpans)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if fl.stmtSpans[mid].pos <= pos {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	sp := fl.stmtSpans[lo-1]
+	if pos >= sp.pos && pos < sp.end {
+		return sp.id
+	}
+	return 0
+}
+
+// propagateStmtIDs fills Stmt on events whose SSA instruction had NoPos (such as
+// implicit LoadMem after AddrField/AddrIndex, implicit Convert/UnOp, or short-
+// circuit Phi/If).
+func (fl *fnLower) propagateStmtIDs() {
+	if len(fl.stmtSpans) == 0 {
+		return
+	}
+	// Pass 1: LoadMem and FlagInit StoreMem of a non-Alloc Addr inherit Addr's Stmt.
+	for _, b := range fl.ef.Blocks {
+		for ei := range b.Events {
+			ev := &b.Events[ei]
+			if ev.Stmt != 0 {
+				continue
+			}
+			if (ev.Kind == events.Load && ev.Sub == events.LoadMem) ||
+				(ev.Kind == events.Store && ev.Sub == events.StoreMem && ev.Flags&events.FlagInit != 0) {
+				aid := ev.OpByRole(events.RoleAddr)
+				if av := fl.ef.ValOf(aid); av != nil && av.Kind == events.ValLocal && av.DefBlock >= 0 {
+					aev := fl.ef.Blocks[av.DefBlock].Events[av.DefEvent]
+					if aev.Kind == events.Addr && aev.Stmt != 0 {
+						ev.Stmt = aev.Stmt
+					}
+				}
+			}
+		}
+	}
+	// Pass 2: events with Stmt == 0 whose uses all agree on one Stmt inherit it
+	// (iterated to fixed point for short chains like Load -> Convert -> Call).
+	type loc struct{ bi, ei int }
+	uses := make([][]loc, len(fl.ef.Vals))
+	for bi, b := range fl.ef.Blocks {
+		for ei, ev := range b.Events {
+			for _, op := range ev.Ops {
+				if op.Val > 0 && int(op.Val) < len(uses) {
+					uses[op.Val] = append(uses[op.Val], loc{bi, ei})
+				}
+			}
+			for _, pe := range ev.PhiEdges {
+				if pe.Val > 0 && int(pe.Val) < len(uses) {
+					uses[pe.Val] = append(uses[pe.Val], loc{bi, ei})
+				}
+			}
+		}
+	}
+	for range 4 {
+		changed := false
+		for bi, b := range fl.ef.Blocks {
+			for ei := range b.Events {
+				ev := &b.Events[ei]
+				if ev.Stmt != 0 {
+					continue
+				}
+				if ev.Kind == events.If {
+					cid := ev.OpByRole(events.RoleCond)
+					if cv := fl.ef.ValOf(cid); cv != nil && cv.Kind == events.ValLocal && cv.DefBlock >= 0 {
+						if s := fl.ef.Blocks[cv.DefBlock].Events[cv.DefEvent].Stmt; s != 0 {
+							ev.Stmt = s
+							changed = true
+							continue
+						}
+					}
+					for _, succ := range b.Succs {
+						for _, sev := range fl.ef.Blocks[succ].Events {
+							if sev.Kind != events.Phi {
+								break
+							}
+							if sev.Stmt != 0 {
+								for _, pe := range sev.PhiEdges {
+									if pe.Pred == bi {
+										ev.Stmt = sev.Stmt
+										changed = true
+										break
+									}
+								}
+							}
+							if ev.Stmt != 0 {
+								break
+							}
+						}
+						if ev.Stmt != 0 {
+							break
+						}
+					}
+					continue
+				}
+				if ev.Result == 0 || ev.Kind == events.Alloc || ev.Kind == events.Closure {
+					continue
+				}
+				us := uses[ev.Result]
+				if len(us) == 0 {
+					continue
+				}
+				stmt := 0
+				ok := true
+				for _, u := range us {
+					usStmt := fl.ef.Blocks[u.bi].Events[u.ei].Stmt
+					if usStmt == 0 {
+						continue
+					}
+					if stmt == 0 {
+						stmt = usStmt
+					} else if stmt != usStmt {
+						ok = false
+						break
+					}
+				}
+				if ok && stmt != 0 {
+					ev.Stmt = stmt
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 }
 
 // localsAt returns the map of local variable names in lexical scope at pos to

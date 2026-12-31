@@ -11,9 +11,9 @@ import (
 
 type sub struct{ y int }
 
-func (s *sub) bump()     { s.y++ }
-func (s *sub) get() int  { return s.y }
-func (s sub) val() int   { return s.y }
+func (s *sub) bump()    { s.y++ }
+func (s *sub) get() int { return s.y }
+func (s sub) val() int  { return s.y }
 
 type Stats struct {
 	//pact:guarded
@@ -28,8 +28,11 @@ type Stats struct {
 		sub   sub
 		psub  *sub
 		n     atomic.Int64
-		nest  struct{ arr [2]int; s sub }
-		fns   [1]func()
+		nest  struct {
+			arr [2]int
+			s   sub
+		}
+		fns [1]func()
 	}
 }
 
@@ -39,7 +42,11 @@ func (s *Stats) w03() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.items[1].x++ }
 func (s *Stats) w04() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.subs[0].bump() }
 func (s *Stats) w05() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.nest.arr[1] = 2 }
 func (s *Stats) w06() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.nest.s.bump() }
-func (s *Stats) w07() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.hist[0], s.mu.hist[1] = s.mu.hist[1], s.mu.hist[0] }
+func (s *Stats) w07() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.mu.hist[0], s.mu.hist[1] = s.mu.hist[1], s.mu.hist[0]
+}
 func (s *Stats) w08() { s.mu.RLock(); defer s.mu.RUnlock(); f := s.mu.sub.bump; f() }
 func (s *Stats) w09() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.sb.WriteString("x") }
 func (s *Stats) w10() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.n.Add(1) }
@@ -83,13 +90,21 @@ func (s *Stats) w25() { s.mu.RLock(); defer s.mu.RUnlock(); s.mu.nest.s = sub{} 
 
 // r* functions only read: these should pass under the read lock.
 
-func (s *Stats) r01() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.hist[0] + s.mu.grid[1][1] + s.mu.items[0].x }
-func (s *Stats) r02() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.sub.val() + s.mu.subs[1].val() }
-func (s *Stats) r03() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.buf.Len() }
+func (s *Stats) r01() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.hist[0] + s.mu.grid[1][1] + s.mu.items[0].x
+}
+func (s *Stats) r02() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.sub.val() + s.mu.subs[1].val()
+}
+func (s *Stats) r03() int    { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.buf.Len() }
 func (s *Stats) r04() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.buf.String() }
-func (s *Stats) r05() int64 { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.n.Load() }
-func (s *Stats) r06() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.sub.get() }
-func (s *Stats) r07() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.sb.Len() }
+func (s *Stats) r05() int64  { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.n.Load() }
+func (s *Stats) r06() int    { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.sub.get() }
+func (s *Stats) r07() int    { s.mu.RLock(); defer s.mu.RUnlock(); return s.mu.sb.Len() }
 func (s *Stats) r08() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

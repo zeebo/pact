@@ -16,7 +16,7 @@ func TestEverythingDocumented(t *testing.T) {
 	}
 	ref := string(b)
 	verbs := slices.Concat(contractVerbs,
-		[]string{Fact, "token", "rule"},                                        // package level
+		[]string{Fact, "token", "rule"},                                             // package level
 		[]string{"owned", "guarded", "on", "const", "where", "guards", "invariant"}, // types and fields
 		[]string{"assume", "assert", "use", "turn", "fold", "unfold"},               // bodies
 		[]string{"distrust"}, // workspace

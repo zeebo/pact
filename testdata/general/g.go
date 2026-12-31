@@ -3179,7 +3179,9 @@ func (it *confinedIter) UnsafeKey() (r confinedMVCCKey) { return confinedMVCCKey
 
 //pact:borrows read IterValid(it)
 //pact:confined read r to IterValid(it)
-func (it *confinedIter) RangeBounds() (r confinedSpan) { return confinedSpan{Key: it.key, EndKey: it.key} }
+func (it *confinedIter) RangeBounds() (r confinedSpan) {
+	return confinedSpan{Key: it.key, EndKey: it.key}
+}
 
 //pact:borrows read IterValid(it)
 //pact:confined read r to IterValid(it)
@@ -4013,3 +4015,159 @@ func (s *stdRecvGuarded) useCrossBlockLocked(a, b bool, v int, n int) {
 	}
 }
 
+// ---- Go evaluation order & zero-holder positive tests ----
+
+//pact:owned
+type evalState struct {
+	term  int
+	ready bool
+}
+
+type evalNode struct {
+	//pact:guards Own(st)
+	mu sync.Mutex
+	//pact:const
+	st *evalState
+}
+
+//pact:requires n != nil && Locked(n.mu) && Own(n.st)
+func (n *evalNode) done() int {
+	n.mu.Unlock()
+	return 0
+}
+
+//pact:requires n != nil && Locked(n.mu) && Own(n.st)
+func (n *evalNode) doneWith(v int) int {
+	n.mu.Unlock()
+	return v
+}
+
+func evalId(v int) int { return v }
+
+func evalB2I(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+//pact:requires d != 0
+//pact:nopanic
+func evalDiv(d int, _ bool) int { return 10 / d }
+
+func evalZero(p *int) int {
+	*p = 0
+	return 0
+}
+
+type evalBox struct{ n int }
+
+func (b *evalBox) peek() bool { return b.n > 0 }
+
+func (n *evalNode) okEvalOrderSepStmt() int {
+	if n.st == nil {
+		return 0
+	}
+	n.mu.Lock()
+	v := n.st.term
+	return v + n.done()
+}
+
+func (n *evalNode) okEvalOrderArg() int {
+	if n.st == nil {
+		return 0
+	}
+	n.mu.Lock()
+	return n.doneWith(n.st.term)
+}
+
+func (n *evalNode) okEvalOrderEarlierCall() int {
+	if n.st == nil {
+		return 0
+	}
+	n.mu.Lock()
+	return evalId(n.st.term) + n.done()
+}
+
+func (n *evalNode) okEvalOrderShortCircuit() bool {
+	if n.st == nil {
+		return false
+	}
+	n.mu.Lock()
+	if n.st.ready && n.done() == 0 {
+		return true
+	}
+	n.mu.Unlock()
+	return false
+}
+
+//pact:nopanic
+func okEvalOrderSavedLocal() int {
+	a := 1
+	v := a
+	evalZero(&a)
+	return 10 / v
+}
+
+//pact:nopanic
+func okEvalOrderNoMutCall(c bool) int {
+	a := 1
+	return evalDiv(a, c && evalB2I(c) > 0)
+}
+
+//pact:nopanic
+func okEvalOrderReadOnlyMethod() int {
+	b := evalBox{n: 1}
+	return evalDiv(b.n, b.peek())
+}
+
+//pact:nopanic
+func okEvalOrderSepIndex() int {
+	s := []int{1}
+	i := 0
+	v := s[i]
+	return v + evalZero(&i)
+}
+
+func okZeroGuardedSliceAndArray() {
+	_ = make([]stdRecvGuarded, 2)
+	var arr [2]stdRecvGuarded
+	_ = &arr
+	_ = make([]evalNode, 2)
+}
+
+type evalNestedInner struct{ y int }
+type evalNestedSub struct {
+	x  int
+	in evalNestedInner
+}
+type evalNestedGuarded struct {
+	//pact:guarded
+	mu struct {
+		sync.RWMutex
+		sub evalNestedSub
+	}
+}
+
+func (s *evalNestedGuarded) okNestedReadUnderRLock() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.sub.x + s.mu.sub.in.y
+}
+
+type evalLitPair struct{ a, b int }
+
+//pact:nopanic
+func okEvalLitSepStmt() int {
+	x := 1
+	p := evalLitPair{a: x}
+	_ = evalZero(&x)
+	return 10 / p.a
+}
+
+//pact:nopanic
+func okEvalLitOtherVar() int {
+	x, y := 1, 1
+	p := evalLitPair{a: x, b: evalZero(&y)}
+	return 10 / p.a
+}

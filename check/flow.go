@@ -50,8 +50,9 @@ type fn struct {
 	loopInvReported map[token.Pos]bool
 	reporting       bool
 	tooBig          bool
-	quiet           bool // evaluating something whose value is unreachable
-	mayPanicCount   int  // incremented whenever mayPanicKind runs on a live state
+	quiet           bool            // evaluating something whose value is unreachable
+	rechecking      bool            // re-checking earlier same-statement events after a call
+	mayPanicCount   int             // incremented whenever mayPanicKind runs on a live state
 	probe           bool            // inferring nopanic; suppress reports and record panics
 	panicked        bool            // set during probe when a panic or error is possible
 	probeNonNil     uint64          // receiver/parameter non-nil assumptions during probe
@@ -107,10 +108,10 @@ func newFnWithOuter(c *checker, node ast.Node, body *ast.BlockStmt, sig *types.S
 		checker: c, node: node, fnBody: body, name: name, sig: sig, contract: ct,
 		captured: map[*types.Var]bool{}, assigned: map[*types.Var]bool{}, dirty: map[*types.Var]string{},
 		nonEscapingAddr: map[*types.Var]bool{}, outerFns: outerFns, localFns: map[*types.Var]*Contract{},
-		noAddr:      map[*types.Var]bool{},
-		intKinds:    map[term]types.BasicKind{}, intHeadroom: map[term]int64{}, termTypes: map[term]types.Type{},
-		dataOf:      map[term]term{}, doneOf: map[term]term{}, names: map[string]string{}, loopInvReported: map[token.Pos]bool{},
-		evGraphs:    map[*events.Func]*evGraph{},
+		noAddr:   map[*types.Var]bool{},
+		intKinds: map[term]types.BasicKind{}, intHeadroom: map[term]int64{}, termTypes: map[term]types.Type{},
+		dataOf: map[term]term{}, doneOf: map[term]term{}, names: map[string]string{}, loopInvReported: map[token.Pos]bool{},
+		evGraphs: map[*events.Func]*evGraph{},
 	}
 	return f
 }
@@ -656,15 +657,15 @@ func (f *fn) propagateToken(a Assert, open []Atom, pos token.Pos, depth int) {
 	}
 }
 
-func (f *fn) tokenHasImpliedCmp(tokName string) bool {
+func (c *checker) tokenHasImpliedCmp(tokName string) bool {
 	if tokName == "" {
 		return false
 	}
 	base := strings.TrimPrefix(tokName, readPrefix)
-	if td := f.tokens[base]; td != nil && len(td.If) > 0 {
+	if td := c.tokens[base]; td != nil && len(td.If) > 0 {
 		return true
 	}
-	for _, r := range *f.rules {
+	for _, r := range *c.rules {
 		if r.Becomes || r.Then.Token != "" || len(r.Then.Cmp) != 1 {
 			continue
 		}
@@ -1809,7 +1810,7 @@ func (f *fn) mayPanicKind(pos token.Pos, why string, recoverable, exits bool) {
 	defer func() { f.st, f.frames = st, frames }()
 	f.st = st.clone()
 	for lvl := len(f.frames) - 1; lvl >= 0; lvl-- {
-		f.frames = frames[:lvl+1:lvl+1]
+		f.frames = frames[: lvl+1 : lvl+1]
 		mayRec := recoverable && slices.ContainsFunc(f.st.defers[lvl], func(d deferred) bool {
 			if d.noRec {
 				return false

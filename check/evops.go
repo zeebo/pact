@@ -138,9 +138,6 @@ func (f *fn) evValTermIn(bs *evBlockState, st *state, id events.ValID) term {
 	if id == 0 {
 		return ""
 	}
-	if lr, ok := bs.loadVar[id]; ok && lr.gen != bs.mutGen[lr.v] {
-		return ""
-	}
 	if t, ok := bs.terms[id]; ok {
 		return t
 	}
@@ -595,7 +592,13 @@ func (f *fn) evAlloc(bs *evBlockState, ev events.Event) {
 			f.made(elemTy, id, pos)
 			if st, ok := under(elemTy).(*types.Struct); ok {
 				for i := range st.NumFields() {
-					f.madeZero(st.Field(i).Type(), pos)
+					ft := st.Field(i).Type()
+					switch under(ft).(type) {
+					case *types.Struct, *types.Array:
+						// Handled by fillNested below.
+					default:
+						f.madeZero(ft, pos)
+					}
 				}
 			} else if arr, ok := under(elemTy).(*types.Array); ok && arr.Len() > 0 {
 				f.madeZero(arr.Elem(), pos)
@@ -870,7 +873,6 @@ func (f *fn) evInitCompStruct(bs *evBlockState, baseID events.ValID, tk string, 
 		f.learn(eq(sub, z))
 		f.learnZeroFacts(fd.Type(), sub, pos)
 		f.learnZeroFacts(fd.Type(), z, pos)
-		f.madeZero(fd.Type(), pos)
 		if len(f.invariants[fk]) > 0 {
 			flbl := fd.Name()
 			if elemTy != nil {
@@ -886,6 +888,8 @@ func (f *fn) evInitCompStruct(bs *evBlockState, baseID events.ValID, tk string, 
 			f.fillNestedKey(subKey, subSt, sub, pos)
 		} else if arr, ok := under(fd.Type()).(*types.Array); ok && arr.Len() > 0 {
 			f.madeZero(arr.Elem(), pos)
+		} else {
+			f.madeZero(fd.Type(), pos)
 		}
 	}
 	return inited
@@ -1601,7 +1605,6 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 		var t term
 		if f.clean(tv) {
 			t = f.variable(tv)
-			bs.loadVar[ev.Result] = evLoadRec{v: tv, gen: bs.mutGen[tv]}
 		} else {
 			t = f.evFresh(bs.eg.fn, ev.Result, 0, tv.Name())
 			f.recordKind(t, tv.Type())
@@ -1724,6 +1727,7 @@ func (f *fn) evLoad(bs *evBlockState, ev events.Event) {
 					}
 				}
 			}
+			f.evCheckAncestorAccess(bs, meta.baseVal, pos, false)
 			if meta.owner != "" && meta.behindPtr {
 				f.evCheckTetherAccess(label, meta.owner, pos, false)
 			}
@@ -2064,7 +2068,6 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 			delete(f.st.env, cleanLocal)
 			nt := f.evFresh(bs.eg.fn, ev.Result, 40+ei, cleanLocal.Name())
 			f.st.env[cleanLocal] = nt
-			bs.mutGen[cleanLocal]++
 			f.propagateTethers(nt, oldTerm)
 		}
 		if ev.Flags&events.FlagWhole != 0 && valType != nil {
@@ -2119,7 +2122,6 @@ func (f *fn) evStore(bs *evBlockState, ei int, ev events.Event) {
 			delete(f.st.env, cleanLocal)
 			nt := f.evFresh(bs.eg.fn, ev.Result, 40+ei, cleanLocal.Name())
 			f.st.env[cleanLocal] = nt
-			bs.mutGen[cleanLocal]++
 			f.propagateTethers(nt, oldTerm)
 		}
 		if ev.Flags&events.FlagWhole != 0 && valType != nil {

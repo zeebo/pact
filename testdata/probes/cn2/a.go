@@ -71,8 +71,8 @@ func (c *Cache) e17() map[string]int {
 	}
 	return m
 }
-func (c *Cache) e18() []int { c.mu.Lock(); defer c.mu.Unlock(); return id(c.mu.list) }
-func (c *Cache) e19(dst *[]int) { c.mu.Lock(); defer c.mu.Unlock(); *dst = c.mu.list }
+func (c *Cache) e18() []int      { c.mu.Lock(); defer c.mu.Unlock(); return id(c.mu.list) }
+func (c *Cache) e19(dst *[]int)  { c.mu.Lock(); defer c.mu.Unlock(); *dst = c.mu.list }
 func (c *Cache) e20(dst [][]int) { c.mu.Lock(); defer c.mu.Unlock(); dst[0] = c.mu.list }
 func (c *Cache) e23() []int {
 	c.mu.Lock()

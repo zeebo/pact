@@ -96,7 +96,9 @@ func ok01(e error) func() string {
 }
 
 //pact:nopanic
-func ok02(a, b []int) bool { return slices.Equal(a, b) && slices.Contains(a, 1) && slices.Index(b, 2) >= 0 }
+func ok02(a, b []int) bool {
+	return slices.Equal(a, b) && slices.Contains(a, 1) && slices.Index(b, 2) >= 0
+}
 
 //pact:nopanic
 func ok03(a, b map[string]int) bool { return maps.Equal(a, b) }

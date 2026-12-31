@@ -16,11 +16,11 @@ import (
 
 // Package holds the lowered event streams for one Go package.
 type Package struct {
-	Pkg        *types.Package
-	Fset       *token.FileSet
-	Funcs      []*Func
+	Pkg   *types.Package
+	Fset  *token.FileSet
+	Funcs []*Func
 	// ByObj maps declared *types.Func objects to their lowered Func.
-	ByObj      map[*types.Func]*Func
+	ByObj map[*types.Func]*Func
 	// BlankBoxes records compile-time interface conversions discarded into the
 	// blank identifier (e.g. `var _ I = T{}`), which go/ssa elides.
 	BlankBoxes []BlankBox
@@ -77,15 +77,15 @@ func (k FuncKind) String() string {
 // FuncRef identifies a function referenced by a Call or Closure event.
 type FuncRef struct {
 	Name       string
-	Obj        *types.Func  // declared *types.Func, if any
-	Origin     *types.Func  // origin generic *types.Func, if an instance
-	Target     *types.Func  // underlying method for bound/thunk/wrapper, if any
+	Obj        *types.Func // declared *types.Func, if any
+	Origin     *types.Func // origin generic *types.Func, if an instance
+	Target     *types.Func // underlying method for bound/thunk/wrapper, if any
 	Sig        *types.Signature
 	Kind       FuncKind
 	TypeArgs   []types.Type
-	ReceiverTy types.Type   // concrete receiver type for bound/thunk/wrapper, if any
+	ReceiverTy types.Type // concrete receiver type for bound/thunk/wrapper, if any
 	PkgPath    string
-	Anon       *Func        // local Func when Kind == FuncLiteral (or synthetic in same pkg)
+	Anon       *Func // local Func when Kind == FuncLiteral (or synthetic in same pkg)
 }
 
 // Func is the lowered event CFG for one Go function, method, or literal.
@@ -596,6 +596,7 @@ type Event struct {
 	TrueBlock   int
 	FalseBlock  int
 	TargetBlock int
+	Stmt        int // 1-based enclosing simple-statement ID within Func (0 if none)
 	Ghost       *GhostData
 }
 
